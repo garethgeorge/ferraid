@@ -30,19 +30,18 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
+use ferraid_datapath::disk::assemble::ClaimSession;
 use ferraid_datapath::disk::device::{
-    AnyExclusiveBacking, BackingRef, InspectBacking, ReadOnly, ReadWrite, is_block_partition,
-    open_exclusive_backing, open_inspect_backing,
+    AccessMode, AnyExclusiveBacking, BackingRef, InspectBacking, is_block_partition,
+    open_exclusive_sorted_any, open_inspect_backing,
 };
-use ferraid_datapath::disk::fs_atomic::CreatedPathsGuard;
 use ferraid_datapath::disk::host_config::{
-    create_or_ensure_config_img, effective_intent_dir, find_host_pool_name_collision,
-    host_config_path_for_pool, pool_intent_path, resolve_host_config_dir,
+    effective_intent_dir, find_host_pool_name_collision, host_config_path_for_pool,
+    pool_intent_path, resolve_host_config_dir,
 };
 use ferraid_datapath::disk::member_format::{
-    NotAdoptableError, PlannedGptMember, ZeroTouchMember, commit_gpt_member,
-    ensure_external_intent_file, format_parity_intent, generate_guid, intent_params_with_epoch,
-    plan_gpt_member, probe_zero_touch_member,
+    NotAdoptableError, PlannedGptMember, ZeroTouchMember, commit_gpt_member, format_parity_intent,
+    generate_guid, intent_params_with_epoch, plan_gpt_member, probe_zero_touch_member,
 };
 use ferraid_datapath::disk::planner::{
     FingerprintTarget, PlanError, ensure_partition_leaf_allowed, fingerprint_plan,
@@ -161,6 +160,14 @@ pub struct FormatReport {
     pub config_redundancy_warning: Option<String>,
 }
 
+/// Shared member target specification used by both `CreatePoolOp` and `AddDisksOp`.
+pub(crate) struct MemberSpec<'a> {
+    pub role: MemberRole,
+    pub slot: u8,
+    pub label: String,
+    pub path: &'a Path,
+}
+
 /// Borrowed target descriptor passed to [`plan_member_targets`] in both
 /// `preview()` (over `InspectBacking`) and `apply()` (over `ExclusiveBacking`).
 pub(crate) struct MemberTargetInput<'a> {
@@ -170,20 +177,36 @@ pub(crate) struct MemberTargetInput<'a> {
     pub backing: BackingRef<'a>,
 }
 
+pub(crate) fn member_target_inputs<'a>(
+    specs: &[MemberSpec<'a>],
+    backings: impl IntoIterator<Item = BackingRef<'a>>,
+) -> Vec<MemberTargetInput<'a>> {
+    specs
+        .iter()
+        .zip(backings)
+        .map(|(s, backing)| MemberTargetInput {
+            path: s.path,
+            label: s.label.clone(),
+            role: s.role,
+            backing,
+        })
+        .collect()
+}
+
 /// Planned on-disk layout for one target member (`ZeroTouch` vs `GptFormat`).
 pub(crate) enum PlannedMemberLayout {
     ZeroTouch(ZeroTouchMember),
     GptFormat(PlannedGptMember),
 }
 
-/// Compute effective usable bytes for a [`ZeroTouchMember`].
+/// Compute effective usable bytes for a member disk.
 ///
 /// Only `MemberRole::Parity` is rounded down to `io_align` (matching
 /// `ArrayMeta::validate`). `MemberRole::Data` records the exact partition size
 /// in metadata (parity zero-extends up to `parity_cover`), while boot-time ublk
 /// vdev attachment exposes `align_down(usable_bytes, meta.io_align)` and logs a
 /// warning if any unaligned tail bytes are hidden.
-fn zero_touch_usable_bytes(raw: u64, role: MemberRole, io_align: u64) -> Result<u64> {
+fn align_member_usable_bytes(raw: u64, role: MemberRole, io_align: u64) -> Result<u64> {
     let aligned = if role == MemberRole::Parity {
         raw - (raw % io_align)
     } else {
@@ -198,22 +221,11 @@ fn zero_touch_usable_bytes(raw: u64, role: MemberRole, io_align: u64) -> Result<
 
 impl PlannedMemberLayout {
     pub(crate) fn usable_bytes_aligned(&self, role: MemberRole, io_align: u64) -> Result<u64> {
-        match self {
-            Self::ZeroTouch(z) => zero_touch_usable_bytes(z.usable_bytes, role, io_align),
-            Self::GptFormat(p) => {
-                let aligned = if role == MemberRole::Parity {
-                    p.usable_bytes - (p.usable_bytes % io_align)
-                } else {
-                    p.usable_bytes
-                };
-                ensure!(
-                    aligned > 0,
-                    "member usable capacity ({} bytes) is smaller than pool io_align ({io_align} bytes)",
-                    p.usable_bytes
-                );
-                Ok(aligned)
-            }
-        }
+        let raw = match self {
+            Self::ZeroTouch(z) => z.usable_bytes,
+            Self::GptFormat(p) => p.usable_bytes,
+        };
+        align_member_usable_bytes(raw, role, io_align)
     }
 
     pub(crate) fn staged_member_meta(
@@ -281,46 +293,44 @@ pub(crate) fn open_inspect_all(paths: &[PathBuf]) -> Result<Vec<InspectBacking>>
         .collect()
 }
 
-/// Open each target exclusively once with compile-time `ReadOnly` (zero-touch)
-/// or `ReadWrite` (GPT format) capability.
+/// Open each target exclusively once in ascending `DeviceKey` order with
+/// `ReadOnly` (zero-touch) or `ReadWrite` (GPT format) capability, returning
+/// handles in caller order.
 ///
 /// The pre-open `is_block_partition(path)` check avoids opening a partition
 /// node `ReadWrite` when on-disk config placement requires whole disks;
 /// [`plan_member_targets`] re-validates `backing.is_partition()` on the opened
 /// fd to prevent path-vs-fd TOCTOU drift.
 pub(crate) fn open_exclusive_members(
-    targets: &[(MemberRole, String, &Path)],
+    targets: &[MemberSpec<'_>],
     config_placement: ConfigPlacement,
     data_init: DataInitMode,
 ) -> Result<Vec<AnyExclusiveBacking>> {
-    let mut out = Vec::with_capacity(targets.len());
     let has_disk_config = config_placement.has_disk_config();
-    for (role, label, path) in targets {
-        let rname = role_name(*role);
-        let adopt_role = *role == MemberRole::Data && data_init == DataInitMode::Adopt;
-        let is_part = is_block_partition(path);
-        if is_part {
-            ensure_partition_leaf_allowed(path, label, config_placement, has_disk_config, false)?;
-        }
-        let zero_touch = adopt_role || (!has_disk_config && is_part);
-        let ctx = || {
-            format!(
-                "pre-flight check failed for {rname} disk {label} ({})",
-                path.display()
-            )
-        };
-        let opened: AnyExclusiveBacking = if zero_touch {
-            open_exclusive_backing::<ReadOnly>(path)
-                .with_context(ctx)?
-                .into()
-        } else {
-            open_exclusive_backing::<ReadWrite>(path)
-                .with_context(ctx)?
-                .into()
-        };
-        out.push(opened);
-    }
-    Ok(out)
+    let open_targets: Vec<(&Path, AccessMode)> = targets
+        .iter()
+        .map(|s| {
+            let is_part = is_block_partition(s.path);
+            if is_part {
+                ensure_partition_leaf_allowed(
+                    s.path,
+                    &s.label,
+                    config_placement,
+                    has_disk_config,
+                    false,
+                )?;
+            }
+            let zero_touch = (s.role == MemberRole::Data && data_init == DataInitMode::Adopt)
+                || (!has_disk_config && is_part);
+            let access = if zero_touch {
+                AccessMode::ReadOnly
+            } else {
+                AccessMode::ReadWrite
+            };
+            Ok((s.path, access))
+        })
+        .collect::<Result<_>>()?;
+    open_exclusive_sorted_any(&open_targets)
 }
 
 fn fresh_data_gpt_impact_detail(has_config: bool) -> String {
@@ -530,6 +540,17 @@ pub(crate) fn plan_member_targets(
     })
 }
 
+impl TargetOutcome {
+    fn desc(&self) -> String {
+        format!(
+            "{} disk {} ({})",
+            role_name(self.role),
+            self.label,
+            self.path.display()
+        )
+    }
+}
+
 /// Convenience wrapper enforcing [`PlannedTargets`] via [`enforce_outcomes`].
 pub(crate) fn enforce_planned_targets(planned: &PlannedTargets) -> Result<()> {
     enforce_outcomes(
@@ -537,18 +558,7 @@ pub(crate) fn enforce_planned_targets(planned: &PlannedTargets) -> Result<()> {
             .inspected
             .iter()
             .zip(&planned.outcomes)
-            .map(|(insp, o)| {
-                (
-                    insp,
-                    format!(
-                        "{} disk {} ({})",
-                        role_name(o.role),
-                        o.label,
-                        o.path.display()
-                    ),
-                    &o.outcome,
-                )
-            }),
+            .map(|(insp, o)| (insp, o.desc(), &o.outcome)),
     )
 }
 
@@ -558,12 +568,8 @@ pub(crate) fn reject_unplanned_outcomes(planned: &PlannedTargets) -> Result<()> 
     if planned.layouts.iter().any(Option::is_none) {
         for o in &planned.outcomes {
             if let Err(err) = &o.outcome {
-                return Err(anyhow::Error::new(err.clone()).context(format!(
-                    "pre-flight check failed for {} disk {} ({})",
-                    role_name(o.role),
-                    o.label,
-                    o.path.display()
-                )));
+                return Err(anyhow::Error::new(err.clone())
+                    .context(format!("pre-flight check failed for {}", o.desc())));
             }
         }
     }
@@ -615,16 +621,14 @@ fn build_member_meta(
 /// [`MemberMeta`], optional Partition 2 config slice, optional Partition 3
 /// intent slice, and held exclusive lock.
 pub(crate) fn commit_planned_member(
-    path: &Path,
-    role: MemberRole,
-    slot: u8,
+    spec: &MemberSpec<'_>,
     io_align: u64,
     opened: AnyExclusiveBacking,
     layout: PlannedMemberLayout,
 ) -> Result<CommittedMemberDisk> {
     match (opened, layout) {
         (AnyExclusiveBacking::Rw(lock), PlannedMemberLayout::GptFormat(plan)) => {
-            let fmt = commit_gpt_member(path, &lock, &plan)?;
+            let fmt = commit_gpt_member(spec.path, &lock, &plan)?;
             let meta_bytes = fmt.meta_len.unwrap_or(0);
             let intent_bytes = fmt.intent_len.unwrap_or(0);
             let meta_slice = match fmt.meta_slice {
@@ -636,19 +640,10 @@ pub(crate) fn commit_planned_member(
                 }
                 None => None,
             };
-            let usable_bytes = if role == MemberRole::Parity {
-                fmt.usable_bytes - (fmt.usable_bytes % io_align)
-            } else {
-                fmt.usable_bytes
-            };
-            ensure!(
-                usable_bytes > 0,
-                "member usable capacity ({} bytes) is smaller than pool io_align ({io_align} bytes)",
-                fmt.usable_bytes
-            );
+            let usable_bytes = align_member_usable_bytes(fmt.usable_bytes, spec.role, io_align)?;
             let member = build_member_meta(
-                role,
-                slot,
+                spec.role,
+                spec.slot,
                 fmt.part_uuid,
                 usable_bytes,
                 fmt.meta_part_uuid,
@@ -665,8 +660,15 @@ pub(crate) fn commit_planned_member(
             })
         }
         (AnyExclusiveBacking::Ro(lock), PlannedMemberLayout::ZeroTouch(probed)) => {
-            let usable_bytes = zero_touch_usable_bytes(probed.usable_bytes, role, io_align)?;
-            let member = build_member_meta(role, slot, probed.part_uuid, usable_bytes, None, None)?;
+            let usable_bytes = align_member_usable_bytes(probed.usable_bytes, spec.role, io_align)?;
+            let member = build_member_meta(
+                spec.role,
+                spec.slot,
+                probed.part_uuid,
+                usable_bytes,
+                None,
+                None,
+            )?;
             Ok(CommittedMemberDisk {
                 member,
                 meta_bytes: 0,
@@ -679,43 +681,8 @@ pub(crate) fn commit_planned_member(
         }
         _ => bail!(
             "internal error: member open mode on {} drifted from planned layout",
-            path.display()
+            spec.path.display()
         ),
-    }
-}
-
-/// Tracks newly created host files and directories via atomic `mkdir` /
-/// `O_CREAT | O_EXCL` results so any error before `disarm()` cleans them up in
-/// reverse order without pre-call `.exists()` races.
-pub(crate) struct HostFileStaging {
-    guard: CreatedPathsGuard,
-}
-
-impl HostFileStaging {
-    pub(crate) fn new() -> Self {
-        Self {
-            guard: CreatedPathsGuard::new(),
-        }
-    }
-
-    pub(crate) fn stage_config_img(&mut self, cfg_path: &Path) -> Result<FileDev> {
-        let res = create_or_ensure_config_img(cfg_path)?;
-        self.guard.record(cfg_path, res);
-        open_exclusive_backing::<ReadWrite>(cfg_path)
-            .with_context(|| format!("lock host config replica {}", cfg_path.display()))?
-            .into_file_dev()
-    }
-
-    pub(crate) fn stage_intent_file(&mut self, ipath: &Path, min_len: u64) -> Result<FileDev> {
-        let res = ensure_external_intent_file(ipath, min_len)?;
-        self.guard.record(ipath, res);
-        open_exclusive_backing::<ReadWrite>(ipath)
-            .with_context(|| format!("lock host intent file {}", ipath.display()))?
-            .into_file_dev()
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.guard.disarm();
     }
 }
 
@@ -754,11 +721,89 @@ pub(crate) fn check_planned_on_disk_intent_len(
     Ok(())
 }
 
+/// Extract aligned usable byte lengths for planned `MemberRole::Data` targets.
+pub(crate) fn planned_data_usables(
+    specs: &[MemberSpec<'_>],
+    layouts: &[Option<PlannedMemberLayout>],
+    io_align: u64,
+) -> Result<Vec<u64>> {
+    specs
+        .iter()
+        .zip(layouts)
+        .filter(|(s, _)| s.role == MemberRole::Data)
+        .map(|(s, l)| {
+            l.as_ref()
+                .expect("all_planned")
+                .usable_bytes_aligned(s.role, io_align)
+        })
+        .collect()
+}
+
+/// Verify planned parity targets meet `parity_cover` capacity and (under
+/// `IntentPlacement::OnDisk`) same-disk GPT Partition 3 intent sizing.
+pub(crate) fn check_planned_parity_targets(
+    specs: &[MemberSpec<'_>],
+    layouts: &[Option<PlannedMemberLayout>],
+    io_align: u64,
+    intent_placement: IntentPlacement,
+    region_size: u64,
+    parity_cover: u64,
+    create_hint: bool,
+) -> Result<()> {
+    let req_intent_len = intent_params_with_epoch([0; 16], [0; 16], region_size, parity_cover, 0)
+        .device_len_required();
+    for (spec, layout_opt) in specs.iter().zip(layouts) {
+        if spec.role != MemberRole::Parity {
+            continue;
+        }
+        let layout = layout_opt.as_ref().expect("all_planned");
+        let usable = layout.usable_bytes_aligned(MemberRole::Parity, io_align)?;
+        ensure!(
+            usable >= parity_cover,
+            "{} ({}) is too small: {usable} usable bytes < required {parity_cover} bytes",
+            spec.label,
+            spec.path.display()
+        );
+        if intent_placement.has_disk_intent() {
+            check_planned_on_disk_intent_len(
+                &spec.label,
+                spec.path,
+                layout.planned_intent_len(),
+                req_intent_len,
+                region_size,
+                parity_cover,
+                create_hint,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Stage and exclusively lock one parity member's host write-intent log file
+/// through `session`, returning `(IntentParams, FileDev)`.
+pub(crate) fn stage_parity_host_intent<L>(
+    session: &mut ClaimSession<L>,
+    intent_dir: &Path,
+    meta: &ArrayMeta,
+    m: &MemberMeta,
+    parity_cover: u64,
+) -> Result<(ferraid_core::intent::IntentParams, FileDev)> {
+    let iparams = intent_params_with_epoch(
+        *meta.array_guid.as_bytes(),
+        *m.part_uuid.as_bytes(),
+        meta.region_size,
+        parity_cover,
+        m.parity_epoch(),
+    );
+    let ipath = pool_intent_path(intent_dir, &meta.array_guid.to_hex(), &m.part_uuid.to_hex());
+    let idev = session.stage_host_intent(&ipath, iparams.device_len_required())?;
+    Ok((iparams, idev))
+}
+
 /// Format an all-dirty epoch-0 [`IntentLog`] directly onto a freshly committed
 /// parity member's same-disk GPT Partition 3 (`intent_slice`).
 pub(crate) fn format_committed_on_disk_intent(
-    label: &str,
-    path: &Path,
+    spec: &MemberSpec<'_>,
     intent_slice: Option<FileDev>,
     array_uuid: [u8; 16],
     part_uuid: PayloadPartUuid,
@@ -767,8 +812,9 @@ pub(crate) fn format_committed_on_disk_intent(
 ) -> Result<()> {
     let intent_slice = intent_slice.ok_or_else(|| {
         anyhow::anyhow!(
-            "internal error: on-disk intent parity {label} ({}) missing Partition 3 slice",
-            path.display()
+            "internal error: on-disk intent parity {} ({}) missing Partition 3 slice",
+            spec.label,
+            spec.path.display()
         )
     })?;
     let iparams = intent_params_with_epoch(
@@ -779,8 +825,8 @@ pub(crate) fn format_committed_on_disk_intent(
         0,
     );
     check_planned_on_disk_intent_len(
-        label,
-        path,
+        &spec.label,
+        spec.path,
         intent_slice.len_bytes(),
         iparams.device_len_required(),
         region_size,
@@ -788,7 +834,7 @@ pub(crate) fn format_committed_on_disk_intent(
         false,
     )?;
     smol::block_on(format_parity_intent(intent_slice, &iparams))
-        .with_context(|| format!("format on-disk intent partition for {label}"))?;
+        .with_context(|| format!("format on-disk intent partition for {}", spec.label))?;
     Ok(())
 }
 
@@ -801,33 +847,36 @@ struct PlannedCreate {
     pool_name: PoolName,
 }
 
-struct CreateSpec<'a> {
-    role: MemberRole,
-    idx: usize,
-    label: String,
-    path: &'a Path,
-}
-
 fn prepare_create_specs<'a>(
     data: &'a [PathBuf],
     parity: &'a [PathBuf],
-) -> Result<(Vec<PathBuf>, Vec<CreateSpec<'a>>)> {
+) -> Result<(Vec<PathBuf>, Vec<MemberSpec<'a>>)> {
     ensure!(!data.is_empty(), "at least one data disk is required");
     ensure!(!parity.is_empty(), "at least one parity disk is required");
+    ensure!(
+        data.len() <= MAX_DATA_DISKS,
+        "too many data disks ({} > max {MAX_DATA_DISKS})",
+        data.len()
+    );
+    ensure!(
+        parity.len() <= MAX_PARITY,
+        "too many parity disks ({} > max {MAX_PARITY})",
+        parity.len()
+    );
     let all_paths: Vec<PathBuf> = data.iter().chain(parity.iter()).cloned().collect();
     dedup_canonical_devices(&all_paths)?;
     let specs = data
         .iter()
         .enumerate()
-        .map(|(i, p)| CreateSpec {
+        .map(|(i, p)| MemberSpec {
             role: MemberRole::Data,
-            idx: i,
+            slot: i as u8,
             label: format!("data-{i}"),
             path: p.as_path(),
         })
-        .chain(parity.iter().enumerate().map(|(i, p)| CreateSpec {
+        .chain(parity.iter().enumerate().map(|(i, p)| MemberSpec {
             role: MemberRole::Parity,
-            idx: i,
+            slot: i as u8,
             label: format!("parity-{i}"),
             path: p.as_path(),
         }))
@@ -835,22 +884,11 @@ fn prepare_create_specs<'a>(
     Ok((all_paths, specs))
 }
 
-fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Result<PlannedCreate> {
-    ensure!(!op.data.is_empty(), "at least one data disk is required");
-    ensure!(
-        !op.parity.is_empty(),
-        "at least one parity disk is required"
-    );
-    ensure!(
-        op.data.len() <= MAX_DATA_DISKS,
-        "too many data disks ({} > max {MAX_DATA_DISKS})",
-        op.data.len()
-    );
-    ensure!(
-        op.parity.len() <= MAX_PARITY,
-        "too many parity disks ({} > max {MAX_PARITY})",
-        op.parity.len()
-    );
+fn plan_create(
+    op: &CreatePoolOp<'_>,
+    specs: &[MemberSpec<'_>],
+    targets: &[MemberTargetInput<'_>],
+) -> Result<PlannedCreate> {
     let pool_name = PoolName::new(op.name).context("invalid pool name")?;
     let host_dir = resolve_host_config_dir(op.opts.host_config_dir.as_deref());
     if let Some(existing_guid) = find_host_pool_name_collision(&host_dir, &pool_name, None) {
@@ -901,45 +939,17 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
 
     let all_planned = planned.layouts.iter().all(Option::is_some);
     let parity_cover = if all_planned {
-        let data_usables: Vec<u64> = targets
-            .iter()
-            .zip(&planned.layouts)
-            .filter(|(t, _)| t.role == MemberRole::Data)
-            .map(|(t, l)| {
-                l.as_ref()
-                    .expect("all_planned")
-                    .usable_bytes_aligned(t.role, io_align_u64)
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let data_usables = planned_data_usables(specs, &planned.layouts, io_align_u64)?;
         let pc = layout.required_parity_len_aligned(data_usables, io_align_u64);
-        let req_intent_len =
-            intent_params_with_epoch([0; 16], [0; 16], op.region_size, pc, 0).device_len_required();
-        for (idx, (t, l)) in targets
-            .iter()
-            .zip(&planned.layouts)
-            .filter(|(t, _)| t.role == MemberRole::Parity)
-            .enumerate()
-        {
-            let layout_item = l.as_ref().expect("all_planned");
-            let usable = layout_item.usable_bytes_aligned(t.role, io_align_u64)?;
-            if usable < pc {
-                bail!(
-                    "parity-{idx} ({}) is too small: {usable} usable bytes < required {pc} bytes",
-                    t.path.display()
-                );
-            }
-            if intent_placement.has_disk_intent() {
-                check_planned_on_disk_intent_len(
-                    &format!("parity-{idx}"),
-                    t.path,
-                    layout_item.planned_intent_len(),
-                    req_intent_len,
-                    op.region_size,
-                    pc,
-                    true,
-                )?;
-            }
-        }
+        check_planned_parity_targets(
+            specs,
+            &planned.layouts,
+            io_align_u64,
+            intent_placement,
+            op.region_size,
+            pc,
+            true,
+        )?;
         pc
     } else {
         0
@@ -996,17 +1006,9 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
     fn preview(&self) -> Result<ActionPlan> {
         let (all_paths, specs) = prepare_create_specs(self.data, self.parity)?;
         let opened = open_inspect_all(&all_paths)?;
-        let inputs: Vec<MemberTargetInput<'_>> = specs
-            .iter()
-            .zip(&opened)
-            .map(|(s, b)| MemberTargetInput {
-                path: s.path,
-                label: s.label.clone(),
-                role: s.role,
-                backing: b.as_backing_ref(),
-            })
-            .collect();
-        let pc = plan_create(self, &inputs)?;
+        let inputs =
+            member_target_inputs(&specs, opened.iter().map(InspectBacking::as_backing_ref));
+        let pc = plan_create(self, &specs, &inputs)?;
         reject_unplanned_outcomes(&pc.planned)?;
         Ok(pc.plan)
     }
@@ -1017,25 +1019,15 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
             "--keep-existing-data and --force are mutually exclusive"
         );
         let (_, specs) = prepare_create_specs(self.data, self.parity)?;
-        let open_specs: Vec<(MemberRole, String, &Path)> = specs
-            .iter()
-            .map(|s| (s.role, s.label.clone(), s.path))
-            .collect();
         let opened =
-            open_exclusive_members(&open_specs, self.opts.config_placement, self.opts.data_init)?;
+            open_exclusive_members(&specs, self.opts.config_placement, self.opts.data_init)?;
 
         let pc = {
-            let inputs: Vec<MemberTargetInput<'_>> = specs
-                .iter()
-                .zip(&opened)
-                .map(|(s, b)| MemberTargetInput {
-                    path: s.path,
-                    label: s.label.clone(),
-                    role: s.role,
-                    backing: b.as_backing_ref(),
-                })
-                .collect();
-            plan_create(self, &inputs)?
+            let inputs = member_target_inputs(
+                &specs,
+                opened.iter().map(AnyExclusiveBacking::as_backing_ref),
+            );
+            plan_create(self, &specs, &inputs)?
         };
         verify_plan_and_outcomes(expected, &pc.plan, &self.confirm_flags(), || {
             enforce_planned_targets(&pc.planned)
@@ -1046,7 +1038,6 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         let pool_guid =
             PoolGuid::try_from(array_guid).context("generated pool GUID must be non-zero")?;
         let region_count = pc.parity_cover.div_ceil(self.region_size).max(1);
-        let pool_id = array_guid.to_hex();
         let cfg_path = host_config_path_for_pool(Some(&pc.host_dir), array_guid);
         let io_align_u64 = u64::from(pc.effective_io_align);
 
@@ -1055,7 +1046,7 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
             let layout = layout
                 .as_ref()
                 .expect("verified Ok in enforce_planned_targets");
-            staged_members.push(layout.staged_member_meta(s.role, s.idx as u8, io_align_u64)?);
+            staged_members.push(layout.staged_member_meta(s.role, s.slot, io_align_u64)?);
         }
         let mut meta = ArrayMeta {
             format_version: ARRAY_META_FORMAT_VERSION,
@@ -1069,25 +1060,22 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         meta.validate().context("generated config invalid")?;
 
         let intent_placement = self.opts.effective_intent_placement();
-        let mut staging = HostFileStaging::new();
-        let host_dev = staging.stage_config_img(&cfg_path)?;
-        let mut preopened_host_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> =
-            Vec::new();
+        let mut held_locks: Vec<AnyExclusiveBacking> = Vec::with_capacity(specs.len());
+        let mut session = ClaimSession::new(());
+        let host_dev = session.stage_host_config(&cfg_path)?;
+        let mut preopened_host_intents = Vec::new();
 
         if intent_placement == IntentPlacement::Host {
             let intent_dir =
                 effective_intent_dir(self.opts.intent_log_dir.as_deref(), Some(&pc.host_dir));
             for m in meta.members_of(MemberRole::Parity) {
-                let iparams = intent_params_with_epoch(
-                    *array_guid.as_bytes(),
-                    *m.part_uuid.as_bytes(),
-                    self.region_size,
+                preopened_host_intents.push(stage_parity_host_intent(
+                    &mut session,
+                    &intent_dir,
+                    &meta,
+                    m,
                     pc.parity_cover,
-                    0,
-                );
-                let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-                let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
-                preopened_host_intents.push((iparams, idev));
+                )?);
             }
         }
 
@@ -1095,20 +1083,12 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         let mut members: Vec<MemberMeta> = Vec::with_capacity(specs.len());
         let mut report_disks: Vec<FormatDiskReport> = Vec::with_capacity(specs.len());
         let mut mirror_replicas: Vec<(FileDev, ReplicaId)> = Vec::new();
-        let mut held_locks: Vec<AnyExclusiveBacking> = Vec::new();
         let mut wrote_block_gpt = false;
 
         for ((s, open_handle), layout) in specs.into_iter().zip(opened).zip(pc.planned.layouts) {
             let layout = layout.expect("verified Ok in enforce_planned_targets");
-            let committed = commit_planned_member(
-                s.path,
-                s.role,
-                s.idx as u8,
-                io_align_u64,
-                open_handle,
-                layout,
-            )
-            .with_context(|| format!("format member {} ({})", s.label, s.path.display()))?;
+            let committed = commit_planned_member(&s, io_align_u64, open_handle, layout)
+                .with_context(|| format!("format member {} ({})", s.label, s.path.display()))?;
             wrote_block_gpt |= committed.wrote_block_gpt;
             report_disks.push(FormatDiskReport {
                 label: s.label.clone(),
@@ -1124,8 +1104,7 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
             }
             if intent_placement == IntentPlacement::OnDisk && s.role == MemberRole::Parity {
                 format_committed_on_disk_intent(
-                    &s.label,
-                    s.path,
+                    &s,
                     committed.intent_slice,
                     *array_guid.as_bytes(),
                     committed.member.part_uuid,
@@ -1148,9 +1127,10 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
 
         let mirror = smol::block_on(ConfigMirror::format(mirror_replicas, meta))
             .context("write mirrored config")?;
-        staging.disarm();
+        session.disarm_host_staging();
         let total_copies = mirror.total_replicas();
         drop(mirror);
+        drop(session);
 
         let config_redundancy_warning = if total_copies <= 1 {
             Some(format!(
@@ -1233,7 +1213,8 @@ mod tests {
         DEFAULT_INTENT_PARTITION_BYTES, DEFAULT_META_PARTITION_BYTES,
     };
     use ferraid_datapath::disk::host_config::{
-        CONFIG_IMG_FILENAME, host_config_path, pool_intent_path, read_verified_config_img,
+        CONFIG_IMG_FILENAME, create_or_ensure_config_img, host_config_path, pool_intent_path,
+        read_verified_config_img,
     };
     use ferraid_datapath::disk::member_format::{find_member_gpt_layout, open_parity_intent};
     use std::fs::{File, OpenOptions};
@@ -1953,11 +1934,11 @@ mod tests {
         assert_eq!(hi_cfg.meta.io_align, 65536);
         assert_eq!(hi_cfg.meta.members[0].usable_bytes, expected_data_len);
         assert_eq!(
-            zero_touch_usable_bytes(expected_data_len, MemberRole::Data, 65536).unwrap(),
+            align_member_usable_bytes(expected_data_len, MemberRole::Data, 65536).unwrap(),
             expected_data_len
         );
         assert_eq!(
-            zero_touch_usable_bytes(expected_data_len, MemberRole::Parity, 65536).unwrap(),
+            align_member_usable_bytes(expected_data_len, MemberRole::Parity, 65536).unwrap(),
             4 << 20
         );
     }
@@ -2042,13 +2023,13 @@ mod tests {
         let dir = tempdir();
 
         // 1. Post-`create_new` failure (`preallocate(u64::MAX)` -> exceeds off_t::MAX)
-        //    inside `stage_intent_file` leaks neither the file nor newly created dirs.
+        //    inside `stage_host_intent` leaks neither the file nor newly created dirs.
         let doomed_dir = dir.path().join("doomed_base/pool_sub");
         let doomed_intent = doomed_dir.join("intent_p0.img");
         {
-            let mut staging = HostFileStaging::new();
-            let err = staging
-                .stage_intent_file(&doomed_intent, u64::MAX)
+            let mut session = ClaimSession::new(());
+            let err = session
+                .stage_host_intent(&doomed_intent, u64::MAX)
                 .err()
                 .expect("oversized preallocate must fail");
             assert!(format!("{err:#}").contains("preallocate"), "got: {err:#}");
@@ -2073,11 +2054,11 @@ mod tests {
         let fresh_dir = dir.path().join("fresh_pool/sub");
         let fresh_cfg = host_config_path(&fresh_dir);
         {
-            let mut staging = HostFileStaging::new();
-            let _pre_dev = staging.stage_config_img(&pre_cfg).unwrap();
-            let _fresh_dev = staging.stage_config_img(&fresh_cfg).unwrap();
+            let mut session = ClaimSession::new(());
+            let _pre_dev = session.stage_host_config(&pre_cfg).unwrap();
+            let _fresh_dev = session.stage_host_config(&fresh_cfg).unwrap();
             assert!(fresh_cfg.exists());
-            // Drop armed staging without disarming (simulates downstream failure).
+            // Drop armed session without disarming (simulates downstream failure).
         }
         assert!(
             !fresh_cfg.exists() && !fresh_dir.exists() && !dir.path().join("fresh_pool").exists(),
@@ -2145,13 +2126,13 @@ mod tests {
         let dir = tempdir();
 
         // ZeroTouch parity capacity smaller than io_align rounds down to 0 and fails.
-        let err_zt_parity = zero_touch_usable_bytes(4096, MemberRole::Parity, 65536).unwrap_err();
+        let err_zt_parity = align_member_usable_bytes(4096, MemberRole::Parity, 65536).unwrap_err();
         assert!(
             format!("{err_zt_parity:#}").contains("smaller than pool io_align"),
             "unexpected zero_touch parity error: {err_zt_parity:#}"
         );
         // ZeroTouch zero-byte data capacity fails.
-        let err_zt_data = zero_touch_usable_bytes(0, MemberRole::Data, 4096).unwrap_err();
+        let err_zt_data = align_member_usable_bytes(0, MemberRole::Data, 4096).unwrap_err();
         assert!(
             format!("{err_zt_data:#}").contains("smaller than pool io_align"),
             "unexpected zero_touch data error: {err_zt_data:#}"

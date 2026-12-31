@@ -1,13 +1,10 @@
 use std::collections::BTreeSet;
-#[cfg(any(test, feature = "test-utils"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, PayloadPartUuid};
 use ferraid_datapath::disk::device::{
-    BackingRef, DeviceKey, ExclusiveBacking, ReadOnly, device_key_for, open_exclusive_backing,
-    open_inspect_backing,
+    BackingRef, DeviceKey, ExclusiveBacking, ReadOnly, open_exclusive_sorted, stat_device_key,
 };
 use ferraid_datapath::disk::member_format::probe_zero_touch_member;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
@@ -20,7 +17,7 @@ use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
-use crate::admin::pool_create::enforce_outcomes;
+use crate::admin::pool_create::{enforce_outcomes, open_inspect_all};
 
 use super::sync_and_commit_offline_update;
 
@@ -212,13 +209,7 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
     fn preview(&self) -> Result<ActionPlan> {
         let map_paths = validate_rebind_maps(self.maps)?;
         let ro = self.target.inspect(true, false)?;
-        let opened = map_paths
-            .iter()
-            .map(|p| {
-                open_inspect_backing(p)
-                    .with_context(|| format!("inspect rebind target {}", p.display()))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let opened = open_inspect_all(&map_paths)?;
         let backings: Vec<BackingRef<'_>> = opened.iter().map(|b| b.as_backing_ref()).collect();
         let (plan, _) = plan_rebind(
             &PoolView::from_inspected(&ro),
@@ -238,21 +229,25 @@ impl<'a> OfflineOp for RebindDiskOp<'a> {
         let map_paths = validate_rebind_maps(self.maps)?;
         let mut locked = self.target.lock(true, false, None)?;
         let lp = &mut locked.lp;
-        let target_locks: Vec<RebindTargetLock> = map_paths
-            .iter()
-            .map(|p| {
-                if let Some((key, _, _)) =
-                    std::fs::metadata(p).ok().and_then(|md| device_key_for(&md))
-                    && lp.locks.contains_key(&key)
-                {
-                    return Ok(RebindTargetLock::PoolLock(key));
-                }
-                let lock = open_exclusive_backing::<ReadOnly>(p).with_context(|| {
-                    format!("pre-flight check failed for rebind target {}", p.display())
-                })?;
-                Ok(RebindTargetLock::Extra(lock))
+        let mut held_keys: Vec<Option<DeviceKey>> = Vec::with_capacity(map_paths.len());
+        let mut extra_paths: Vec<&Path> = Vec::new();
+        for p in &map_paths {
+            let key = stat_device_key(p)?;
+            if lp.locks.contains_key(&key) {
+                held_keys.push(Some(key));
+            } else {
+                held_keys.push(None);
+                extra_paths.push(p.as_path());
+            }
+        }
+        let mut extras = open_exclusive_sorted::<ReadOnly>(&extra_paths)?.into_iter();
+        let target_locks: Vec<RebindTargetLock> = held_keys
+            .into_iter()
+            .map(|k| match k {
+                Some(key) => RebindTargetLock::PoolLock(key),
+                None => RebindTargetLock::Extra(extras.next().expect("1:1 with None slots")),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
 
         let (live_plan, planned) = {
             let backings: Vec<BackingRef<'_>> = target_locks

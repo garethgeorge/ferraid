@@ -25,8 +25,9 @@ use crate::io::backing_geometry;
 pub(crate) const DEFAULT_PARTUUID_DIR: &str = "/dev/disk/by-partuuid";
 
 /// Runtime access mode selector for `open_exclusive_backing_any` and
-/// [`AnyExclusiveBacking`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// [`AnyExclusiveBacking`]. Ordered `ReadOnly < ReadWrite` so `.max()` merges
+/// mixed access requirements without silently downgrading read-write handles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AccessMode {
     ReadOnly,
     ReadWrite,
@@ -489,18 +490,23 @@ fn inspect_opened_identity(
     })
 }
 
-fn stat_backing_is_block(path: &Path) -> Result<bool> {
-    let pre_md =
+fn stat_device_info(path: &Path) -> Result<(DeviceKey, bool)> {
+    let md =
         fs::metadata(path).map_err(|e| anyhow::Error::new(map_open_io_err(path, "stat", e)))?;
-    let ft = pre_md.file_type();
-    let is_block = ft.is_block_device();
-    if !is_block && !ft.is_file() {
-        return Err(BackingOpenError::NotBlockOrFile {
-            path: path.to_path_buf(),
-        }
-        .into());
-    }
-    Ok(is_block)
+    device_key_for(&md)
+        .map(|(key, _, is_block)| (key, is_block))
+        .ok_or_else(|| {
+            BackingOpenError::NotBlockOrFile {
+                path: path.to_path_buf(),
+            }
+            .into()
+        })
+}
+
+/// Stat `path` and derive its canonical [`DeviceKey`], returning typed
+/// [`BackingOpenError`] on missing, inaccessible, or non-block/non-file paths.
+pub fn stat_device_key(path: &Path) -> Result<DeviceKey> {
+    stat_device_info(path).map(|(key, _)| key)
 }
 
 const BLOCK_O_EXCL_RETRY_INTERVAL: Duration = Duration::from_millis(20);
@@ -535,7 +541,7 @@ fn open_with_o_excl_retry<T>(
 }
 
 fn open_exclusive_inner(path: &Path, access: AccessMode) -> Result<BackingInner> {
-    let is_block = stat_backing_is_block(path)?;
+    let (_, is_block) = stat_device_info(path)?;
 
     let flags = libc::O_CLOEXEC
         | if is_block {
@@ -604,12 +610,76 @@ pub(crate) fn open_exclusive_backing_any(
     }
 }
 
+fn open_exclusive_sorted_core<I, T>(
+    items: &[I],
+    path_of: impl Fn(&I) -> &Path,
+    mut open_one: impl FnMut(&I) -> Result<(DeviceKey, T)>,
+) -> Result<Vec<T>> {
+    let mut order: Vec<(DeviceKey, usize)> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| Ok((stat_device_key(path_of(item))?, i)))
+        .collect::<Result<_>>()?;
+    order.sort_by_key(|&(key, i)| (key, i));
+    if let Some(&[(key, i0), (_, i1)]) = order.windows(2).find(|w| w[0].0 == w[1].0) {
+        anyhow::bail!(
+            "duplicate target device ({key}) across {} and {}",
+            path_of(&items[i0]).display(),
+            path_of(&items[i1]).display(),
+        );
+    }
+
+    let mut slots: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
+    for (expected, i) in order {
+        let (actual, handle) = open_one(&items[i])?;
+        if actual != expected {
+            return Err(BackingOpenError::DeviceChanged {
+                path: path_of(&items[i]).to_path_buf(),
+                detail: format!(
+                    "changed identity before lock acquisition (expected {expected}, opened {actual})"
+                ),
+            }
+            .into());
+        }
+        slots[i] = Some(handle);
+    }
+    Ok(slots.into_iter().map(Option::unwrap).collect())
+}
+
+/// Open `paths` exclusively with compile-time capability `M` in ascending
+/// [`DeviceKey`] order, verifying each opened handle matches its pre-open
+/// `DeviceKey` and returning handles in caller slice order.
+pub fn open_exclusive_sorted<M: AccessKind>(
+    paths: &[impl AsRef<Path>],
+) -> Result<Vec<ExclusiveBacking<M>>> {
+    open_exclusive_sorted_core(paths, AsRef::as_ref, |p| {
+        let b = open_exclusive_backing::<M>(p.as_ref())?;
+        Ok((b.key(), b))
+    })
+}
+
+/// Open `(path, access)` targets exclusively in ascending [`DeviceKey`] order,
+/// verifying each opened handle matches its pre-open `DeviceKey` and returning
+/// handles in caller slice order.
+pub fn open_exclusive_sorted_any(
+    targets: &[(&Path, AccessMode)],
+) -> Result<Vec<AnyExclusiveBacking>> {
+    open_exclusive_sorted_core(
+        targets,
+        |(p, _)| *p,
+        |&(path, access)| {
+            let b = open_exclusive_backing_any(path, access)?;
+            Ok((b.key(), b))
+        },
+    )
+}
+
 /// Open `path` strictly read-only and locklessly for discovery/inspection.
 ///
 /// Block devices are opened with `O_RDONLY | O_CLOEXEC | O_DIRECT` (never
 /// `flock`, never `O_EXCL`). Regular files are opened with `O_RDONLY | O_CLOEXEC`.
 pub fn open_inspect_backing(path: &Path) -> Result<InspectBacking> {
-    let is_block = stat_backing_is_block(path)?;
+    let (_, is_block) = stat_device_info(path)?;
 
     let flags = libc::O_CLOEXEC | if is_block { libc::O_DIRECT } else { 0 };
     let file = OpenOptions::new()
@@ -1686,5 +1756,91 @@ mod tests {
         .unwrap_err();
         assert_eq!(perr.raw_os_error(), Some(libc::EACCES));
         assert_eq!(perm_attempts, 1);
+    }
+
+    #[test]
+    fn open_exclusive_sorted_opens_in_device_key_order_preserves_caller_order_and_rejects_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut created: Vec<(DeviceKey, PathBuf)> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("disk{i}.img"));
+                fs::File::create(&p).unwrap().set_len(16 * 1024).unwrap();
+                (stat_device_key(&p).unwrap(), p)
+            })
+            .collect();
+        created.sort_by_key(|(k, _)| *k);
+        let expected_ascending: Vec<DeviceKey> = created.iter().map(|(k, _)| *k).collect();
+        // Present targets in strictly descending DeviceKey order (worst-case caller order).
+        let caller_paths: Vec<PathBuf> = created.iter().rev().map(|(_, p)| p.clone()).collect();
+        let expected_caller_keys: Vec<DeviceKey> =
+            expected_ascending.iter().rev().copied().collect();
+
+        // 1. Verify open order is strictly ascending DeviceKey while return order matches caller.
+        let mut opened_order = Vec::new();
+        let handles = open_exclusive_sorted_core(&caller_paths, AsRef::as_ref, |p| {
+            let b = open_exclusive_backing::<ReadWrite>(p.as_ref())?;
+            opened_order.push(b.key());
+            Ok((b.key(), b))
+        })
+        .unwrap();
+        assert_eq!(opened_order, expected_ascending);
+        assert_eq!(
+            handles
+                .iter()
+                .map(ExclusiveBacking::key)
+                .collect::<Vec<_>>(),
+            expected_caller_keys
+        );
+        drop(handles);
+
+        // 2. Public `open_exclusive_sorted` and `open_exclusive_sorted_any` preserve caller order and access modes.
+        let ro_handles = open_exclusive_sorted::<ReadOnly>(&caller_paths).unwrap();
+        assert_eq!(
+            ro_handles
+                .iter()
+                .map(ExclusiveBacking::key)
+                .collect::<Vec<_>>(),
+            expected_caller_keys
+        );
+        drop(ro_handles);
+
+        let mixed_targets = [
+            (caller_paths[0].as_path(), AccessMode::ReadOnly),
+            (caller_paths[1].as_path(), AccessMode::ReadWrite),
+            (caller_paths[2].as_path(), AccessMode::ReadOnly),
+        ];
+        let mixed = open_exclusive_sorted_any(&mixed_targets).unwrap();
+        assert_eq!(
+            mixed
+                .iter()
+                .map(|b| (b.key(), b.access()))
+                .collect::<Vec<_>>(),
+            vec![
+                (expected_caller_keys[0], AccessMode::ReadOnly),
+                (expected_caller_keys[1], AccessMode::ReadWrite),
+                (expected_caller_keys[2], AccessMode::ReadOnly),
+            ]
+        );
+        drop(mixed);
+
+        // 3. Reject DeviceKey swap TOCTOU (symlink retargeted between stat and open).
+        let swap_link = dir.path().join("swap_link.img");
+        std::os::unix::fs::symlink(&created[0].1, &swap_link).unwrap();
+        let err =
+            open_exclusive_sorted_core(std::slice::from_ref(&swap_link), AsRef::as_ref, |p| {
+                fs::remove_file(p)?;
+                std::os::unix::fs::symlink(&created[1].1, p)?;
+                let b = open_exclusive_backing::<ReadWrite>(p)?;
+                Ok((b.key(), b))
+            })
+            .err()
+            .expect("DeviceKey swap between stat and open must fail");
+        assert!(
+            matches!(
+                err.downcast_ref::<BackingOpenError>(),
+                Some(BackingOpenError::DeviceChanged { .. })
+            ),
+            "expected BackingOpenError::DeviceChanged, got: {err:#}"
+        );
     }
 }

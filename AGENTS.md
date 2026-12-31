@@ -100,11 +100,15 @@ crate.
 - **Centralized backing-device opens:** in `ferraid-datapath` and
   `ferraid-control`, all live/offline backing opens must go through
   `ferraid-datapath::disk::device`: `ExclusiveBacking<M: AccessKind>`
-  (`open_exclusive_backing<M: AccessKind>` and runtime-mode
-  `open_exclusive_backing_any` returning `AnyExclusiveBacking`:
+  (`open_exclusive_backing<M: AccessKind>`, sorted multi-target
+  `open_exclusive_sorted<M: AccessKind>` / `open_exclusive_sorted_any`, and
+  runtime-mode `open_exclusive_backing_any` returning `AnyExclusiveBacking`:
   `O_CLOEXEC | O_DIRECT | O_EXCL` plus udev-tolerant `flock(LOCK_EX | LOCK_NB)`
-  on Linux block devices) or `InspectBacking` (`open_inspect_backing`: strictly
-  lockless `O_RDONLY | O_CLOEXEC | O_DIRECT` on block devices). Direct
+  on Linux block devices), `ClaimSession<L>` (`ferraid-datapath::disk::assemble`:
+  type-enforced `store -> host_staging -> pool_lock` drop order for claiming
+  GPT config slices and staging host `config.img`/`intent_*.img`), or
+  `InspectBacking` (`open_inspect_backing`: strictly lockless
+  `O_RDONLY | O_CLOEXEC | O_DIRECT` on block devices). Direct
   `FileDev::open` / `FileDev::open_locked` calls in non-test
   `ferraid-datapath` / `ferraid-control` code are blocked by the
   `no_unwrapped_file_dev_opens_in_production` unit test.

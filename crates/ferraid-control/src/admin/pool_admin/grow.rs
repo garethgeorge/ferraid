@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::blockdev::AlignedBuf;
@@ -9,8 +9,8 @@ use ferraid_core::meta::{
     ArrayMeta, Guid, IntentPlacement, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
 };
 use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, ParityKind};
-use ferraid_datapath::disk::device::AnyExclusiveBacking;
-use ferraid_datapath::disk::host_config::pool_intent_path;
+use ferraid_datapath::disk::assemble::ClaimSession;
+use ferraid_datapath::disk::device::{AnyExclusiveBacking, InspectBacking};
 use ferraid_datapath::disk::member_format::{
     format_parity_intent, intent_params_with_epoch, zero_ab_header_pages,
 };
@@ -24,10 +24,11 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
 use crate::admin::pool_create::{
-    DataInitMode, HostFileStaging, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
-    check_planned_on_disk_intent_len, commit_planned_member, enforce_planned_targets,
-    format_committed_on_disk_intent, open_exclusive_members, open_inspect_all, plan_member_targets,
-    reject_unplanned_outcomes,
+    DataInitMode, MemberSpec, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
+    check_planned_on_disk_intent_len, check_planned_parity_targets, commit_planned_member,
+    enforce_planned_targets, format_committed_on_disk_intent, member_target_inputs,
+    open_exclusive_members, open_inspect_all, plan_member_targets, planned_data_usables,
+    reject_unplanned_outcomes, stage_parity_host_intent,
 };
 
 use super::{expand_parity_intent_clean, mark_all_parity_dirty, sync_and_commit_offline_update};
@@ -123,13 +124,6 @@ fn effective_clear_mode(opts: &AddOptions) -> DataClearMode {
 struct AllocatedAddSlots {
     data_slots: Vec<u8>,
     parity_kinds: Vec<ParityKind>,
-}
-
-struct AddTargetSpec<'a> {
-    role: MemberRole,
-    slot: u8,
-    label: String,
-    path: &'a Path,
 }
 
 fn check_add_dedup(
@@ -229,11 +223,11 @@ fn build_add_specs<'a>(
     new_data: &'a [PathBuf],
     new_parity: &'a [PathBuf],
     slots: &AllocatedAddSlots,
-) -> Vec<AddTargetSpec<'a>> {
+) -> Vec<MemberSpec<'a>> {
     new_data
         .iter()
         .zip(&slots.data_slots)
-        .map(|(p, &slot)| AddTargetSpec {
+        .map(|(p, &slot)| MemberSpec {
             role: MemberRole::Data,
             slot,
             label: format!("data-{slot}"),
@@ -245,7 +239,7 @@ fn build_add_specs<'a>(
                 .zip(&slots.parity_kinds)
                 .map(|(p, &kind)| {
                     let slot = kind as u8;
-                    AddTargetSpec {
+                    MemberSpec {
                         role: MemberRole::Parity,
                         slot,
                         label: format!("parity-{slot}"),
@@ -266,7 +260,7 @@ fn format_add_summary(pool_name: &str, n_data: usize, n_parity: usize) -> String
 
 fn plan_add(
     view: &PoolView<'_>,
-    specs: &[AddTargetSpec<'_>],
+    specs: &[MemberSpec<'_>],
     n_new_data: usize,
     n_new_parity: usize,
     opts: &AddOptions,
@@ -303,70 +297,43 @@ fn plan_add(
 
     let eff_clear = effective_clear_mode(opts);
     let (parity_cover, new_data_usables) = if planned.layouts.iter().all(Option::is_some) {
-        let mut new_data_usables = Vec::with_capacity(n_new_data);
-        let mut new_parity_usables = Vec::with_capacity(n_new_parity);
-        for (spec, layout_opt) in specs.iter().zip(&planned.layouts) {
-            let item = layout_opt.as_ref().expect("all_planned");
-            let usable = item.usable_bytes_aligned(spec.role, io_align)?;
-            match spec.role {
-                MemberRole::Data => new_data_usables.push(usable),
-                MemberRole::Parity => new_parity_usables.push((spec, usable)),
-            }
-        }
+        let new_data_usables = planned_data_usables(specs, &planned.layouts, io_align)?;
         let pc = compute_and_check_add_parity_cover(
             view.meta,
             &layout,
             new_data_usables.iter().copied(),
             io_align,
         )?;
-        let req_intent_len =
-            intent_params_with_epoch([0; 16], [0; 16], view.meta.region_size, pc, 0)
-                .device_len_required();
-        for (spec, usable) in new_parity_usables {
-            if usable < pc {
-                bail!(
-                    "{} ({}) is too small: {usable} usable bytes < required {pc} bytes",
-                    spec.label,
-                    spec.path.display()
-                );
-            }
-        }
-        if intent_placement.has_disk_intent() {
-            for (spec, layout_opt) in specs.iter().zip(&planned.layouts) {
-                if spec.role == MemberRole::Parity {
+        check_planned_parity_targets(
+            specs,
+            &planned.layouts,
+            io_align,
+            intent_placement,
+            view.meta.region_size,
+            pc,
+            false,
+        )?;
+        if intent_placement.has_disk_intent() && pc > view.meta.parity_cover() {
+            let req_intent_len =
+                intent_params_with_epoch([0; 16], [0; 16], view.meta.region_size, pc, 0)
+                    .device_len_required();
+            for m in view.meta.members_of(MemberRole::Parity) {
+                if m.state != MemberState::Ok {
+                    continue;
+                }
+                if let Some((intent_len, path)) = view
+                    .present
+                    .parity_intent_len_and_path(m.part_uuid.as_guid())
+                {
                     check_planned_on_disk_intent_len(
-                        &spec.label,
-                        spec.path,
-                        layout_opt
-                            .as_ref()
-                            .expect("all_planned")
-                            .planned_intent_len(),
+                        &m.label(),
+                        path,
+                        intent_len,
                         req_intent_len,
                         view.meta.region_size,
                         pc,
                         false,
                     )?;
-                }
-            }
-            if pc > view.meta.parity_cover() {
-                for m in view.meta.members_of(MemberRole::Parity) {
-                    if m.state != MemberState::Ok {
-                        continue;
-                    }
-                    if let Some((intent_len, path)) = view
-                        .present
-                        .parity_intent_len_and_path(m.part_uuid.as_guid())
-                    {
-                        check_planned_on_disk_intent_len(
-                            &m.label(),
-                            path,
-                            intent_len,
-                            req_intent_len,
-                            view.meta.region_size,
-                            pc,
-                            false,
-                        )?;
-                    }
                 }
             }
         }
@@ -512,16 +479,8 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             .collect();
         let opened = open_inspect_all(&all_paths)?;
         let specs = build_add_specs(self.new_data, self.new_parity, &slots);
-        let inputs: Vec<MemberTargetInput<'_>> = specs
-            .iter()
-            .zip(&opened)
-            .map(|(spec, b)| MemberTargetInput {
-                path: spec.path,
-                label: spec.label.clone(),
-                role: spec.role,
-                backing: b.as_backing_ref(),
-            })
-            .collect();
+        let inputs =
+            member_target_inputs(&specs, opened.iter().map(InspectBacking::as_backing_ref));
         let pa = plan_add(
             &view,
             &specs,
@@ -542,27 +501,17 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         let view = PoolView::from_offline(lp);
         let slots = validate_add_pre_open(&view, self.new_data, self.new_parity, self.opts)?;
         let specs = build_add_specs(self.new_data, self.new_parity, &slots);
-        let open_specs: Vec<(MemberRole, String, &Path)> = specs
-            .iter()
-            .map(|s| (s.role, s.label.clone(), s.path))
-            .collect();
         let eff_clear = effective_clear_mode(self.opts);
         let online_clear_data = eff_clear == DataClearMode::Clear;
         let opened =
-            open_exclusive_members(&open_specs, view.meta.config_placement, self.opts.data_init)?;
+            open_exclusive_members(&specs, view.meta.config_placement, self.opts.data_init)?;
 
         let io_align = u64::from(view.meta.io_align);
         let pa = {
-            let inputs: Vec<MemberTargetInput<'_>> = specs
-                .iter()
-                .zip(&opened)
-                .map(|(spec, b)| MemberTargetInput {
-                    path: spec.path,
-                    label: spec.label.clone(),
-                    role: spec.role,
-                    backing: b.as_backing_ref(),
-                })
-                .collect();
+            let inputs = member_target_inputs(
+                &specs,
+                opened.iter().map(AnyExclusiveBacking::as_backing_ref),
+            );
             plan_add(
                 &view,
                 &specs,
@@ -577,7 +526,6 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         })?;
 
         let array_uuid = *lp.meta.array_guid.as_bytes();
-        let pool_id = lp.meta.array_guid.to_hex();
         let region_size = lp.meta.region_size;
         let full_region_count = pa.parity_cover.div_ceil(region_size).max(1);
         let intent_dir = self
@@ -592,7 +540,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         // BEFORE any disk GPT write or config commit. Under `IntentPlacement::OnDisk`,
         // each new parity disk formats its own GPT Partition 3 before config commit.
         // Existing parities are NOT dirtied for `--parity` adds.
-        let mut staging = HostFileStaging::new();
+        let mut session = ClaimSession::new(());
         let mut new_parity_initialized = 0usize;
         if intent_placement == IntentPlacement::Host {
             for (spec, layout_opt) in specs.iter().zip(&pa.planned.layouts) {
@@ -604,15 +552,13 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
                     .expect("verified Ok in enforce_planned_targets");
                 let staged_mm =
                     layout.staged_member_meta(MemberRole::Parity, spec.slot, io_align)?;
-                let iparams = intent_params_with_epoch(
-                    array_uuid,
-                    *staged_mm.part_uuid.as_bytes(),
-                    region_size,
+                let (iparams, idev) = stage_parity_host_intent(
+                    &mut session,
+                    &intent_dir,
+                    &lp.meta,
+                    &staged_mm,
                     pa.parity_cover,
-                    0,
-                );
-                let ipath = pool_intent_path(&intent_dir, &pool_id, &staged_mm.part_uuid.to_hex());
-                let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
+                )?;
                 smol::block_on(format_parity_intent(idev, &iparams))
                     .with_context(|| format!("initialize intent log for added {}", spec.label))?;
                 new_parity_initialized += 1;
@@ -660,15 +606,8 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
 
         for ((spec, open_handle), layout_opt) in specs.iter().zip(opened).zip(pa.planned.layouts) {
             let layout = layout_opt.expect("verified Ok in enforce_planned_targets");
-            let mut committed = commit_planned_member(
-                spec.path,
-                spec.role,
-                spec.slot,
-                io_align,
-                open_handle,
-                layout,
-            )
-            .with_context(|| format!("format added disk {}", spec.path.display()))?;
+            let mut committed = commit_planned_member(spec, io_align, open_handle, layout)
+                .with_context(|| format!("format added disk {}", spec.path.display()))?;
             wrote_block_gpt |= committed.wrote_block_gpt;
 
             let part_uuid = committed.member.part_uuid;
@@ -700,8 +639,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
                 }
                 if spec.role == MemberRole::Parity && intent_placement == IntentPlacement::OnDisk {
                     format_committed_on_disk_intent(
-                        &spec.label,
-                        spec.path,
+                        spec,
                         committed.intent_slice.take(),
                         array_uuid,
                         part_uuid,
@@ -746,7 +684,8 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             },
         )?;
 
-        staging.disarm();
+        session.disarm_host_staging();
+        drop(session);
         drop(held_locks);
         drop(locked);
         if wrote_block_gpt {

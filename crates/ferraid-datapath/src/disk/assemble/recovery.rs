@@ -16,18 +16,16 @@ use ferraid_core::meta::{
     ArrayMeta, ConfigPlacement, Guid, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
 
-use super::backing_store::BackingStore;
-use super::phase1::{check_pool_locality, resolve_partition_leaf_for_member};
-use super::{AssembleError, OpenPoolOptions, collect_missing_active_members};
-use crate::disk::device::{AccessMode, DeviceKey};
-use crate::disk::fs_atomic::CreatedPathsGuard;
-use crate::disk::gpt::FERRAID_META_TYPE_GUID;
-use crate::disk::host_config::{
-    CONFIG_IMG_FILENAME, create_or_ensure_config_img, normalized_hex_prefix,
-    resolve_host_config_dir,
+use super::backing_store::{BackingStore, ClaimSession};
+use super::phase1::{
+    bind_selected_members, check_pool_locality, resolve_partition_leaf_for_member,
 };
-use crate::disk::identity_bind::{CandidateDevice, bind_array_members};
-use crate::disk::probe::{ProbedConfigSlice, ProbedDisk};
+use super::{AssembleError, OpenPoolOptions, require_active_members_present};
+use crate::disk::device::{AccessMode, DeviceKey};
+use crate::disk::host_config::{
+    CONFIG_IMG_FILENAME, normalized_hex_prefix, resolve_host_config_dir,
+};
+use crate::disk::probe::ProbedConfigSlice;
 use crate::disk::select::{
     PoolLocality, SelectPoolOptions, SelectedPool, classify_pool_locality, select_pool,
 };
@@ -62,12 +60,9 @@ pub struct RecoverySnapshot {
 pub struct OpenedRecoveryPool<L> {
     pub snapshot: RecoverySnapshot,
     active_replicas: Vec<(FileDev, ReplicaId)>,
-    /// Declared after `active_replicas` so sliced `FileDev` handles close
-    /// before exclusive locks and any host-staging rollback run.
-    _store: BackingStore,
-    host_staging: CreatedPathsGuard,
-    /// Released last (strict reverse of global lock order).
-    _pool_lock: L,
+    /// Declared LAST so `active_replicas` closes cloned `FileDev` handles
+    /// BEFORE `session` drops `store` -> `host_staging` -> `pool_lock`.
+    session: ClaimSession<L>,
 }
 
 impl<L> OpenedRecoveryPool<L> {
@@ -91,7 +86,7 @@ impl<L> OpenedRecoveryPool<L> {
             op: "force-adopt config replica",
             source,
         })?;
-        self.host_staging.disarm();
+        self.session.disarm_host_staging();
         Ok((mirror.seqno(), count, mirror.current()))
     }
 }
@@ -202,55 +197,36 @@ fn resolve_accept_target(
     // 4. Full UUID (meta_part_uuid or owning member part_uuid).
     // 5. Unique >= 4-char hex prefix of meta_part_uuid or owning member part_uuid.
     let mut matched: Vec<&RecoveryReplica> = Vec::new();
-
-    if lower == "host" || lower == "host:0" || lower == CONFIG_IMG_FILENAME {
-        matched.extend(readable.iter().copied().filter(|r| r.id.is_host()));
+    let mut try_tier = |pred: &dyn Fn(&RecoveryReplica) -> bool| {
+        if matched.is_empty() {
+            matched.extend(readable.iter().copied().filter(|r| pred(r)));
+        }
+    };
+    if matches!(lower.as_str(), "host" | "host:0") || lower == CONFIG_IMG_FILENAME {
+        try_tier(&|r| r.id.is_host());
     }
-    if matched.is_empty() {
-        matched.extend(
-            readable
-                .iter()
-                .copied()
-                .filter(|r| r.id.to_string().eq_ignore_ascii_case(spec)),
-        );
+    try_tier(&|r| r.id.to_string().eq_ignore_ascii_case(spec));
+    let target_path = Path::new(spec);
+    try_tier(&|r| path_matches(&r.path, target_path));
+    try_tier(&|r| {
+        r.label
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(spec))
+    });
+    if let Some(g) = parsed_guid {
+        try_tier(&|r| {
+            matches!(r.id, ReplicaId::Disk(mpu) if mpu.as_guid() == g)
+                || r.payload_part_uuid.is_some_and(|pu| pu.as_guid() == g)
+        });
     }
-    if matched.is_empty() {
-        let target_path = Path::new(spec);
-        matched.extend(
-            readable
-                .iter()
-                .copied()
-                .filter(|r| path_matches(&r.path, target_path)),
-        );
-    }
-    if matched.is_empty() {
-        matched.extend(readable.iter().copied().filter(|r| {
-            r.label
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case(spec))
-        }));
-    }
-    if matched.is_empty()
-        && let Some(g) = parsed_guid
-    {
-        matched.extend(readable.iter().copied().filter(|r| {
-            let meta_match = matches!(r.id, ReplicaId::Disk(mpu) if mpu.as_guid() == g);
-            let payload_match = r.payload_part_uuid.is_some_and(|pu| pu.as_guid() == g);
-            meta_match || payload_match
-        }));
-    }
-    if matched.is_empty()
-        && let Some(ref pfx) = hex_prefix
+    if let Some(ref pfx) = hex_prefix
         && pfx.len() >= 4
     {
-        matched.extend(readable.iter().copied().filter(|r| {
-            let meta_match =
-                matches!(r.id, ReplicaId::Disk(mpu) if mpu.to_hex().starts_with(pfx.as_str()));
-            let payload_match = r
-                .payload_part_uuid
-                .is_some_and(|pu| pu.to_hex().starts_with(pfx.as_str()));
-            meta_match || payload_match
-        }));
+        try_tier(&|r| {
+            matches!(r.id, ReplicaId::Disk(mpu) if mpu.to_hex().starts_with(pfx.as_str()))
+                || r.payload_part_uuid
+                    .is_some_and(|pu| pu.to_hex().starts_with(pfx.as_str()))
+        });
     }
 
     match matched.len() {
@@ -315,12 +291,7 @@ fn resolve_active_recovery_members(
     accepted_meta: &ArrayMeta,
     opts: &OpenPoolOptions,
 ) -> Result<Vec<(MetaPartUuid, ProbedConfigSlice)>> {
-    let all_cands: Vec<CandidateDevice> = selected
-        .disks
-        .iter()
-        .flat_map(ProbedDisk::to_bind_candidates)
-        .collect();
-    let bind_res = bind_array_members(accepted_meta, &all_cands);
+    let bind_res = bind_selected_members(selected, accepted_meta);
     let allow_leaf =
         opts.scan.includes_sys_block() && accepted_meta.config_placement == ConfigPlacement::Host;
 
@@ -345,22 +316,29 @@ fn resolve_active_recovery_members(
     }
 
     if !opts.allow_missing_disks {
-        let missing = collect_missing_active_members(accepted_meta, &BTreeSet::new(), |g| {
+        require_active_members_present(accepted_meta, &BTreeSet::new(), true, |g| {
             present_guids.contains(&g)
-        });
-        if !missing.is_empty() {
-            return Err(AssembleError::MissingMembers {
-                pool: accepted_meta.array_name.to_string(),
-                pool_guid: accepted_meta.array_guid.as_guid(),
-                missing,
-                overridable: true,
-            }
-            .into());
-        }
+        })?;
     }
 
     required.sort_by_key(|(_, s)| s.key);
     Ok(required)
+}
+
+fn read_recovery_doc(
+    dev: &FileDev,
+    array_guid: Guid,
+    pool_guid: PoolGuid,
+    op: &'static str,
+) -> Result<Option<DecodedConfigPage>> {
+    smol::block_on(read_best(dev, Some(&pool_guid))).map_err(|source| {
+        AssembleError::CorruptConfig {
+            pool_guid: array_guid,
+            op,
+            source,
+        }
+        .into()
+    })
 }
 
 struct InspectedRecovery {
@@ -424,13 +402,12 @@ fn collect_recovery_replicas(
             AccessMode::ReadOnly,
             false,
         )?;
-        let doc = smol::block_on(read_best(&slice, Some(&pool_guid))).map_err(|source| {
-            AssembleError::CorruptConfig {
-                pool_guid: selected.array_guid,
-                op: "inspect replica for recovery",
-                source,
-            }
-        })?;
+        let doc = read_recovery_doc(
+            &slice,
+            selected.array_guid,
+            pool_guid,
+            "inspect replica for recovery",
+        )?;
         if let Some(ref d) = doc {
             max_observed_seqno = max_observed_seqno.max(d.seqno);
         }
@@ -449,13 +426,12 @@ fn collect_recovery_replicas(
         && cfg_path.is_file()
     {
         let (hdev, _) = ro_store.open_host_config(cfg_path, AccessMode::ReadOnly, false)?;
-        let doc = smol::block_on(read_best(&hdev, Some(&pool_guid))).map_err(|source| {
-            AssembleError::CorruptConfig {
-                pool_guid: selected.array_guid,
-                op: "inspect host replica for recovery",
-                source,
-            }
-        })?;
+        let doc = read_recovery_doc(
+            &hdev,
+            selected.array_guid,
+            pool_guid,
+            "inspect host replica for recovery",
+        )?;
         if let Some(ref d) = doc {
             max_observed_seqno = max_observed_seqno.max(d.seqno);
         }
@@ -489,6 +465,55 @@ fn collect_recovery_replicas(
     })
 }
 
+impl InspectedRecovery {
+    fn into_snapshot(self, max_observed_seqno: u64) -> RecoverySnapshot {
+        RecoverySnapshot {
+            array_guid: self.selected.array_guid,
+            pool_guid: self.pool_guid,
+            locality: self.locality,
+            host_config_dir: self.host_config_dir,
+            accepted: self.accepted,
+            accepted_doc: self.accepted_doc,
+            max_observed_seqno,
+            replicas: self.replicas,
+        }
+    }
+}
+
+fn verify_claimed_recovery_doc(
+    dev: &FileDev,
+    id: ReplicaId,
+    path: &Path,
+    op: &'static str,
+    inspected: &InspectedRecovery,
+    max_observed_seqno: &mut u64,
+) -> Result<()> {
+    let doc = read_recovery_doc(dev, inspected.selected.array_guid, inspected.pool_guid, op)?;
+    if let Some(ref d) = doc {
+        *max_observed_seqno = (*max_observed_seqno).max(d.seqno);
+    }
+    if id == inspected.accepted.id {
+        let unchanged = doc.as_ref().is_some_and(|d| {
+            d.seqno == inspected.accepted_doc.seqno
+                && d.payload_hash == inspected.accepted_doc.payload_hash
+        });
+        if !unchanged {
+            let what = match id {
+                ReplicaId::Disk(mpu) => format!("disk replica {mpu}"),
+                ReplicaId::Host(_) => "host config replica".to_string(),
+            };
+            return Err(AssembleError::DeviceDrift {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "accepted {what} changed between probe and exclusive claim; retry recovery"
+                ),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
 /// Strictly lockless preview for `ferraid pool recover --accept-replica <target>`.
 ///
 /// Bypasses `ConfigMirror::read_agree`, reads every discovered disk Partition 2
@@ -500,16 +525,8 @@ pub fn inspect_replicas_for_recovery(
     accept_target: &str,
 ) -> Result<RecoverySnapshot> {
     let inspected = collect_recovery_replicas(opts, accept_target)?;
-    Ok(RecoverySnapshot {
-        array_guid: inspected.selected.array_guid,
-        pool_guid: inspected.pool_guid,
-        locality: inspected.locality,
-        host_config_dir: inspected.host_config_dir,
-        accepted: inspected.accepted,
-        accepted_doc: inspected.accepted_doc,
-        max_observed_seqno: inspected.max_observed_seqno,
-        replicas: inspected.replicas,
-    })
+    let max_seq = inspected.max_observed_seqno;
+    Ok(inspected.into_snapshot(max_seq))
 }
 
 /// Locked exclusive open for `ferraid pool recover --accept-replica <target>`.
@@ -530,7 +547,7 @@ pub fn open_replicas_for_recovery<L>(
     acquire_lock: impl FnOnce(Guid) -> Result<L>,
 ) -> Result<OpenedRecoveryPool<L>> {
     let (pre_selected, _, _, _) = select_pool_for_recovery(opts)?;
-    let pool_lock = acquire_lock(pre_selected.array_guid)?;
+    let mut session = ClaimSession::new(acquire_lock(pre_selected.array_guid)?);
 
     // Inspect candidates locklessly RO under `PoolLockGuard` before claiming
     // any exclusive disk handle, rejecting duplicate MetaPartUuids upfront and
@@ -547,90 +564,47 @@ pub fn open_replicas_for_recovery<L>(
         .into());
     }
 
-    // Declared BEFORE `store` so any failure closes open fds first and rolls
-    // back newly created host files/dirs.
-    let mut host_staging = CreatedPathsGuard::new();
-    let mut store = BackingStore::new();
-
     // Build a single DeviceKey-sorted disk claim plan containing ONLY:
     // - active `Ok` config-bearing disks (`ReadWrite`, `is_active = true`)
     // - optional non-active accepted disk (`ReadOnly`, `is_active = false`)
     // Retired/failed disks not needed here are never opened RW or locked.
-    struct DiskClaim {
-        access: AccessMode,
-        slices: Vec<(MetaPartUuid, ProbedConfigSlice, bool)>,
-    }
-    let mut disk_claims: BTreeMap<DeviceKey, DiskClaim> = BTreeMap::new();
+    type DiskClaimEntry = (AccessMode, Vec<(MetaPartUuid, ProbedConfigSlice, bool)>);
+    let mut disk_claims: BTreeMap<DeviceKey, DiskClaimEntry> = BTreeMap::new();
     let mut active_meta_uuids: BTreeSet<MetaPartUuid> = BTreeSet::new();
-    for (mpu, rep) in inspected.required_disks {
-        if !active_meta_uuids.insert(mpu) {
-            continue;
+    let mut push_claim =
+        |mpu: MetaPartUuid, rep: &ProbedConfigSlice, access: AccessMode, active: bool| {
+            let entry = disk_claims
+                .entry(rep.key)
+                .or_insert_with(|| (access, Vec::new()));
+            entry.0 = entry.0.max(access);
+            entry.1.push((mpu, rep.clone(), active));
+        };
+    for (mpu, rep) in &inspected.required_disks {
+        if active_meta_uuids.insert(*mpu) {
+            push_claim(*mpu, rep, AccessMode::ReadWrite, true);
         }
-        let entry = disk_claims.entry(rep.key).or_insert_with(|| DiskClaim {
-            access: AccessMode::ReadWrite,
-            slices: Vec::new(),
-        });
-        entry.access = AccessMode::ReadWrite;
-        entry.slices.push((mpu, rep, true));
     }
-    if let Some((acc_mpu, acc_rep)) = inspected.accepted_disk_slice
+    if let Some((acc_mpu, ref acc_rep)) = inspected.accepted_disk_slice
         && !active_meta_uuids.contains(&acc_mpu)
     {
-        let entry = disk_claims.entry(acc_rep.key).or_insert_with(|| DiskClaim {
-            access: AccessMode::ReadOnly,
-            slices: Vec::new(),
-        });
-        entry.slices.push((acc_mpu, acc_rep, false));
+        push_claim(acc_mpu, acc_rep, AccessMode::ReadOnly, false);
     }
 
     let mut active_replicas: Vec<(FileDev, ReplicaId)> = Vec::new();
     let mut max_observed_seqno = inspected.max_observed_seqno;
 
     // Pass 1: Exclusive disk opens strictly in ascending DeviceKey order.
-    for (key, claim) in disk_claims {
-        for (mpu, rep, is_active) in claim.slices {
-            let slice = store.slice_file_dev(
-                key,
+    for (_, (access, slices)) in disk_claims {
+        for (mpu, rep, is_active) in slices {
+            let slice = session.claim_config_slice(&rep, mpu, access)?;
+            verify_claimed_recovery_doc(
+                &slice,
+                ReplicaId::Disk(mpu),
                 &rep.path,
-                rep.slice_off,
-                rep.slice_len,
-                claim.access,
-                true,
+                "verify claimed replica for recovery",
+                &inspected,
+                &mut max_observed_seqno,
             )?;
-            store.verify_claimed_slice(
-                key,
-                &rep.path,
-                mpu.into(),
-                rep.slice_off,
-                rep.slice_len,
-                Some(FERRAID_META_TYPE_GUID),
-                rep.is_whole_container(),
-            )?;
-            let doc = smol::block_on(read_best(&slice, Some(&inspected.pool_guid))).map_err(
-                |source| AssembleError::CorruptConfig {
-                    pool_guid: inspected.selected.array_guid,
-                    op: "verify claimed replica for recovery",
-                    source,
-                },
-            )?;
-            if let Some(ref d) = doc {
-                max_observed_seqno = max_observed_seqno.max(d.seqno);
-            }
-            if ReplicaId::Disk(mpu) == inspected.accepted.id {
-                let unchanged = doc.as_ref().is_some_and(|d| {
-                    d.seqno == inspected.accepted_doc.seqno
-                        && d.payload_hash == inspected.accepted_doc.payload_hash
-                });
-                if !unchanged {
-                    return Err(AssembleError::DeviceDrift {
-                        path: rep.path.clone(),
-                        detail: format!(
-                            "accepted disk replica {mpu} changed between probe and exclusive claim; retry recovery"
-                        ),
-                    }
-                    .into());
-                }
-            }
             if is_active {
                 active_replicas.push((slice, ReplicaId::Disk(mpu)));
             }
@@ -639,34 +613,15 @@ pub fn open_replicas_for_recovery<L>(
 
     // Pass 2: Stage and lock host `config.img` strictly LAST (after all disks).
     if let Some(ref cfg_path) = inspected.selected.host_config_path {
-        let res = create_or_ensure_config_img(cfg_path)
-            .with_context(|| format!("stage host config {}", cfg_path.display()))?;
-        host_staging.record(cfg_path, res);
-        let (hdev, _) = store.open_host_config(cfg_path, AccessMode::ReadWrite, true)?;
-        let doc =
-            smol::block_on(read_best(&hdev, Some(&inspected.pool_guid))).map_err(|source| {
-                AssembleError::CorruptConfig {
-                    pool_guid: inspected.selected.array_guid,
-                    op: "verify claimed host replica for recovery",
-                    source,
-                }
-            })?;
-        if let Some(ref d) = doc {
-            max_observed_seqno = max_observed_seqno.max(d.seqno);
-        }
-        if inspected.accepted.id == ReplicaId::Host(0) {
-            let unchanged = doc.as_ref().is_some_and(|d| {
-                d.seqno == inspected.accepted_doc.seqno
-                    && d.payload_hash == inspected.accepted_doc.payload_hash
-            });
-            if !unchanged {
-                return Err(AssembleError::DeviceDrift {
-                    path: cfg_path.clone(),
-                    detail: "accepted host config replica changed between probe and exclusive claim; retry recovery".into(),
-                }
-                .into());
-            }
-        }
+        let hdev = session.stage_host_config(cfg_path)?;
+        verify_claimed_recovery_doc(
+            &hdev,
+            ReplicaId::Host(0),
+            cfg_path,
+            "verify claimed host replica for recovery",
+            &inspected,
+            &mut max_observed_seqno,
+        )?;
         active_replicas.push((hdev, ReplicaId::Host(0)));
     }
 
@@ -680,22 +635,9 @@ pub fn open_replicas_for_recovery<L>(
         .into());
     }
 
-    let snapshot = RecoverySnapshot {
-        array_guid: inspected.selected.array_guid,
-        pool_guid: inspected.pool_guid,
-        locality: inspected.locality,
-        host_config_dir: inspected.host_config_dir,
-        accepted: inspected.accepted,
-        accepted_doc: inspected.accepted_doc,
-        max_observed_seqno,
-        replicas: inspected.replicas,
-    };
-
     Ok(OpenedRecoveryPool {
-        snapshot,
+        snapshot: inspected.into_snapshot(max_observed_seqno),
         active_replicas,
-        _store: store,
-        host_staging,
-        _pool_lock: pool_lock,
+        session,
     })
 }

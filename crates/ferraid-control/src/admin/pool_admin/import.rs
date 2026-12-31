@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -6,19 +6,17 @@ use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::meta::{
-    ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, MetaPartUuid, PoolGuid, PoolName,
+    ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid, PoolName,
 };
 use ferraid_datapath::disk::assemble::{
-    AssembleError, find_missing_active_members_in_selected, phase1_lockless_consensus,
+    ClaimSession, active_ok_disk_slices, check_phase_drift,
+    find_missing_active_members_in_selected, phase1_lockless_consensus, require_no_missing_members,
 };
-use ferraid_datapath::disk::device::{
-    DeviceKey, ReadWrite, open_exclusive_backing, open_inspect_backing,
-};
+use ferraid_datapath::disk::device::{AccessMode, open_inspect_backing};
 use ferraid_datapath::disk::host_config::{
     effective_intent_dir, find_host_pool_name_collision, host_config_path_for_pool,
-    pool_intent_path, resolve_host_config_dir,
+    resolve_host_config_dir,
 };
-use ferraid_datapath::disk::member_format::intent_params_with_epoch;
 use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
 use ferraid_datapath::disk::preflight::{InspectedDevice, inspect_backing};
 use ferraid_datapath::disk::probe::{ProbedConfigSlice, ScanConfig};
@@ -28,9 +26,24 @@ use ferraid_datapath::disk::select::{
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{OfflineOp, verify_expected_plan};
-use crate::admin::pool_create::HostFileStaging;
+use crate::admin::pool_create::stage_parity_host_intent;
 
 use super::acquire_pool_lock_for;
+
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static IMPORT_AFTER_PHASE1_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_import_after_phase1_hook() {
+    IMPORT_AFTER_PHASE1_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
 
 // ---- Offline `import` ------------------------------------------------------
 
@@ -155,31 +168,13 @@ fn select_import_pool(op: &ImportPoolOp<'_>) -> Result<ImportSelection> {
     )?;
     if !op.allow_missing_disks {
         let missing = find_missing_active_members_in_selected(&selected, &meta, op.scan, true);
-        if !missing.is_empty() {
-            return Err(AssembleError::MissingMembers {
-                pool: meta.array_name.to_string(),
-                pool_guid: meta.array_guid.as_guid(),
-                missing,
-                overridable: true,
-            }
-            .into());
-        }
+        require_no_missing_members(&meta, missing, true)?;
     }
-    let active_meta_uuids: BTreeSet<MetaPartUuid> = meta
-        .members
-        .iter()
-        .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid)
-        .collect();
-    let mut active_reps: Vec<ProbedConfigSlice> = selected
-        .disk_config_slices
-        .into_iter()
-        .filter(|rep| {
-            rep.part_uuid
-                .is_some_and(|mu| active_meta_uuids.contains(&mu))
-        })
-        .collect();
-    active_reps.sort_by_key(|r| r.key);
+    let active_reps: Vec<ProbedConfigSlice> =
+        active_ok_disk_slices(&meta, &selected.disk_config_slices, false)
+            .into_iter()
+            .cloned()
+            .collect();
     ensure!(
         !active_reps.is_empty(),
         "no active on-disk Partition 2 config replicas found for pool '{pool}'"
@@ -288,7 +283,13 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         let pool = self.pool.trim();
         let sel = select_import_pool(self)?;
         let array_guid = sel.array_guid;
-        let _pool_lock = acquire_pool_lock_for(self.run_dir, array_guid)?;
+        // Global lock order: lockless Phase 1 -> PoolLockGuard -> DeviceKey-sorted
+        // ExclusiveBacking(RW) -> host files, with type-enforced reverse drop order
+        // (`store -> host_staging -> pool_lock`) inside `ClaimSession`.
+        let mut session = ClaimSession::new(acquire_pool_lock_for(self.run_dir, array_guid)?);
+
+        #[cfg(test)]
+        run_import_after_phase1_hook();
 
         let locality = classify_pool_locality(array_guid, Some(&sel.host_dir));
         // When `LocalCorrupt && !self.force` with a previewed plan, check the
@@ -318,44 +319,30 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             sel.rename_target.is_some(),
         )?;
 
-        // RAII staging guard declared BEFORE open fds (`locked_devs` /
-        // `replica_inputs` / `mirror` / `preopened_intents`) so any error before
-        // `try_update` succeeds closes handles first and rolls back newly created
-        // host files/dirs.
-        let mut staging = HostFileStaging::new();
-
-        // Global lock order: PoolLockGuard -> ExclusiveBacking(RW) on active replicas sorted by DeviceKey -> host file.
-        let mut locked_devs: BTreeMap<DeviceKey, FileDev> = BTreeMap::new();
+        // Claim & TOCTOU-verify active Partition 2 replicas in ascending DeviceKey
+        // order (verifying `DeviceKey`, GPT `FERRAID_META_TYPE_GUID`, `meta_pu`,
+        // and slice bounds directly on each held exclusive fd).
+        let mut seen_keys = BTreeSet::new();
         let mut replica_inspected: Vec<InspectedDevice> = Vec::new();
         let mut replica_inputs: Vec<(FileDev, ReplicaId)> = Vec::new();
         for rep in &sel.active_reps {
             let meta_pu = rep
                 .part_uuid
                 .expect("filtered to Some in select_import_pool");
-            let fdev = if let Some(d) = locked_devs.get(&rep.key) {
-                d.clone()
-            } else {
-                let backing = open_exclusive_backing::<ReadWrite>(&rep.path)
-                    .with_context(|| format!("lock/open {}", rep.path.display()))?;
-                ensure!(
-                    backing.key() == rep.key,
-                    "device {} changed identity before lock acquisition; refusing import",
-                    rep.path.display()
-                );
-                replica_inspected.push(inspect_backing(&rep.path, backing.as_backing_ref())?);
-                let d = backing.into_file_dev()?;
-                locked_devs.insert(rep.key, d.clone());
-                d
-            };
-            let slice = fdev
-                .slice(rep.slice_off, rep.slice_len)
-                .with_context(|| format!("metadata slice on {}", rep.path.display()))?;
+            let slice = session.claim_config_slice(rep, meta_pu, AccessMode::ReadWrite)?;
+            if seen_keys.insert(rep.key) {
+                let bref = session
+                    .claimed_backing(rep.key)
+                    .expect("exclusive backing claimed above");
+                replica_inspected.push(inspect_backing(&rep.path, bref)?);
+            }
             replica_inputs.push((slice, ReplicaId::Disk(meta_pu)));
         }
 
-        // Verify disk consensus and preview plan BEFORE staging or scrubbing host
-        // `config.img`, so an aborted or stale-plan import never destroys forensic
-        // state on a pre-existing `LocalCorrupt` host file.
+        // Verify disk consensus, Phase-1-to-Phase-2 drift (even when unpreviewed),
+        // and preview plan BEFORE staging or scrubbing host `config.img`, so an
+        // aborted or drifted import never destroys forensic state on a pre-existing
+        // `LocalCorrupt` host file.
         let disk_mirror = smol::block_on(ConfigMirror::read_agree(
             replica_inputs.clone(),
             Some(&sel.pool_guid),
@@ -363,11 +350,15 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
         .with_context(|| format!("assemble config for import of '{pool}'"))?;
 
         let agreed = disk_mirror.current();
+        let disk_seqno = disk_mirror.seqno();
+        drop(disk_mirror);
+        check_phase_drift(sel.seqno, &sel.meta, disk_seqno, &agreed)?;
+
         let (live_plan, parity_cover) = plan_import(
             self,
             &sel,
             &agreed,
-            disk_mirror.seqno(),
+            disk_seqno,
             locality,
             &replica_inspected,
         )?;
@@ -382,38 +373,23 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
 
         // Pre-stage and lock `assume_clean` host intent files BEFORE touching host
         // `config.img` or committing so an unwritable intent dir leaves the pool untouched.
-        let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
+        let mut preopened_intents = Vec::new();
         if self.assume_clean {
-            let pool_id = agreed.array_guid.to_hex();
             for m in agreed.members_of(MemberRole::Parity) {
                 if m.state != MemberState::Ok || m.intent_part_uuid().is_some() {
                     continue;
                 }
-                let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-                let iparams = intent_params_with_epoch(
-                    *agreed.array_guid.as_bytes(),
-                    *m.part_uuid.as_bytes(),
-                    agreed.region_size,
+                preopened_intents.push(stage_parity_host_intent(
+                    &mut session,
+                    &intent_dir,
+                    &agreed,
+                    m,
                     parity_cover,
-                    m.parity_epoch(),
-                );
-                let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
-                preopened_intents.push((iparams, idev));
+                )?);
             }
         }
 
-        let active_meta_uuids: BTreeSet<MetaPartUuid> = agreed
-            .members
-            .iter()
-            .filter(|m| m.state == MemberState::Ok)
-            .filter_map(|m| m.meta_part_uuid)
-            .collect();
-        replica_inputs.retain(|(_, id)| match id {
-            ReplicaId::Disk(meta_uuid) => active_meta_uuids.contains(meta_uuid),
-            ReplicaId::Host(_) => true,
-        });
-
-        let hdev = staging.stage_config_img(&cfg_path)?;
+        let hdev = session.stage_host_config(&cfg_path)?;
         if locality == PoolLocality::LocalCorrupt {
             let zero_page =
                 ferraid_core::blockdev::AlignedBuf::new(ferraid_core::format::sealed::PAGE_SIZE);
@@ -445,17 +421,22 @@ impl<'a> OfflineOp for ImportPoolOp<'a> {
             }
         }))
         .context("commit imported pool config")?;
-        staging.disarm();
+        session.disarm_host_staging();
 
         let final_meta = mirror.current();
         drop(mirror);
-        drop(locked_devs);
 
+        // Seal clean host intent logs strictly AFTER `mirror.try_update` succeeds
+        // (and while `session` still holds `PoolLockGuard` and exclusive disk locks)
+        // so an aborted import never overwrites a pre-existing dirty `intent_*.img`
+        // file to clean; a crash after `try_update` and before `set_clean_shutdown`
+        // leaves the intent header missing/dirty, conservatively triggering resync.
         for (iparams, idev) in preopened_intents {
             let log = smol::block_on(IntentLog::create(idev, iparams))
                 .context("init clean imported intent")?;
             smol::block_on(log.set_clean_shutdown()).context("seal clean imported intent")?;
         }
+        drop(session);
 
         Ok(ImportReport {
             array_name: final_meta.array_name.into_string(),

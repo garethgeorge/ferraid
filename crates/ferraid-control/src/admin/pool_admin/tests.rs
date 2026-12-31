@@ -5802,3 +5802,158 @@ fn rebind_rejects_empty_maps_unknown_spec_duplicate_member_and_p2_config_member(
         "expected duplicate member refusal, got: {err_dup:#}"
     );
 }
+
+#[test]
+fn import_pool_rejects_post_probe_gpt_slice_drift_and_unpreviewed_phase_drift() {
+    use super::import::IMPORT_AFTER_PHASE1_HOOK;
+    use crate::admin::op::OfflineOp;
+    use ferraid_datapath::disk::gpt::{
+        LINUX_FILESYSTEM_TYPE_GUID_BYTES, read_gpt_any_lbs, write_gpt_layout,
+    };
+    use std::fs::OpenOptions;
+
+    let dir = tempdir();
+    let run_dir = dir.path().join("run");
+    let orig_host = dir.path().join("orig_host");
+    std::fs::create_dir_all(&run_dir).unwrap();
+
+    // ---- Case 1: Post-probe GPT Partition 2 type drift -> AssembleError::DeviceDrift ----
+    let [d0, p0]: [PathBuf; 2] =
+        make_disks(dir.path(), &["drift_d0.img", "drift_p0.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    let created1 = create_pool_in(
+        "gptdrift",
+        std::slice::from_ref(&d0),
+        std::slice::from_ref(&p0),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &orig_host,
+    );
+    let scan1 = AttachedSet::new(&[&d0, &p0]);
+
+    // Plant a forensic LocalCorrupt host config.img that must stay untouched on drift.
+    let corrupt_host1 = dir.path().join("corrupt_host_1");
+    let corrupt_cfg1 = host_config_path(&corrupt_host1.join(created1.array_guid.to_hex()));
+    std::fs::create_dir_all(corrupt_cfg1.parent().unwrap()).unwrap();
+    let forensic_bytes1 = b"FORENSIC_SLICE_DRIFT_GUARD";
+    std::fs::write(&corrupt_cfg1, forensic_bytes1).unwrap();
+
+    let d0_hook = d0.clone();
+    IMPORT_AFTER_PHASE1_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&d0_hook)
+                .unwrap();
+            let mut gpt = read_gpt_any_lbs(&f, DISK_LEN, 512, false).unwrap().unwrap();
+            gpt.partitions[1].type_guid = LINUX_FILESYSTEM_TYPE_GUID_BYTES;
+            write_gpt_layout(&f, DISK_LEN, gpt.logical_bs, gpt.disk_guid, &gpt.partitions).unwrap();
+            f.sync_all().unwrap();
+        }));
+    });
+
+    let err_slice = ImportPoolOp {
+        pool: "gptdrift",
+        scan: &scan1.scan(),
+        allow_missing_disks: false,
+        assume_clean: false,
+        rename: None,
+        force: true,
+        host_config_dir: Some(&corrupt_host1),
+        run_dir: Some(&run_dir),
+    }
+    .apply(None)
+    .expect_err("post-probe GPT metadata slice drift must fail import");
+    assert!(
+        matches!(
+            err_slice.downcast_ref::<AssembleError>(),
+            Some(AssembleError::DeviceDrift { .. })
+        ),
+        "expected AssembleError::DeviceDrift, got: {err_slice:#}"
+    );
+    assert_eq!(
+        std::fs::read(&corrupt_cfg1).unwrap(),
+        forensic_bytes1,
+        "LocalCorrupt host config.img must remain untouched when slice drift aborts import"
+    );
+
+    // ---- Case 2: Unpreviewed (`expected = None`) Phase-1-to-Phase-2 seqno drift -> ConfigDrift ----
+    let [d1, p1]: [PathBuf; 2] =
+        make_disks(dir.path(), &["phase_d1.img", "phase_p1.img"], DISK_LEN)
+            .try_into()
+            .unwrap();
+    let created2 = create_pool_in(
+        "phasedrift",
+        std::slice::from_ref(&d1),
+        std::slice::from_ref(&p1),
+        ConfigPlacement::OnDisk,
+        DataInitMode::Fresh,
+        &orig_host,
+    );
+    let scan2 = AttachedSet::new(&[&d1, &p1]);
+
+    let corrupt_host2 = dir.path().join("corrupt_host_2");
+    let corrupt_cfg2 = host_config_path(&corrupt_host2.join(created2.array_guid.to_hex()));
+    std::fs::create_dir_all(corrupt_cfg2.parent().unwrap()).unwrap();
+    let forensic_bytes2 = b"FORENSIC_PHASE_DRIFT_GUARD";
+    std::fs::write(&corrupt_cfg2, forensic_bytes2).unwrap();
+
+    let d1_hook = d1.clone();
+    let p1_hook = p1.clone();
+    let pg2 = PoolGuid::try_from(created2.array_guid).unwrap();
+    IMPORT_AFTER_PHASE1_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let d1_layout = find_member_gpt_layout(&d1_hook).unwrap().unwrap();
+            let p1_layout = find_member_gpt_layout(&p1_hook).unwrap().unwrap();
+            let (mut m, _) = smol::block_on(ConfigMirror::assemble(
+                vec![
+                    (
+                        open_p2_slice(&d1_hook, true),
+                        ReplicaId::Disk(d1_layout.meta_part_uuid.unwrap()),
+                    ),
+                    (
+                        open_p2_slice(&p1_hook, true),
+                        ReplicaId::Disk(p1_layout.meta_part_uuid.unwrap()),
+                    ),
+                ],
+                Some(&pg2),
+            ))
+            .unwrap();
+            smol::block_on(m.update(|meta| {
+                meta.region_size = 131_072;
+            }))
+            .unwrap();
+        }));
+    });
+
+    let err_phase = ImportPoolOp {
+        pool: "phasedrift",
+        scan: &scan2.scan(),
+        allow_missing_disks: false,
+        assume_clean: false,
+        rename: None,
+        force: true,
+        host_config_dir: Some(&corrupt_host2),
+        run_dir: Some(&run_dir),
+    }
+    .apply(None)
+    .expect_err("unpreviewed Phase-1-to-Phase-2 seqno drift must fail import");
+    assert!(
+        matches!(
+            err_phase.downcast_ref::<AssembleError>(),
+            Some(AssembleError::ConfigDrift {
+                phase1_seqno: 1,
+                phase2_seqno: 2,
+                ..
+            })
+        ),
+        "expected AssembleError::ConfigDrift(1 -> 2), got: {err_phase:#}"
+    );
+    assert_eq!(
+        std::fs::read(&corrupt_cfg2).unwrap(),
+        forensic_bytes2,
+        "LocalCorrupt host config.img must remain untouched when phase drift aborts import"
+    );
+}

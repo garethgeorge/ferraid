@@ -35,9 +35,10 @@ use crate::disk::device::{AnyExclusiveBacking, BackingOpenError, DeviceKey};
 use crate::disk::probe::ScanConfig;
 use crate::disk::select::PoolLocality;
 
+pub use backing_store::ClaimSession;
 pub use phase1::{
-    InspectedPool, find_missing_active_members_in_selected, inspect_pool_readonly,
-    phase1_lockless_consensus,
+    InspectedPool, active_ok_disk_slices, check_phase_drift,
+    find_missing_active_members_in_selected, inspect_pool_readonly, phase1_lockless_consensus,
 };
 pub use recovery::{
     OpenedRecoveryPool, RecoveryReplica, RecoverySnapshot, inspect_replicas_for_recovery,
@@ -87,6 +88,36 @@ pub fn collect_missing_active_members(
         .filter(|m| !is_present(m.part_uuid.as_guid()))
         .map(MissingMember::missing)
         .collect()
+}
+
+/// Return `Err(AssembleError::MissingMembers)` when `missing` is non-empty.
+pub fn require_no_missing_members(
+    meta: &ArrayMeta,
+    missing: Vec<MissingMember>,
+    overridable: bool,
+) -> anyhow::Result<()> {
+    if !missing.is_empty() {
+        return Err(AssembleError::MissingMembers {
+            pool: meta.array_name.to_string(),
+            pool_guid: meta.array_guid.as_guid(),
+            missing,
+            overridable,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Require every active (`Ok`, `Clearing`, or `Syncing`) member in `meta`
+/// (excluding `skip_guids`) to satisfy `is_present`.
+pub fn require_active_members_present(
+    meta: &ArrayMeta,
+    skip_guids: &BTreeSet<Guid>,
+    overridable: bool,
+    is_present: impl FnMut(Guid) -> bool,
+) -> anyhow::Result<()> {
+    let missing = collect_missing_active_members(meta, skip_guids, is_present);
+    require_no_missing_members(meta, missing, overridable)
 }
 
 /// Format the standardized missing-member lines (header, per-member rows, and

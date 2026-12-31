@@ -1,18 +1,23 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::PartUuid;
+use ferraid_core::meta::{MetaPartUuid, PartUuid};
 
 use super::AssembleError;
 use crate::disk::device::{
-    AccessMode, AnyExclusiveBacking, BackingOpenError, DeviceKey, KernelPartVerifyError,
-    device_key_for, open_exclusive_backing_any, open_inspect_backing, verified_kernel_partition,
+    AccessMode, AnyExclusiveBacking, BackingOpenError, BackingRef, DeviceKey,
+    KernelPartVerifyError, open_exclusive_backing_any, open_inspect_backing, stat_device_key,
+    verified_kernel_partition,
 };
-use crate::disk::gpt::{GptTable, try_read_gpt_any_lbs};
+use crate::disk::fs_atomic::{CreatedPathsGuard, EnsureFileResult};
+use crate::disk::gpt::{FERRAID_META_TYPE_GUID, GptTable, try_read_gpt_any_lbs};
+use crate::disk::host_config::create_or_ensure_config_img;
 use crate::disk::identity_bind::guid_eq;
+use crate::disk::member_format::ensure_external_intent_file;
+use crate::disk::probe::ProbedConfigSlice;
 use crate::io::uring_dev::UringDev;
 
 pub(super) fn is_kernel_ebusy(err: &anyhow::Error) -> bool {
@@ -25,6 +30,28 @@ pub(super) fn is_lock_contention(err: &anyhow::Error) -> bool {
     err.chain()
         .filter_map(|cause| cause.downcast_ref::<BackingOpenError>())
         .any(BackingOpenError::is_lock_contention)
+}
+
+pub(super) fn is_device_drift(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<AssembleError>())
+        .any(|e| matches!(e, AssembleError::DeviceDrift { .. }))
+}
+
+fn identity_drift(
+    path: &Path,
+    action: &str,
+    expected: DeviceKey,
+    actual: DeviceKey,
+) -> anyhow::Error {
+    AssembleError::DeviceDrift {
+        path: path.to_path_buf(),
+        detail: format!(
+            "device identity changed while {action} {} (expected {expected}, opened {actual}); retry assembly",
+            path.display()
+        ),
+    }
+    .into()
 }
 
 // ---- Shared single-open backing store --------------------------------------
@@ -86,26 +113,15 @@ impl BackingStore {
             return Ok((f.clone(), f.len_bytes()));
         }
         if exclusive {
-            let b = match open_exclusive_backing_any(path, access) {
-                Ok(b) => b,
-                Err(e) => match e.downcast::<BackingOpenError>() {
-                    Ok(boe) if boe.is_lock_contention() => {
-                        return Err(AssembleError::LockContention(boe).into());
-                    }
-                    Ok(boe) => return Err(boe.into()),
-                    Err(other) => return Err(other),
-                },
-            };
+            let b = open_exclusive_backing_any(path, access).map_err(|e| match e
+                .downcast::<BackingOpenError>()
+            {
+                Ok(boe) if boe.is_lock_contention() => AssembleError::LockContention(boe).into(),
+                Ok(boe) => boe.into(),
+                Err(other) => other,
+            })?;
             if b.key() != key {
-                return Err(AssembleError::DeviceDrift {
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "device identity changed while claiming {} (expected {key}, opened {}); retry assembly",
-                        path.display(),
-                        b.key()
-                    ),
-                }
-                .into());
+                return Err(identity_drift(path, "claiming", key, b.key()));
             }
             let len = b.len_bytes();
             let fdev = b.clone_file_dev()?;
@@ -114,15 +130,7 @@ impl BackingStore {
         } else {
             let b = open_inspect_backing(path)?;
             if b.key() != key {
-                return Err(AssembleError::DeviceDrift {
-                    path: path.to_path_buf(),
-                    detail: format!(
-                        "device identity changed while inspecting {} (expected {key}, opened {}); retry assembly",
-                        path.display(),
-                        b.key()
-                    ),
-                }
-                .into());
+                return Err(identity_drift(path, "inspecting", key, b.key()));
             }
             let fdev = b.into_file_dev()?;
             let len = fdev.len_bytes();
@@ -141,42 +149,48 @@ impl BackingStore {
         exclusive: bool,
     ) -> Result<FileDev> {
         let (base, _) = self.open_file_dev(key, path, access, exclusive)?;
-        base.slice(off, len)
-            .with_context(|| format!("file slice [{}..{})", off, off.saturating_add(len)))
+        slice_dev(&base, off, len)
     }
 
-    /// Canonicalize, stat, and open a host `config.img` file through the
+    pub(super) fn slice_exclusive(&self, c: SliceCoord) -> Result<FileDev> {
+        let base = self
+            .exclusive
+            .get(&c.key)
+            .ok_or_else(|| anyhow::anyhow!("missing exclusive FileDev for key {}", c.key))?
+            .clone_file_dev()?;
+        slice_dev(&base, c.off, c.len)
+    }
+
+    /// Canonicalize, stat, and open a host config or intent file through the
     /// backing store, returning `(FileDev, SliceCoord)`.
     pub(super) fn open_host_config(
         &mut self,
-        cfg_path: &Path,
+        path: &Path,
         access: AccessMode,
         exclusive: bool,
     ) -> Result<(FileDev, SliceCoord)> {
-        let canon = std::fs::canonicalize(cfg_path)
-            .with_context(|| format!("canonicalize host config {}", cfg_path.display()))?;
-        let md = std::fs::metadata(&canon)
-            .with_context(|| format!("stat host config {}", canon.display()))?;
-        let Some((key, _, _)) = device_key_for(&md) else {
-            bail!("cannot derive device key for {}", canon.display());
-        };
+        let canon = std::fs::canonicalize(path)
+            .with_context(|| format!("canonicalize host file {}", path.display()))?;
+        let key = stat_device_key(&canon)?;
         let (hdev, len) = self.open_file_dev(key, &canon, access, exclusive)?;
         Ok((hdev, SliceCoord { key, off: 0, len }))
     }
 
     fn verified_gpt(&mut self, key: DeviceKey) -> Option<&GptTable> {
-        if !self.verified_gpts.contains_key(&key) {
-            let parsed = self.exclusive.get(&key).and_then(|b| {
-                try_read_gpt_any_lbs(
-                    b.as_file(),
-                    b.len_bytes(),
-                    u64::from(b.logical_bs()),
-                    b.is_block(),
-                )
-            });
-            self.verified_gpts.insert(key, parsed);
-        }
-        self.verified_gpts.get(&key).and_then(Option::as_ref)
+        let exclusive = &self.exclusive;
+        self.verified_gpts
+            .entry(key)
+            .or_insert_with(|| {
+                exclusive.get(&key).and_then(|b| {
+                    try_read_gpt_any_lbs(
+                        b.as_file(),
+                        b.len_bytes(),
+                        u64::from(b.logical_bs()),
+                        b.is_block(),
+                    )
+                })
+            })
+            .as_ref()
     }
 
     /// Re-verify a Phase 2 claimed slice directly against the held exclusive fd
@@ -206,7 +220,7 @@ impl BackingStore {
         let drift = |detail: String| -> anyhow::Error {
             AssembleError::DeviceDrift {
                 path: path.to_path_buf(),
-                detail,
+                detail: format!("{detail}; retry assembly"),
             }
             .into()
         };
@@ -214,23 +228,26 @@ impl BackingStore {
         if whole_container {
             if is_part {
                 verified_kernel_partition(dev_num, expected_type_guid, Some(expected_part_uuid))
-                    .map_err(|err| match err {
-                        KernelPartVerifyError::MissingParentGpt => drift(format!(
-                            "claimed kernel partition {} ({expected_part_uuid}) lost verified parent GPT entry; retry assembly",
+                    .map_err(|err| {
+                        let reason = match err {
+                            KernelPartVerifyError::MissingParentGpt => {
+                                format!("({expected_part_uuid}) lost verified parent GPT entry")
+                            }
+                            KernelPartVerifyError::PartUuidMismatch { expected, got } => format!(
+                                "PARTUUID changed after probe (expected {expected}, got {got})"
+                            ),
+                            KernelPartVerifyError::TypeMismatch { expected, got } => format!(
+                                "GPT type changed after probe (expected {expected}, got {got})"
+                            ),
+                        };
+                        drift(format!(
+                            "claimed kernel partition {} {reason}",
                             path.display()
-                        )),
-                        KernelPartVerifyError::PartUuidMismatch { expected, got } => drift(format!(
-                            "claimed kernel partition {} PARTUUID changed after probe (expected {expected}, got {got}); retry assembly",
-                            path.display()
-                        )),
-                        KernelPartVerifyError::TypeMismatch { expected, got } => drift(format!(
-                            "claimed kernel partition {} GPT type changed after probe (expected {expected}, got {got}); retry assembly",
-                            path.display()
-                        )),
+                        ))
                     })?;
                 if expected_off != 0 || dev_len != expected_len {
                     return Err(drift(format!(
-                        "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}]); retry assembly",
+                        "claimed kernel partition {} bounds changed after probe (expected [0..+{expected_len}], got [0..+{dev_len}])",
                         path.display()
                     )));
                 }
@@ -239,7 +256,7 @@ impl BackingStore {
                 .is_some_and(|end| end <= dev_len)
             {
                 return Err(drift(format!(
-                    "claimed backing {} shrank after probe ({dev_len} B < {} B); retry assembly",
+                    "claimed backing {} shrank after probe ({dev_len} B < {} B)",
                     path.display(),
                     expected_off.saturating_add(expected_len)
                 )));
@@ -249,13 +266,13 @@ impl BackingStore {
 
         let gpt = self.verified_gpt(key).ok_or_else(|| {
             drift(format!(
-                "claimed disk {} lost valid UEFI GPT after probe; retry assembly",
+                "claimed disk {} lost valid UEFI GPT after probe",
                 path.display()
             ))
         })?;
         let part = gpt.find_by_part_uuid(expected_part_uuid).ok_or_else(|| {
             drift(format!(
-                "claimed disk {} GPT no longer contains partition {expected_part_uuid}; retry assembly",
+                "claimed disk {} GPT no longer contains partition {expected_part_uuid}",
                 path.display()
             ))
         })?;
@@ -264,7 +281,7 @@ impl BackingStore {
         if actual_off != expected_off || actual_len != expected_len {
             return Err(drift(format!(
                 "claimed disk {} partition {expected_part_uuid} layout shifted after probe \
-                 (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}]); retry assembly",
+                 (probed [{expected_off}..+{expected_len}], held GPT [{actual_off}..+{actual_len}])",
                 path.display()
             )));
         }
@@ -273,13 +290,18 @@ impl BackingStore {
             if !guid_eq(&actual_ty, ty) {
                 return Err(drift(format!(
                     "claimed disk {} partition {expected_part_uuid} GPT type changed after probe \
-                     (expected {ty}, got {actual_ty}); retry assembly",
+                     (expected {ty}, got {actual_ty})",
                     path.display()
                 )));
             }
         }
         Ok(())
     }
+}
+
+fn slice_dev(base: &FileDev, off: u64, len: u64) -> Result<FileDev> {
+    base.slice(off, len)
+        .with_context(|| format!("file slice [{}..{})", off, off.saturating_add(len)))
 }
 
 pub(super) fn slice_uring(
@@ -296,4 +318,112 @@ pub(super) fn slice_uring(
             coord.off.saturating_add(coord.len)
         )
     })
+}
+
+// ---- Imperative RAII ClaimSession<L> ---------------------------------------
+
+/// Imperative RAII claim and host-staging session enforcing drop order in the
+/// type system: `store` (closes fds) -> `host_staging` (unlinks newly staged
+/// host files unless disarmed) -> `pool_lock` (releases `pool.lock` last).
+pub struct ClaimSession<L> {
+    pub(super) store: BackingStore,
+    host_staging: CreatedPathsGuard,
+    pool_lock: L,
+}
+
+impl<L> ClaimSession<L> {
+    /// Start a claim session owning `pool_lock`.
+    pub fn new(pool_lock: L) -> Self {
+        Self {
+            store: BackingStore::new(),
+            host_staging: CreatedPathsGuard::new(),
+            pool_lock,
+        }
+    }
+
+    /// Exclusively claim and TOCTOU-verify a probed GPT Partition 2 config
+    /// slice (`FERRAID_META_TYPE_GUID`, `meta_uuid`, and slice bounds).
+    pub fn claim_config_slice(
+        &mut self,
+        rep: &ProbedConfigSlice,
+        meta_uuid: MetaPartUuid,
+        access: AccessMode,
+    ) -> Result<FileDev> {
+        let slice = self.store.slice_file_dev(
+            rep.key,
+            &rep.path,
+            rep.slice_off,
+            rep.slice_len,
+            access,
+            true,
+        )?;
+        self.store.verify_claimed_slice(
+            rep.key,
+            &rep.path,
+            meta_uuid.into(),
+            rep.slice_off,
+            rep.slice_len,
+            Some(FERRAID_META_TYPE_GUID),
+            rep.is_whole_container(),
+        )?;
+        Ok(slice)
+    }
+
+    /// Borrow an already-claimed exclusive backing handle by [`DeviceKey`].
+    pub fn claimed_backing(&self, key: DeviceKey) -> Option<BackingRef<'_>> {
+        self.store
+            .exclusive
+            .get(&key)
+            .map(AnyExclusiveBacking::as_backing_ref)
+    }
+
+    fn stage_host_file(
+        &mut self,
+        path: &Path,
+        res: EnsureFileResult,
+        access: AccessMode,
+        exclusive: bool,
+    ) -> Result<(FileDev, SliceCoord)> {
+        let mut entry = CreatedPathsGuard::new();
+        entry.record(path, res);
+        let opened = self.store.open_host_config(path, access, exclusive)?;
+        self.host_staging.absorb(entry);
+        Ok(opened)
+    }
+
+    pub(super) fn stage_host_config_coord(
+        &mut self,
+        cfg_path: &Path,
+        access: AccessMode,
+        exclusive: bool,
+    ) -> Result<(FileDev, SliceCoord)> {
+        let res = create_or_ensure_config_img(cfg_path)
+            .with_context(|| format!("stage host config {}", cfg_path.display()))?;
+        self.stage_host_file(cfg_path, res, access, exclusive)
+    }
+
+    /// Create/ensure host `config.img` (armed for rollback) and open RW.
+    pub fn stage_host_config(&mut self, cfg_path: &Path) -> Result<FileDev> {
+        self.stage_host_config_coord(cfg_path, AccessMode::ReadWrite, true)
+            .map(|(dev, _)| dev)
+    }
+
+    /// Create/ensure a host parity intent file (`>= min_len` B, armed for rollback) and open RW.
+    pub fn stage_host_intent(&mut self, ipath: &Path, min_len: u64) -> Result<FileDev> {
+        let res = ensure_external_intent_file(ipath, min_len)?;
+        self.stage_host_file(ipath, res, AccessMode::ReadWrite, true)
+            .with_context(|| format!("lock host intent file {}", ipath.display()))
+            .map(|(dev, _)| dev)
+    }
+
+    /// Disarm host-file rollback after durable commits succeed.
+    pub fn disarm_host_staging(&mut self) {
+        self.host_staging.disarm();
+    }
+
+    /// Disarm rollback and return `(exclusive_locks, pool_lock)`.
+    pub fn commit_into_parts(mut self) -> (BTreeMap<DeviceKey, AnyExclusiveBacking>, L) {
+        self.host_staging.disarm();
+        (self.store.exclusive, self.pool_lock)
+    }
 }

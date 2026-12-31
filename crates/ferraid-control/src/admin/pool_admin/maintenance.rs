@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -6,10 +6,7 @@ use ferraid_core::meta::{Guid, PoolName};
 use ferraid_datapath::disk::assemble::{
     OpenPoolOptions, RecoverySnapshot, inspect_replicas_for_recovery, open_replicas_for_recovery,
 };
-use ferraid_datapath::disk::device::{
-    DeviceKey, ExclusiveBacking, ReadWrite, device_key_for, open_exclusive_backing,
-    open_inspect_backing,
-};
+use ferraid_datapath::disk::device::{ReadWrite, open_exclusive_sorted};
 use ferraid_datapath::disk::host_config::{
     find_host_pool_name_collision, matches_pool_selector, resolve_host_config_dir,
     scan_host_configs,
@@ -25,6 +22,7 @@ use ferraid_datapath::disk::probe::inspect_device_pool_owners;
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_expected_plan};
+use crate::admin::pool_create::open_inspect_all;
 
 use super::{acquire_pool_lock_for, sync_and_commit_offline_update};
 
@@ -435,11 +433,10 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
 
     fn preview(&self) -> Result<ActionPlan> {
         let host_dir = self.validate_wipe_args()?;
-        let mut inspected = Vec::with_capacity(self.devices.len());
-        let mut owners = Vec::with_capacity(self.devices.len());
-        for d in self.devices {
-            let backing = open_inspect_backing(d)
-                .with_context(|| format!("open {} for wipe verification", d.display()))?;
+        let opened = open_inspect_all(self.devices)?;
+        let mut inspected = Vec::with_capacity(opened.len());
+        let mut owners = Vec::with_capacity(opened.len());
+        for (d, backing) in self.devices.iter().zip(&opened) {
             let bref = backing.as_backing_ref();
             inspected.push(inspect_backing(d, bref)?);
             owners.push(inspect_device_pool_owners(bref)?);
@@ -458,43 +455,20 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
         let host_dir = self.validate_wipe_args()?;
 
         // 1. Lockless RO ownership & confirm_pool verification BEFORE taking pool.lock or RW locks.
-        let mut ro_owners = Vec::with_capacity(self.devices.len());
-        for d in self.devices {
-            let backing = open_inspect_backing(d)
-                .with_context(|| format!("open {} for wipe verification", d.display()))?;
-            ro_owners.push(inspect_device_pool_owners(backing.as_backing_ref())?);
-        }
+        let ro_owners: Vec<_> = open_inspect_all(self.devices)?
+            .iter()
+            .map(|b| inspect_device_pool_owners(b.as_backing_ref()))
+            .collect::<Result<_>>()?;
         let (pool_guid, _, _, _) =
             resolve_wipe_owner(self.devices, self.confirm_pool, &host_dir, &ro_owners)?;
 
         // 2. Global lock order: PoolLockGuard -> ExclusiveBacking(RW) sorted by DeviceKey.
         let _pool_lock = acquire_pool_lock_for(self.run_dir, pool_guid)?;
+        let held_locks = open_exclusive_sorted::<ReadWrite>(self.devices)?;
 
-        let mut keyed: Vec<(DeviceKey, PathBuf)> = self
-            .devices
-            .iter()
-            .map(|d| {
-                let meta = std::fs::metadata(d)
-                    .with_context(|| format!("stat {} before locking for wipe", d.display()))?;
-                let (key, _, _) = device_key_for(&meta).ok_or_else(|| {
-                    anyhow::anyhow!("cannot derive device key for {}", d.display())
-                })?;
-                Ok((key, d.clone()))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        keyed.sort_by_key(|(k, _)| *k);
-
-        let mut held_locks: BTreeMap<DeviceKey, ExclusiveBacking<ReadWrite>> = BTreeMap::new();
-        let mut live_inspected = Vec::with_capacity(keyed.len());
-        let mut live_owners = Vec::with_capacity(keyed.len());
-        let mut live_paths = Vec::with_capacity(keyed.len());
-        for (key, d) in &keyed {
-            let backing = open_exclusive_backing::<ReadWrite>(d)?;
-            ensure!(
-                backing.key() == *key,
-                "device {} changed identity before lock acquisition; refusing wipe",
-                d.display()
-            );
+        let mut live_inspected = Vec::with_capacity(held_locks.len());
+        let mut live_owners = Vec::with_capacity(held_locks.len());
+        for (d, backing) in self.devices.iter().zip(&held_locks) {
             let bref = backing.as_backing_ref();
             let insp = inspect_backing(d, bref)?;
             ensure_unmounted_and_unheld(&insp)
@@ -507,12 +481,10 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
             );
             live_inspected.push(insp);
             live_owners.push(owner);
-            live_paths.push(d.clone());
-            held_locks.insert(*key, backing);
         }
 
         let (live_plan, _, pool_name) = plan_wipe(
-            &live_paths,
+            self.devices,
             self.confirm_pool,
             &host_dir,
             &live_inspected,
@@ -527,8 +499,7 @@ impl<'a> OfflineOp for WipeDisksOp<'a> {
             allow_unowned_pool_headers: true,
         };
         let mut wiped_devices = Vec::new();
-        for (key, d) in &keyed {
-            let backing = held_locks.get(key).expect("locked above");
+        for (d, backing) in self.devices.iter().zip(&held_locks) {
             if wipe_member_slices_locked(backing, &scope)? {
                 wiped_devices.push(d.clone());
             }

@@ -8,8 +8,8 @@ use anyhow::Result;
 use ferraid_core::blockdev::BlockDev;
 use ferraid_core::meta::{ArrayMeta, Guid};
 use ferraid_datapath::disk::assemble::{
-    AssembleError, InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions,
-    collect_missing_active_members, inspect_pool_readonly,
+    InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions, inspect_pool_readonly,
+    require_active_members_present,
 };
 use ferraid_datapath::disk::planner::{check_confirmations, verify_stateless_plan};
 use ferraid_datapath::disk::probe::ScanConfig;
@@ -218,17 +218,7 @@ impl<'a> PoolView<'a> {
     /// [`AssembleError::MissingMembers`] (`overridable: false`) when any member
     /// is missing.
     pub(crate) fn require_ok_members_present_excluding(&self, skip: &BTreeSet<Guid>) -> Result<()> {
-        let missing = collect_missing_active_members(self.meta, skip, |g| self.present.contains(g));
-        if !missing.is_empty() {
-            return Err(AssembleError::MissingMembers {
-                pool: self.meta.array_name.to_string(),
-                pool_guid: self.meta.array_guid.as_guid(),
-                missing,
-                overridable: false,
-            }
-            .into());
-        }
-        Ok(())
+        require_active_members_present(self.meta, skip, false, |g| self.present.contains(g))
     }
 
     /// Require every active (`Ok`, `Clearing`, `Syncing`) member to be present
@@ -238,18 +228,8 @@ impl<'a> PoolView<'a> {
         if allow_missing_disks {
             return Ok(());
         }
-        let missing = collect_missing_active_members(self.meta, &BTreeSet::new(), |g| {
+        require_active_members_present(self.meta, &BTreeSet::new(), true, |g| {
             self.present.contains(g)
-        });
-        if !missing.is_empty() {
-            return Err(AssembleError::MissingMembers {
-                pool: self.meta.array_name.to_string(),
-                pool_guid: self.meta.array_guid.as_guid(),
-                missing,
-                overridable: true,
-            }
-            .into());
-        }
-        Ok(())
+        })
     }
 }

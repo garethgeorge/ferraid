@@ -92,6 +92,48 @@ pub(super) fn check_pool_locality(
     }
 }
 
+/// Filter `slices` to active (`MemberState::Ok`) config-bearing disk replicas
+/// in ascending `DeviceKey` order, optionally warning on slices belonging to
+/// stale/ejected non-members.
+pub fn active_ok_disk_slices<'a>(
+    meta: &ArrayMeta,
+    slices: &'a [ProbedConfigSlice],
+    warn_stale: bool,
+) -> Vec<&'a ProbedConfigSlice> {
+    let member_states: BTreeMap<MetaPartUuid, MemberState> = meta
+        .members
+        .iter()
+        .filter_map(|m| m.meta_part_uuid.map(|mpu| (mpu, m.state)))
+        .collect();
+    let mut active: Vec<&ProbedConfigSlice> = slices
+        .iter()
+        .filter(|rep| match rep.part_uuid.and_then(|mpu| member_states.get(&mpu)) {
+            Some(MemberState::Ok) => true,
+            Some(_) => false,
+            None => {
+                if warn_stale {
+                    log::warn!(
+                        "{}: carries this pool's config but is not in active config (stale/ejected spare?) — excluding",
+                        rep.path.display()
+                    );
+                }
+                false
+            }
+        })
+        .collect();
+    active.sort_by_key(|r| r.key);
+    active
+}
+
+pub(super) fn bind_selected_members(selected: &SelectedPool, meta: &ArrayMeta) -> BindResult {
+    let all_cands: Vec<CandidateDevice> = selected
+        .disks
+        .iter()
+        .flat_map(ProbedDisk::to_bind_candidates)
+        .collect();
+    bind_array_members(meta, &all_cands)
+}
+
 /// Shared strictly lockless Phase 1 discovery + consensus + member binding used
 /// by both `open_pool_locked` and [`inspect_pool_readonly`].
 pub(super) fn phase1_inspect_pool(opts: &OpenPoolOptions) -> Result<Phase1Snapshot> {
@@ -123,12 +165,7 @@ pub(super) fn phase1_inspect_pool(opts: &OpenPoolOptions) -> Result<Phase1Snapsh
         selected.host_config_path.as_deref(),
         opts.allow_missing_disks,
     )?;
-    let all_cands: Vec<CandidateDevice> = selected
-        .disks
-        .iter()
-        .flat_map(ProbedDisk::to_bind_candidates)
-        .collect();
-    let bind_res = bind_array_members(&meta, &all_cands);
+    let bind_res = bind_selected_members(&selected, &meta);
 
     Ok(Phase1Snapshot {
         selected,
@@ -151,12 +188,7 @@ pub fn find_missing_active_members_in_selected(
     scan: &crate::disk::probe::ScanConfig,
     allow_p2_only: bool,
 ) -> Vec<MissingMember> {
-    let all_cands: Vec<CandidateDevice> = selected
-        .disks
-        .iter()
-        .flat_map(ProbedDisk::to_bind_candidates)
-        .collect();
-    let bind_res = bind_array_members(meta, &all_cands);
+    let bind_res = bind_selected_members(selected, meta);
     let allow_leaf = scan.includes_sys_block() && meta.config_placement == ConfigPlacement::Host;
     let present_meta_uuids: BTreeSet<MetaPartUuid> = if allow_p2_only {
         selected
@@ -215,28 +247,11 @@ pub(crate) fn resolve_partition_leaf_for_member(
 /// `dev_len`) checks are deferred to Phase 2.
 pub fn inspect_pool_readonly(opts: &OpenPoolOptions) -> Result<InspectedPool> {
     let snap = phase1_inspect_pool(opts)?;
-    finish_inspect_pool(snap, opts)
-}
-
-pub(super) fn finish_inspect_pool(
-    snap: Phase1Snapshot,
-    opts: &OpenPoolOptions,
-) -> Result<InspectedPool> {
-    let ok_member_meta_uuids: BTreeSet<MetaPartUuid> = snap
-        .meta
-        .members
-        .iter()
-        .filter(|m| m.state == MemberState::Ok)
-        .filter_map(|m| m.meta_part_uuid)
-        .collect();
-    let mut ok_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> = BTreeMap::new();
-    for rep in &snap.selected.disk_config_slices {
-        if let Some(mpu) = rep.part_uuid
-            && ok_member_meta_uuids.contains(&mpu)
-        {
-            ok_reps_by_meta.insert(mpu, rep);
-        }
-    }
+    let ok_reps_by_meta: BTreeMap<MetaPartUuid, &ProbedConfigSlice> =
+        active_ok_disk_slices(&snap.meta, &snap.selected.disk_config_slices, false)
+            .into_iter()
+            .filter_map(|r| r.part_uuid.map(|mpu| (mpu, r)))
+            .collect();
 
     if !snap.bind_res.is_ok() && !opts.allow_bind_errors {
         return Err(AssembleError::IdentityBindFailed {
@@ -289,7 +304,9 @@ pub(super) fn finish_inspect_pool(
     })
 }
 
-pub(super) fn check_phase_drift(
+/// Reject concurrent config drift between lockless Phase 1 inspection and
+/// exclusive Phase 2 consensus (`AssembleError::ConfigDrift`).
+pub fn check_phase_drift(
     p1_seqno: u64,
     p1_meta: &ArrayMeta,
     p2_seqno: u64,

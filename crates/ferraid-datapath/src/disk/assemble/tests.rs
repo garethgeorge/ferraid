@@ -4756,3 +4756,222 @@ fn resolve_no_config_replicas_and_absent_clearing_syncing_failed_members() {
         reactor.cancel_and_drain();
     }
 }
+
+#[test]
+fn claim_session_drops_store_and_host_staging_before_pool_lock() {
+    use crate::disk::device::{AccessMode, ReadWrite, open_exclusive_backing};
+    use crate::disk::probe::probe_disks;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let cfg_path = host_config_path(&tmp.path().join("fresh_pools/pool_a"));
+    let intent_path = tmp.path().join("fresh_intents/pool_a/intent_p0.img");
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0xC1A1_5E55);
+    let d0_pu = rand_nonzero_guid(&mut rng);
+    let d0_mu = rand_nonzero_guid(&mut rng);
+    write_seeded_member_disk(
+        &mut rng,
+        &d0,
+        MemberRole::Data,
+        "data-0",
+        d0_pu,
+        2 << 20,
+        Some((d0_mu, None)),
+    );
+    let probed = probe_disks(&ScanConfig::only_dir(tmp.path())).unwrap();
+    let rep = probed[0].config_slices[0].clone();
+    let meta_pu = MetaPartUuid::try_from(d0_mu).unwrap();
+
+    struct DropSpyLock {
+        disk_path: PathBuf,
+        cfg_path: PathBuf,
+        intent_path: PathBuf,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl Drop for DropSpyLock {
+        fn drop(&mut self) {
+            assert!(
+                open_exclusive_backing::<ReadWrite>(&self.disk_path).is_ok(),
+                "BackingStore exclusive disk fd must close BEFORE pool_lock drops"
+            );
+            assert!(
+                !self.cfg_path.exists() && !self.cfg_path.parent().unwrap().exists(),
+                "host_staging must unlink newly staged config.img BEFORE pool_lock drops"
+            );
+            assert!(
+                !self.intent_path.exists() && !self.intent_path.parent().unwrap().exists(),
+                "host_staging must unlink newly staged intent file BEFORE pool_lock drops"
+            );
+            self.events.lock().unwrap().push("pool_lock_dropped");
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut session = ClaimSession::new(DropSpyLock {
+            disk_path: d0.clone(),
+            cfg_path: cfg_path.clone(),
+            intent_path: intent_path.clone(),
+            events: Arc::clone(&events),
+        });
+        let _slice = session
+            .claim_config_slice(&rep, meta_pu, AccessMode::ReadWrite)
+            .unwrap();
+        let _cfg_dev = session.stage_host_config(&cfg_path).unwrap();
+        let _intent_dev = session.stage_host_intent(&intent_path, 64 << 10).unwrap();
+        assert!(cfg_path.exists() && intent_path.exists());
+        assert!(
+            open_exclusive_backing::<ReadWrite>(&d0).is_err(),
+            "disk must remain exclusively locked while ClaimSession is alive"
+        );
+        // Drop without disarming: `_intent_dev`/`_cfg_dev`/`_slice` drop first,
+        // then `session` drops `store` -> `host_staging` -> `pool_lock`.
+    }
+    assert_eq!(*events.lock().unwrap(), vec!["pool_lock_dropped"]);
+}
+
+#[test]
+fn open_offline_pool_with_lock_rolls_back_staged_config_before_releasing_pool_lock() {
+    use crate::disk::device::{ReadWrite, open_exclusive_backing};
+    use ferraid_core::blockdev::BlockDev;
+    use ferraid_core::config_store::ConfigStoreError;
+    use ferraid_core::format::ab_slot::Slot;
+    use ferraid_core::format::config_page::{CONFIG_LAYOUT, DecodedConfigPage};
+    use ferraid_core::meta::Hash128;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let tmp = tempdir();
+    let d0 = tmp.path().join("d0.img");
+    let p0 = tmp.path().join("p0.img");
+    let host_dir = tmp.path().join("fresh_host");
+
+    let mut rng = ChaCha8Rng::seed_from_u64(0xB061_0F11);
+    let pool_guid = PoolGuid::try_from(rand_nonzero_guid(&mut rng)).unwrap();
+    let d0_pu = rand_nonzero_guid(&mut rng);
+    let d0_mu = rand_nonzero_guid(&mut rng);
+    let p0_pu = rand_nonzero_guid(&mut rng);
+    let p0_mu = rand_nonzero_guid(&mut rng);
+
+    let (_, d0_p2) = write_seeded_member_disk(
+        &mut rng,
+        &d0,
+        MemberRole::Data,
+        "data-0",
+        d0_pu,
+        2 << 20,
+        Some((d0_mu, None)),
+    );
+    let (_, p0_p2) = write_seeded_member_disk(
+        &mut rng,
+        &p0,
+        MemberRole::Parity,
+        "parity-0",
+        p0_pu,
+        2 << 20,
+        Some((p0_mu, None)),
+    );
+
+    let meta = ArrayMeta {
+        format_version: ARRAY_META_FORMAT_VERSION,
+        config_placement: ConfigPlacement::OnDisk,
+        array_guid: pool_guid,
+        array_name: PoolName::new("rollfail").unwrap(),
+        region_size: 65536,
+        io_align: DEFAULT_IO_ALIGN,
+        members: vec![
+            MemberMeta::new_data(
+                PayloadPartUuid::try_from(d0_pu).unwrap(),
+                DataSlot::new(0).unwrap(),
+                MemberState::Ok,
+                2 << 20,
+                MetaPartUuid::try_new(d0_mu),
+            ),
+            MemberMeta::new_parity(
+                PayloadPartUuid::try_from(p0_pu).unwrap(),
+                ParityKind::P,
+                MemberState::Ok,
+                2 << 20,
+                0,
+                MetaPartUuid::try_new(p0_mu),
+                None,
+            ),
+        ],
+    };
+
+    // Stamp epoch = u64::MAX - 1 on both P2 slices so `read_agree_tagged` succeeds
+    // (staging a blank host `config.img` that needs 2 repair epochs) and
+    // `m.roll_forward()` deterministically fails with `CounterOverflow`.
+    let max_slot = DecodedConfigPage::encode_slot(&meta, 1, u64::MAX - 1, Hash128::ZERO).unwrap();
+    for (path, (off, len)) in [(&d0, d0_p2.unwrap()), (&p0, p0_p2.unwrap())] {
+        let slice = FileDev::open(path, true).unwrap().slice(off, len).unwrap();
+        smol::block_on(async {
+            slice
+                .write_at(CONFIG_LAYOUT.slot_off(Slot::A), &max_slot)
+                .await
+                .unwrap();
+            slice.flush().await.unwrap();
+        });
+    }
+
+    let staged_cfg = host_config_path(&host_dir.join(pool_guid.to_hex()));
+    let lock_dropped = Arc::new(AtomicBool::new(false));
+    struct RollbackSpyLock {
+        disks: Vec<PathBuf>,
+        staged_cfg: PathBuf,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Drop for RollbackSpyLock {
+        fn drop(&mut self) {
+            for disk in &self.disks {
+                assert!(
+                    open_exclusive_backing::<ReadWrite>(disk).is_ok(),
+                    "disk {} flock must be released BEFORE pool_lock drops",
+                    disk.display()
+                );
+            }
+            assert!(
+                !self.staged_cfg.exists() && !self.staged_cfg.parent().unwrap().exists(),
+                "staged host config.img must be unlinked BEFORE pool_lock drops"
+            );
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let mut opts = OpenPoolOptions::for_pool("rollfail");
+    opts.host_config_dir = Some(host_dir);
+    opts.allow_foreign = true;
+    opts.read_only = false;
+    opts.scan = ScanConfig::only_dir(tmp.path());
+
+    let err = open_offline_pool_with_lock(&opts, |_guid| {
+        Ok(RollbackSpyLock {
+            disks: vec![d0.clone(), p0.clone()],
+            staged_cfg: staged_cfg.clone(),
+            dropped: Arc::clone(&lock_dropped),
+        })
+    })
+    .err()
+    .expect("roll_forward must fail with CounterOverflow at epoch = u64::MAX");
+
+    assert!(
+        matches!(
+            err.downcast_ref::<AssembleError>(),
+            Some(AssembleError::CorruptConfig {
+                op: "roll forward config",
+                source: ConfigStoreError::CounterOverflow,
+                ..
+            })
+        ),
+        "expected CorruptConfig(CounterOverflow), got: {err:#}"
+    );
+    assert!(lock_dropped.load(Ordering::SeqCst));
+}
