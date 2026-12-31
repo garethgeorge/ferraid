@@ -912,8 +912,22 @@ fn dm_kill9_during_sync_parity_recomputes_dirty_regions_below_checkpoint() {
         &guid_hex,
         &p0_part_uuid.as_guid().to_hex(),
     );
+    assert!(
+        !p0_intent_path.exists(),
+        "default OnDisk intent placement must not create host intent file {}",
+        p0_intent_path.display()
+    );
     {
-        let p0_idevs = FileDev::open(&p0_intent_path, false).expect("open p0 intent RO");
+        let p0_layout = find_member_gpt_layout(l_p0.path())
+            .expect("read p0 GPT layout")
+            .expect("p0 GPT layout missing");
+        let p0_fdev = FileDev::open(l_p0.path(), false).expect("open l_p0 RO");
+        let p0_idevs = p0_fdev
+            .slice(
+                p0_layout.intent_start.expect("p0 GPT P3 intent_start"),
+                p0_layout.intent_len.expect("p0 GPT P3 intent_len"),
+            )
+            .expect("slice p0 GPT P3 intent");
         let p0_log = block_on_sync(IntentLog::open(p0_idevs)).expect("open p0 IntentLog");
         assert!(
             !p0_log.was_clean_shutdown(),

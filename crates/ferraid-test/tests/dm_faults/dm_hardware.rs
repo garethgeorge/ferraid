@@ -756,11 +756,12 @@ fn dm_gpt_adopt_crash_consistency_via_log_writes() -> Result<()> {
     create_sized_file(&d0_img, disk_bytes)?;
     create_sized_file(&p0_img, disk_bytes)?;
 
-    // Single GPT Partition 1 leaving >= 4 MiB trailing free space so we also
-    // prove Option 3B strictly never appends Partition 2 even when space exists.
+    // Single GPT Partition 1 leaving >= 12 MiB trailing free space so we also
+    // prove Option 3B strictly never appends Partition 2 even when space exists
+    // while keeping adopted payload <= p0's 11 MiB symmetric OnDisk GPT overhead.
     let p1_start: u64 = 1 << 20;
     let backup_end = (disk_bytes / lbs - 34) * lbs;
-    let p1_end = ((backup_end - (4 << 20)) / (1 << 20)) * (1 << 20);
+    let p1_end = ((backup_end - (12 << 20)) / (1 << 20)) * (1 << 20);
     ensure!(p1_end > p1_start, "disk too small for single partition");
     let p1_spec = GptPartition {
         part_num: 1,
