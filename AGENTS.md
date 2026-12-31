@@ -210,8 +210,9 @@ crate.
   `PlanImpact::OnlineParitySync`, required `VdevStatus.dref`), and `DiskRef`-keyed telemetry
   (`write_amp_x100`).
 - `ferraid-datapath` — Linux datapath & storage discovery: ublk passthrough and
-  array targets with cold-path `ublk` late-attach (keeps `ublk/ramdisk.rs` async
-  lifecycle untouched; `handle_io` bounds-hardened), `io_uring` `UringReactor` /
+  array targets (`ublk/array_target/{mod,queue_pump,recovery,attach}.rs`) with
+  cold-path `ublk` late-attach (keeps `ublk/ramdisk.rs` async lifecycle
+  untouched; `handle_io` bounds-hardened), `io_uring` `UringReactor` /
   `UringDev` / `MeteredUringDev` (fixed 512-slot coordinator ring, CQE-draining
   `push_sqe` with `EBUSY` retry, transient `EAGAIN`/`EINTR`/`ENOMEM`/`EBUSY`
   classification, OS block/SCSI timeouts — no userspace `LinkTimeout`),

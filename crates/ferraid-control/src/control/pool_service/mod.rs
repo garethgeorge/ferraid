@@ -24,37 +24,58 @@
 //!   `READY=1` is sent strictly after recovery, vdev attach, and symlinks
 //!   succeed.
 
+mod client;
 mod discovery;
-mod lifecycle;
+mod ipc_handler;
 mod signal;
 #[cfg(test)]
 mod tests;
 mod watchdog;
+mod worker;
 
 pub use crate::control::errors::{
     ClassifiedError, CliExitError, ExitClass, StructuredError, classify_error, classify_error_exit,
 };
+pub use client::{StopOutcomeUnknown, cmd_udev_link, cmd_up_with_outcome, down_pool};
+#[cfg(any(test, feature = "test-utils"))]
+pub use client::{cleanup_orphan_runtime_with_backend, udev_link_lookup};
 pub use discovery::{
     KnownPool, LocalPoolAccessDenied, PoolLiveness, detect_local_pool_access_denied,
     discover_all_pools, discover_local_pools, match_pool_in_list,
     match_pool_in_list_or_access_denied, probe_pool_liveness, resolve_live_pool,
     resolve_live_pool_from,
 };
-pub use lifecycle::{
-    StopOutcomeUnknown, build_status_info, cmd_udev_link, cmd_up_with_outcome, down_pool,
-    human_bytes, is_root,
-};
-#[cfg(any(test, feature = "test-utils"))]
-pub use lifecycle::{cleanup_orphan_runtime_with_backend, udev_link_lookup};
+pub use ipc_handler::build_status_info;
 #[cfg(test)]
 pub(super) use signal::{reset_signal_counter, signalled};
+pub use worker::human_bytes;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::Result;
 use ferraid_core::array::status::Progress;
 use ferraid_core::meta::{Guid, PoolGuid};
+use ferraid_datapath::disk::pool_lock::DEFAULT_BY_FERRAID_DIR;
 use ferraid_datapath::disk::probe::ScanConfig;
+use ferraid_datapath::disk::select::{PoolLocality, PoolSelectError};
 use ferraid_proto::rpc::{ConflictReason, VdevMount};
+
+/// True when the current process runs with effective UID `0`.
+pub fn is_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+pub(super) fn default_by_ferraid_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    // Only use `/dev/disk/by-ferraid` when we are root (euid == 0).
+    if is_root() {
+        Some(PathBuf::from(DEFAULT_BY_FERRAID_DIR))
+    } else {
+        None
+    }
+}
 
 /// Shared structured conflict refusal for foreign (unimported) pools (exit 3).
 pub(super) fn foreign_pool_error(pool_name: &str, pool_guid: Guid) -> anyhow::Error {
@@ -69,6 +90,25 @@ pub(super) fn foreign_pool_error(pool_name: &str, pool_guid: Guid) -> anyhow::Er
         Some(ConflictReason::ForeignPoolNotImported { pool_guid }),
     )
     .into()
+}
+
+pub(super) fn check_local_pool_locality(
+    locality: PoolLocality,
+    pool_name: &str,
+    pool_guid: Guid,
+) -> Result<()> {
+    match locality {
+        PoolLocality::Local => Ok(()),
+        PoolLocality::Foreign => Err(foreign_pool_error(pool_name, pool_guid)),
+        PoolLocality::LocalCorrupt => Err(PoolSelectError::Corrupt(format!(
+            "pool '{}' ({}) has a corrupt or empty local config.img (zero valid host replicas); \
+             inspect with `ferraid inspect-config` or re-import with `ferraid pool import --force {}`",
+            pool_name,
+            pool_guid.short_hex(),
+            pool_name
+        ))
+        .into()),
+    }
 }
 
 /// Configuration for [`PoolService::run`] / [`PoolService::serve_with_progress`].

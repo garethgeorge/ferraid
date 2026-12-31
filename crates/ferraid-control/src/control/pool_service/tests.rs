@@ -1,4 +1,5 @@
-use super::lifecycle::{PoolIpcHandler, collect_vdev_mounts};
+use super::client::format_systemctl_start_error;
+use super::ipc_handler::{PoolIpcHandler, check_vdev_holders_conflict, collect_vdev_mounts};
 use super::signal::{SignalHandlerGuard, drain_signal_wake_fd, on_signal};
 use super::watchdog::watchdog_probe_interval_from;
 use super::*;
@@ -2198,7 +2199,7 @@ fn probe_discovery_and_down_preserve_unreachable_liveness_for_stalled_protocol_a
 
 #[test]
 fn recovery_banner_sd_status_and_dedup_byte_progress_tracker() {
-    use super::lifecycle::{
+    use super::worker::{
         RecoveryProgressTracker, format_recovery_sd_status, format_recovery_start,
     };
     use ferraid_core::array::RecoveryReport;
@@ -2712,7 +2713,7 @@ fn serve_until_stop_with_late_attach_wakes_attaches_and_prioritizes_stop() {
     let stopping_bg = Arc::clone(&stopping);
 
     let poll_thread = std::thread::spawn(move || {
-        super::lifecycle::serve_until_stop_with_late_attach(
+        super::worker::serve_until_stop_with_late_attach(
             &mut handle,
             &stop_bg,
             &stopping_bg,
@@ -2839,7 +2840,7 @@ fn serve_until_stop_with_late_attach_emits_clear_error_event_when_attach_fails()
     let stopping_bg = Arc::clone(&stopping);
 
     let poll_thread = std::thread::spawn(move || {
-        super::lifecycle::serve_until_stop_with_late_attach(
+        super::worker::serve_until_stop_with_late_attach(
             &mut handle,
             &stop_bg,
             &stopping_bg,
@@ -2889,7 +2890,7 @@ fn serve_until_stop_with_late_attach_emits_clear_error_event_when_attach_fails()
 
 #[test]
 fn cmd_up_with_outcome_handles_systemctl_exit_zero_exit_five_and_spawn_error() {
-    use super::lifecycle::cmd_up_with_outcome_and_runner;
+    use super::client::cmd_up_with_outcome_and_runner;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
 
@@ -3599,4 +3600,61 @@ fn probe_pool_liveness_and_discovery_handle_unreachable_variants_sync_checkpoint
             "expected LocalPoolAccessDenied for auto query, got: {err_auto:#}"
         );
     }
+}
+
+#[test]
+fn check_vdev_holders_conflict_formats_held_vdevs_and_skips_empty_paths() {
+    let vdevs = [
+        ("data-0", ""),
+        ("data-1", "/dev/ublkb1"),
+        ("data-2", "/dev/ublkb2"),
+    ];
+
+    assert!(check_vdev_holders_conflict(&vdevs, |_| Vec::new()).is_none());
+
+    let msg = check_vdev_holders_conflict(&vdevs, |p| match p.to_str() {
+        Some("/dev/ublkb1") => vec!["dm-0".into()],
+        Some("/dev/ublkb2") => vec!["dm-1".into(), "md0".into()],
+        _ => panic!("empty bdev_path must be skipped, got {}", p.display()),
+    })
+    .expect("held vdevs must produce conflict message");
+    assert!(msg.contains("data-1 (dm-0)"), "got: {msg}");
+    assert!(msg.contains("data-2 (dm-1, md0)"), "got: {msg}");
+    assert!(msg.contains("LUKS/LVM"), "got: {msg}");
+    assert!(msg.contains("--force"), "got: {msg}");
+}
+
+#[test]
+fn format_systemctl_start_error_gives_actionable_hint_on_exit_code_5() {
+    let pool_guid = PoolGuid::try_from(Guid([0x11; 16])).unwrap();
+    let unit = format!("ferraid@{}.service", pool_guid.to_hex());
+    let missing = format_systemctl_start_error(&unit, "tank", pool_guid, Some(5), "exit status: 5");
+    assert!(missing.contains(&unit), "got: {missing}");
+    assert!(missing.contains("exit code 5"), "got: {missing}");
+    assert!(!missing.contains("sudo ferraid"), "got: {missing}");
+    assert!(
+        missing.contains("packaging/systemd/ferraid@.service"),
+        "got: {missing}"
+    );
+    assert!(missing.contains("udev/tmpfiles"), "got: {missing}");
+    assert!(
+        missing.contains("ferraid up --foreground tank"),
+        "got: {missing}"
+    );
+    assert!(
+        missing.contains(&format!("ferraid serve {}", pool_guid.to_hex())),
+        "got: {missing}"
+    );
+
+    let generic = format_systemctl_start_error(&unit, "tank", pool_guid, Some(1), "exit status: 1");
+    assert_eq!(
+        generic,
+        format!("`systemctl start {unit}` failed with exit status: 1")
+    );
+
+    let signal = format_systemctl_start_error(&unit, "tank", pool_guid, None, "signal: 9");
+    assert_eq!(
+        signal,
+        format!("`systemctl start {unit}` failed with signal: 9")
+    );
 }
