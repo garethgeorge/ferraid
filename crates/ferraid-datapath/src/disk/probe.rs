@@ -25,7 +25,7 @@ use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID,
     FERRAID_META_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
 };
-use crate::disk::identity_bind::{CandidateDevice, DevNum, guid_eq};
+use crate::disk::identity_bind::{CandidateDevice, DevNum};
 
 /// Inspect a single opened [`BackingRef`] (GPT meta/intent partitions or
 /// non-GPT raw/leaf container) and return all authenticated owning pool GUIDs
@@ -97,21 +97,10 @@ pub fn inspect_device_pool_owners(
     Ok((guids, name))
 }
 
-/// How a [`ProbedSlice`] was obtained from its backing device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SliceOrigin {
-    /// Virtually sliced from a whole disk/image using its UEFI GPT table.
-    GptVirtual,
-    /// Explicitly supplied Linux kernel block partition leaf node.
-    KernelPartitionLeaf,
-}
-
-/// One non-metadata slice (payload partition or intent partition) discovered
-/// on a [`ProbedDisk`].
+/// One non-metadata GPT slice (payload partition or intent partition)
+/// discovered on a whole-disk / image [`ProbedDisk`].
 #[derive(Debug, Clone)]
 pub struct ProbedSlice {
-    /// Whether this slice comes from a virtual GPT window or a kernel partition leaf.
-    pub origin: SliceOrigin,
     /// Preserved absolute path (or canonical path for relative inputs) to the
     /// backing device or image file.
     pub path: PathBuf,
@@ -185,10 +174,7 @@ impl ProbedDisk {
                 path: s.path.clone(),
                 dev_len_bytes: s.slice_len,
                 dev_num: self.dev_num,
-                parent_dev_num: match s.origin {
-                    SliceOrigin::GptVirtual => Some(self.dev_num),
-                    SliceOrigin::KernelPartitionLeaf => self.parent_dev_num,
-                },
+                parent_dev_num: Some(self.dev_num),
                 part_uuid: s.part_uuid,
                 disk_guid: s.disk_guid.clone().or_else(|| self.disk_guid.clone()),
                 gpt_type_guid: s.gpt_type_guid.clone(),
@@ -424,74 +410,25 @@ pub(crate) fn probe_one_path(path: &Path, skip_unreadable: bool) -> Result<Optio
     let dev_len = backing.len_bytes();
     let logical_bs = backing.logical_bs();
 
-    // Branch 1 — Explicit kernel partition leaf: do NOT parse a GPT inside it
-    // and do NOT open/lock its parent whole disk.
+    // Kernel partition leaves never carry GPT tables or Ferraid config
+    // replicas (partition-leaf members are strictly payload-only under
+    // `--host-only-config`, resolved by `/dev/disk/by-partuuid`). Return an
+    // empty descriptor without parsing a nested GPT or touching the parent
+    // whole disk so `inspect-config <part>` falls back to raw inspection.
     if is_partition {
-        let parent_dev_num = resolve_parent_dev_num(dev_num.0, dev_num.1);
-        let (part_uuid, gpt_type_guid, disk_guid) = lookup_kernel_partition_for_dev(dev_num)
-            .map(|id| {
-                (
-                    Some(id.part_uuid.as_guid()),
-                    Some(id.gpt_type_guid),
-                    Some(id.disk_guid),
-                )
-            })
-            .unwrap_or((None, None, None));
-        let fdev = match backing.into_file_dev() {
-            Ok(d) => d,
-            Err(e) if skip_unreadable => {
-                log::debug!("scan: skipping {}: {e:#}", canon.display());
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-
-        let mut slices = Vec::new();
-        let mut config_slices = Vec::new();
-        let is_meta = gpt_type_guid
-            .as_deref()
-            .is_some_and(|g| guid_eq(g, FERRAID_META_TYPE_GUID));
-        if is_meta {
-            let decoded = if dev_len >= CONFIG_MIN_BYTES {
-                smol::block_on(read_best(&fdev, None)).unwrap_or_default()
-            } else {
-                None
-            };
-            config_slices.push(ProbedConfigSlice {
-                key,
-                path: display_path.clone(),
-                slice_off: 0,
-                slice_len: dev_len,
-                dev_len_bytes: dev_len,
-                part_uuid: part_uuid.and_then(MetaPartUuid::try_new),
-                disk_guid: disk_guid.clone(),
-                decoded,
-            });
-        } else {
-            slices.push(ProbedSlice {
-                origin: SliceOrigin::KernelPartitionLeaf,
-                path: display_path.clone(),
-                slice_off: 0,
-                slice_len: dev_len,
-                part_uuid,
-                gpt_type_guid,
-                disk_guid: disk_guid.clone(),
-            });
-        }
-
         return Ok(Some(ProbedDisk {
             key,
             path: display_path,
             dev_num,
-            parent_dev_num,
+            parent_dev_num: resolve_parent_dev_num(dev_num.0, dev_num.1),
             dev_len_bytes: dev_len,
             logical_bs,
             is_block,
             is_partition,
             has_holders,
-            disk_guid,
-            slices,
-            config_slices,
+            disk_guid: None,
+            slices: Vec::new(),
+            config_slices: Vec::new(),
         }));
     }
 
@@ -539,7 +476,6 @@ pub(crate) fn probe_one_path(path: &Path, skip_unreadable: bool) -> Result<Optio
                 });
             } else {
                 slices.push(ProbedSlice {
-                    origin: SliceOrigin::GptVirtual,
                     path: display_path.clone(),
                     slice_off: p_start,
                     slice_len: p_len,
@@ -732,7 +668,7 @@ mod tests {
         let lbs: u64 = 512;
         make_sparse(path, disk_len);
         let mut planned =
-            plan_member_gpt(disk_len, lbs, role, "ferraid-member", "tank", true).unwrap();
+            plan_member_gpt(disk_len, lbs, role, "ferraid-member", "tank", true, false).unwrap();
         planned.payload.part_uuid = part_uuid.0;
         let meta_part = planned.meta.as_mut().unwrap();
         meta_part.part_uuid = meta_uuid.0;
@@ -807,7 +743,6 @@ mod tests {
             assert_eq!(disk.config_slices.len(), 1);
             assert!(!disk.config_slices[0].is_whole_container());
             assert_eq!(disk.slices.len(), 1);
-            assert_eq!(disk.slices[0].origin, SliceOrigin::GptVirtual);
 
             // Every CandidateDevice keeps the REAL disk dev_num (no wrapping_add(part_num)).
             let cands = disk.to_bind_candidates();
@@ -982,7 +917,6 @@ mod tests {
         let pu_extra_unshadowed = Guid([0xC1; 16]);
 
         let make_slice = |path: &str, pu: Guid| ProbedSlice {
-            origin: SliceOrigin::GptVirtual,
             path: PathBuf::from(path),
             slice_off: 1 << 20,
             slice_len: 16 << 20,

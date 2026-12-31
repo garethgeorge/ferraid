@@ -640,6 +640,7 @@ mod tests {
             f0.as_backing_ref(),
             MemberRole::Data,
             has_cfg,
+            false,
             pool_name,
         )
         .unwrap();
@@ -648,6 +649,7 @@ mod tests {
             f1.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
+            false,
             pool_name,
         )
         .unwrap();

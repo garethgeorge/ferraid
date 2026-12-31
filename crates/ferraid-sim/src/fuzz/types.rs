@@ -275,7 +275,7 @@ crate::define_fuzz_summary! {
         }
         @section "F10 coverage" {
             /// `IntentLocation::External` + `DiskTarget::Intent` fault checks run
-            /// (both `DegradeIntent` and `FailClosed`; transient + fatal EIO).
+            /// (transient + fatal EIO degrading intent while keeping parity healthy).
             pub external_intent_faults: u32 => "ext_intent_faults",
             /// Stale-parity replug / epoch-fencing checks run (`fence_absent_parity_for_rw_degraded`
             /// + `IntentParams::matches_expected`).

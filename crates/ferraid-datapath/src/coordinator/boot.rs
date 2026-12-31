@@ -12,8 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use ferraid_core::array::{
-    ArrayCore, ClearPhase, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
-    ParityMemberInit,
+    ArrayCore, ClearPhase, DataMemberInit, DiskHealth, IntentLocation, ParityMemberInit,
 };
 use ferraid_core::checkpoints::{
     ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind, compute_resume_plan,
@@ -112,8 +111,6 @@ pub struct StartOptions {
     pub intent_log_dir: Option<PathBuf>,
     /// Unified disk discovery configuration (`/sys/block` UNION `extra_dirs`).
     pub scan: ScanConfig,
-    /// External intent-log IO error policy (`DegradeIntent` default, or `FailClosed`).
-    pub external_intent_policy: ExternalIntentErrorPolicy,
     /// Override bytes threshold between persisted rebuild checkpoints (defaults
     /// to `DEFAULT_REBUILD_CHECKPOINT_BYTES`, 1 GiB).
     pub rebuild_checkpoint_bytes: Option<u64>,
@@ -136,7 +133,6 @@ impl StartOptions {
             host_config_dir: None,
             intent_log_dir: None,
             scan: ScanConfig::default(),
-            external_intent_policy: ExternalIntentErrorPolicy::default(),
             rebuild_checkpoint_bytes: None,
             rebuild_checkpoint_interval_secs: None,
             #[cfg(any(test, feature = "test-utils"))]
@@ -1219,7 +1215,7 @@ pub(super) fn assemble_core(
 
     for (j, loc) in locations.into_iter().enumerate() {
         if let Some(loc) = loc {
-            core.set_parity_intent_location(j, loc, opts.external_intent_policy);
+            core.set_parity_intent_location(j, loc);
         }
     }
 
@@ -1404,7 +1400,6 @@ pub(super) fn assemble_core(
         read_only: opts.read_only,
         read_only_was_clean,
         intent_log_dir: assembly.intent_log_dir,
-        external_intent_policy: opts.external_intent_policy,
         rebuild_checkpoint_bytes: checkpoint_bytes,
         rebuild_checkpoint_interval: checkpoint_interval,
         #[cfg(any(test, feature = "test-utils"))]

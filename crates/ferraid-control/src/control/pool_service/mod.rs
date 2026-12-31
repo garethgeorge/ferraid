@@ -51,7 +51,6 @@ pub(super) use signal::{reset_signal_counter, signalled};
 
 use std::path::PathBuf;
 
-use ferraid_core::array::ExternalIntentErrorPolicy;
 use ferraid_core::array::status::Progress;
 use ferraid_core::meta::{Guid, PoolGuid};
 use ferraid_datapath::disk::probe::ScanConfig;
@@ -91,7 +90,6 @@ pub struct PoolServiceConfig {
     pub intent_log_dir: Option<PathBuf>,
     pub allow_missing_disks: bool,
     pub read_only: bool,
-    pub external_intent_policy: ExternalIntentErrorPolicy,
 }
 
 impl PoolServiceConfig {
@@ -108,7 +106,6 @@ impl PoolServiceConfig {
             intent_log_dir: None,
             allow_missing_disks: false,
             read_only: false,
-            external_intent_policy: ExternalIntentErrorPolicy::DegradeIntent,
         }
     }
 }

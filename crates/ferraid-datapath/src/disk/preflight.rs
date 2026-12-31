@@ -1546,6 +1546,7 @@ mod tests {
                 "ferraid-parity-poolx",
                 "poolx",
                 true,
+                false,
             )
             .unwrap();
             let specs = planned.partitions();

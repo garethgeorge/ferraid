@@ -327,6 +327,7 @@ mod tests {
             "ferraid-member",
             &meta.array_name,
             true,
+            false,
         )
         .unwrap();
         planned.payload.part_uuid = *m.part_uuid.as_bytes();

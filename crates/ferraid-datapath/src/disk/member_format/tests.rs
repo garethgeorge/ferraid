@@ -140,12 +140,16 @@ fn format_find_and_wipe_gpt_member_roundtrip() {
         lock.as_backing_ref(),
         MemberRole::Parity,
         true,
+        true,
         "tank",
     )
     .unwrap();
     let res = commit_gpt_member(disk.path(), &lock, &plan).unwrap();
     drop(lock);
     assert!(res.has_config);
+    assert!(res.intent_part_uuid.is_some());
+    assert_eq!(res.intent_len, Some(DEFAULT_INTENT_PARTITION_BYTES));
+    assert!(res.intent_slice.is_some());
     let meta_pu = res.meta_part_uuid.expect("metadata partition UUID");
 
     let meta = ArrayMeta {
@@ -185,12 +189,15 @@ fn format_find_and_wipe_gpt_member_roundtrip() {
     let layout = find_member_gpt_layout(disk.path())
         .unwrap()
         .expect("GPT layout present");
-    assert_eq!(layout.partition_count, 2);
+    assert_eq!(layout.partition_count, 3);
     assert!(layout.payload_is_ferraid_parity);
     assert_eq!(layout.payload_part_uuid, res.part_uuid);
     assert_eq!(layout.meta_start, res.meta_start);
     assert_eq!(layout.meta_len, res.meta_len);
     assert_eq!(layout.meta_part_uuid, Some(meta_pu));
+    assert_eq!(layout.intent_start, res.intent_start);
+    assert_eq!(layout.intent_len, Some(DEFAULT_INTENT_PARTITION_BYTES));
+    assert_eq!(layout.intent_part_uuid, res.intent_part_uuid);
     drop(res);
 
     let wipe_scope = WipeScope {
@@ -468,13 +475,17 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
     let spec = SparePrepSpec {
         role: MemberRole::Data,
         required_len: payload_len,
+        required_intent_len: 0,
+        config_placement: ConfigPlacement::OnDisk,
         has_config: true,
+        has_disk_intent: false,
         self_replace: false,
         resuming: true,
         expected_payload_uuid: Some(
             PayloadPartUuid::from_guid(resumed_payload_uuid.as_guid()).unwrap(),
         ),
         expected_meta_uuid: Some(MetaPartUuid::from_guid(resumed_meta_uuid.as_guid()).unwrap()),
+        expected_intent_uuid: None,
         array_name: "resumepool".into(),
     };
     let target = VerifiedTarget::for_existing_member(
@@ -492,6 +503,7 @@ fn prepare_spare_disk_resume_in_gpt_slot_3_reuses_without_reformat() {
             payload_start: got_start,
             payload_len: got_len,
             meta_range,
+            ..
         } => {
             assert!(reused_existing, "resumed spare must reuse existing GPT");
             assert_eq!(part_uuid.as_guid(), resumed_payload_uuid.as_guid());
@@ -558,12 +570,16 @@ fn prepare_spare_disk_resuming_without_expected_uuid_refuses_reformat() {
     let spec = SparePrepSpec {
         role: MemberRole::Data,
         array_name: "resumeguard".into(),
+        config_placement: ConfigPlacement::OnDisk,
         has_config: true,
+        has_disk_intent: false,
         required_len: 1 << 20,
+        required_intent_len: 0,
         self_replace: false,
         resuming: true,
         expected_payload_uuid: None,
         expected_meta_uuid: None,
+        expected_intent_uuid: None,
     };
     let err = prepare_spare_disk(&target, &spec)
         .err()
@@ -596,6 +612,7 @@ fn single_exclusive_rw_token_flows_from_preflight_through_plan_and_commit() {
         target.backing().as_backing_ref(),
         MemberRole::Data,
         true,
+        false,
         "singleopen",
     )
     .unwrap();
@@ -658,11 +675,15 @@ fn prepare_spare_disk_formats_strictly_through_held_fd_immune_to_path_swap() {
     let spec = SparePrepSpec {
         role: MemberRole::Data,
         required_len: 8 << 20,
+        required_intent_len: 0,
+        config_placement: ConfigPlacement::OnDisk,
         has_config: true,
+        has_disk_intent: false,
         self_replace: false,
         resuming: false,
         expected_payload_uuid: None,
         expected_meta_uuid: None,
+        expected_intent_uuid: None,
         array_name: "p05pool".into(),
     };
     let layout = prepare_spare_disk(&target, &spec).expect("prepare_spare_disk must succeed");
@@ -905,6 +926,7 @@ fn commit_gpt_member_rejects_mismatched_backing_device_key_or_length() {
         lock_a.as_backing_ref(),
         MemberRole::Data,
         true,
+        false,
         "bindpool",
     )
     .unwrap();
@@ -1197,11 +1219,15 @@ fn prepare_spare_disk_rejects_unrelated_meta_partition_when_expected_meta_uuid_i
     let resume_spec = SparePrepSpec {
         role: MemberRole::Data,
         required_len: payload_len,
+        required_intent_len: 0,
+        config_placement: ConfigPlacement::OnDisk,
         has_config: true,
+        has_disk_intent: false,
         self_replace: false,
         resuming: true,
         expected_payload_uuid: Some(payload_uuid),
         expected_meta_uuid: None,
+        expected_intent_uuid: None,
         array_name: "nometaalias".into(),
     };
     let err = prepare_spare_disk(&target, &resume_spec)
@@ -1252,13 +1278,23 @@ fn prepare_spare_disk_rejects_unrelated_meta_partition_when_expected_meta_uuid_i
 }
 
 #[test]
-fn partition_spare_refuses_config_even_on_self_replace() {
+fn partition_spare_refuses_ondisk_config_or_intent_even_on_self_replace() {
     let p = std::path::Path::new("/dev/nvme0n1p3");
-    assert!(super::spare::validate_partition_spare_spec(p, false).is_ok());
-    let err = super::spare::validate_partition_spare_spec(p, true).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(msg.contains("kernel partition node"), "unexpected: {msg}");
-    assert!(msg.contains("--host-only-config"), "unexpected: {msg}");
+    assert!(
+        super::spare::validate_partition_spare_spec(p, ConfigPlacement::Host, false, false).is_ok()
+    );
+    for (placement, has_cfg, has_intent) in [
+        (ConfigPlacement::OnDisk, true, false),
+        (ConfigPlacement::OnDisk, false, false),
+        (ConfigPlacement::OnDisk, true, true),
+        (ConfigPlacement::Host, false, true),
+    ] {
+        let err = super::spare::validate_partition_spare_spec(p, placement, has_cfg, has_intent)
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("kernel partition node"), "unexpected: {msg}");
+        assert!(msg.contains("--host-only-config"), "unexpected: {msg}");
+    }
 }
 
 #[test]
@@ -1327,11 +1363,15 @@ fn prepare_spare_disk_rejects_parity_type_guid_for_data_role_and_reuses_for_pari
     let parity_resume = SparePrepSpec {
         role: MemberRole::Parity,
         required_len: 8 << 20,
+        required_intent_len: 0,
+        config_placement: ConfigPlacement::Host,
         has_config: false,
+        has_disk_intent: false,
         self_replace: false,
         resuming: true,
         expected_payload_uuid: Some(parity_pu),
         expected_meta_uuid: None,
+        expected_intent_uuid: None,
         array_name: "roleguard".into(),
     };
     match prepare_spare_disk(&target, &parity_resume).unwrap() {
@@ -1365,11 +1405,15 @@ fn prepare_spare_disk_rejects_parity_type_guid_for_data_role_and_reuses_for_pari
             let bad_spec = SparePrepSpec {
                 role,
                 required_len: 512 << 10,
+                required_intent_len: 0,
+                config_placement: ConfigPlacement::Host,
                 has_config: false,
+                has_disk_intent: false,
                 self_replace: false,
                 resuming: true,
                 expected_payload_uuid: Some(bad_pu),
                 expected_meta_uuid: None,
+                expected_intent_uuid: None,
                 array_name: "roleguard".into(),
             };
             assert!(
@@ -1564,11 +1608,15 @@ fn kernel_partition_leaf_validation_helpers_enforce_size_gpt_type_and_resume_uui
     let base_spec = SparePrepSpec {
         role: MemberRole::Data,
         required_len: 8 << 20,
+        required_intent_len: 0,
+        config_placement: ConfigPlacement::Host,
         has_config: false,
+        has_disk_intent: false,
         self_replace: false,
         resuming: true,
         expected_payload_uuid: Some(other_pu),
         expected_meta_uuid: None,
+        expected_intent_uuid: None,
         array_name: "leafpool".into(),
     };
     let err = super::spare::validate_partition_spare_probed(path, &probed, &base_spec)
@@ -2263,11 +2311,19 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
         let spec = SparePrepSpec {
             role,
             required_len,
+            required_intent_len: 0,
+            config_placement: if has_config {
+                ConfigPlacement::OnDisk
+            } else {
+                ConfigPlacement::Host
+            },
             has_config,
+            has_disk_intent: false,
             self_replace,
             resuming,
             expected_payload_uuid,
             expected_meta_uuid,
+            expected_intent_uuid: None,
             array_name: "fuzzspare".into(),
         };
 
@@ -2316,6 +2372,7 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                     payload_start,
                     payload_len,
                     meta_range,
+                    ..
                 } => {
                     assert!(reused_existing);
                     assert_eq!(part_uuid.as_guid(), exp_p.part_uuid_guid());
@@ -2372,6 +2429,7 @@ fn fuzz_prepare_spare_disk(seed: u64, rng: &mut rand_chacha::ChaCha8Rng) {
                     payload_start,
                     payload_len,
                     meta_range,
+                    ..
                 } => {
                     assert!(!reused_existing);
                     assert_eq!(payload_start, exp.payload_start);

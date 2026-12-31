@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use ferraid_core::blockdev::BLOCK_ALIGN;
 use ferraid_core::layout::align_down;
-use ferraid_core::meta::{MemberRole, MetaPartUuid, PayloadPartUuid};
+use ferraid_core::meta::{IntentPartUuid, MemberRole, MetaPartUuid, PayloadPartUuid};
 
 #[cfg(any(test, feature = "test-utils"))]
 use crate::disk::device::open_inspect_backing;
@@ -16,7 +16,9 @@ use crate::disk::gpt::{
     plan_member_gpt, reread_partition_table, try_read_gpt_any_lbs, write_gpt_layout,
 };
 #[cfg(any(test, feature = "test-utils"))]
-use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES};
+use crate::disk::gpt::{
+    FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES,
+};
 use crate::disk::identity_bind::guid_eq;
 
 // ---- High-level member probing, planning, formatting, wipe & spare prep --
@@ -173,6 +175,7 @@ pub struct PlannedGptMember {
     has_config: bool,
     pub payload_part_uuid: PayloadPartUuid,
     pub meta_part_uuid: Option<MetaPartUuid>,
+    pub intent_part_uuid: Option<IntentPartUuid>,
     disk_guid: [u8; 16],
     specs: Vec<gpt::GptPartition>,
     pub dev_len: u64,
@@ -180,6 +183,7 @@ pub struct PlannedGptMember {
     pub payload_start: u64,
     pub payload_len: u64,
     pub meta_len: u64,
+    pub intent_len: u64,
     pub usable_bytes: u64,
 }
 
@@ -187,13 +191,17 @@ pub struct PlannedGptMember {
 pub struct FormattedMember {
     pub part_uuid: PayloadPartUuid,
     pub meta_part_uuid: Option<MetaPartUuid>,
+    pub intent_part_uuid: Option<IntentPartUuid>,
     pub has_config: bool,
     pub payload_start: u64,
     pub payload_len: u64,
     pub meta_start: Option<u64>,
     pub meta_len: Option<u64>,
+    pub intent_start: Option<u64>,
+    pub intent_len: Option<u64>,
     pub usable_bytes: u64,
     pub meta_slice: Option<ferraid_core::file_dev::FileDev>,
+    pub intent_slice: Option<ferraid_core::file_dev::FileDev>,
     pub wrote_block_gpt: bool,
 }
 
@@ -205,16 +213,20 @@ pub(super) fn member_payload_label(role: MemberRole, pool_name: &str) -> String 
 }
 
 /// Plan a fresh 1 MiB-aligned GPT layout for a whole member disk without
-/// mutating the disk (`Phase A`): payload partition plus optional 1 MiB tail
-/// metadata partition when `has_config == true`.
+/// mutating the disk (`Phase A`): payload partition, optional 1 MiB tail
+/// metadata partition (`has_config == true`), and optional symmetric 8 MiB
+/// write-intent reservation (`has_disk_intent == true`, materialized as GPT
+/// Partition 3 on `MemberRole::Parity` only).
 ///
-/// Adopted existing data disks (`--keep-existing-data`) and kernel partition
-/// leaves are strictly zero-touch and use [`probe_zero_touch_member`] instead.
+/// Adopted existing whole data disks (`--keep-existing-data`) and
+/// `--host-only-config` kernel partition leaves are strictly zero-touch and use
+/// [`probe_zero_touch_member`] instead.
 pub fn plan_gpt_member(
     path: &Path,
     backing: BackingRef<'_>,
     role: MemberRole,
     has_config: bool,
+    has_disk_intent: bool,
     pool_name: &str,
 ) -> Result<PlannedGptMember> {
     let key = backing.key();
@@ -223,7 +235,7 @@ pub fn plan_gpt_member(
     ensure!(
         !backing.is_partition(),
         "fresh member formatting requires a whole disk, not partition node {} \
-         (pass --keep-existing-data to adopt a data partition, or --host-only-config for partition-leaf arrays)",
+         (partition-leaf members require --host-only-config)",
         path.display()
     );
 
@@ -235,6 +247,7 @@ pub fn plan_gpt_member(
         &payload_label,
         pool_name,
         has_config,
+        has_disk_intent,
     )
     .with_context(|| format!("plan GPT for disk ({})", path.display()))?;
     let payload_part_uuid = planned.payload.payload_part_uuid().ok_or_else(|| {
@@ -263,12 +276,25 @@ pub fn plan_gpt_member(
         }
         None => (None, 0),
     };
+    let (intent_part_uuid, intent_len) = match planned.intent {
+        Some(ref intent) => {
+            let iu = intent.intent_part_uuid().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "planned intent partition on {} has invalid type or all-zero PARTUUID",
+                    path.display()
+                )
+            })?;
+            (Some(iu), intent.len_bytes(logical_bs))
+        }
+        None => (None, 0),
+    };
 
     Ok(PlannedGptMember {
         key,
         has_config,
         payload_part_uuid,
         meta_part_uuid,
+        intent_part_uuid,
         disk_guid: generate_gpt_uuid()?,
         specs: planned.partitions(),
         dev_len,
@@ -276,6 +302,7 @@ pub fn plan_gpt_member(
         payload_start,
         payload_len,
         meta_len,
+        intent_len,
         usable_bytes,
     })
 }
@@ -284,6 +311,7 @@ pub(super) struct WrittenMemberGpt {
     pub(super) payload_start: u64,
     pub(super) payload_len: u64,
     pub(super) meta_range: Option<(u64, u64)>,
+    pub(super) intent_range: Option<(u64, u64)>,
 }
 
 pub(super) struct MemberGptWrite<'a> {
@@ -295,10 +323,12 @@ pub(super) struct MemberGptWrite<'a> {
     pub(super) specs: &'a [crate::disk::gpt::GptPartition],
     pub(super) payload_uuid: PayloadPartUuid,
     pub(super) meta_uuid: Option<MetaPartUuid>,
+    pub(super) intent_uuid: Option<IntentPartUuid>,
 }
 
-/// Write a GPT layout onto `file`, best-effort `BLKRRPART`, and locate both the
-/// payload partition and optional metadata partition strictly by their planned GUIDs.
+/// Write a GPT layout onto `file`, best-effort `BLKRRPART`, and locate the
+/// payload, optional metadata, and optional intent partitions strictly by their
+/// planned GUIDs.
 pub(super) fn write_and_lookup_member_gpt(w: MemberGptWrite<'_>) -> Result<WrittenMemberGpt> {
     let table = write_gpt_layout(w.file, w.dev_len, w.logical_bs, w.disk_guid, w.specs)
         .with_context(|| format!("write GPT on disk ({})", w.path.display()))?;
@@ -325,16 +355,29 @@ pub(super) fn write_and_lookup_member_gpt(w: MemberGptWrite<'_>) -> Result<Writt
         }
         None => None,
     };
+    let intent_range = match w.intent_uuid {
+        Some(iu) => {
+            let intent = table.find_by_part_uuid(iu).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "written GPT on {} missing planned intent partition {iu}",
+                    w.path.display()
+                )
+            })?;
+            Some((intent.start_bytes(tl), intent.len_bytes(tl)))
+        }
+        None => None,
+    };
     Ok(WrittenMemberGpt {
         payload_start: payload.start_bytes(tl),
         payload_len: payload.len_bytes(tl),
         meta_range,
+        intent_range,
     })
 }
 
 /// Write a previously planned GPT layout (`write_gpt_layout` + `BLKRRPART`) and
-/// open/slice the metadata partition when `has_config == true` (`Phase B`).
-/// Locates both partitions strictly by their planned GUIDs.
+/// open/slice the metadata and intent partitions when planned (`Phase B`).
+/// Locates all partitions strictly by their planned GUIDs.
 ///
 /// Compile-time gated on `&ExclusiveBacking<ReadWrite>`.
 pub fn commit_gpt_member(
@@ -378,6 +421,7 @@ pub fn commit_gpt_member(
         specs: &plan.specs,
         payload_uuid: plan.payload_part_uuid,
         meta_uuid: expected_meta_uuid,
+        intent_uuid: plan.intent_part_uuid,
     })?;
     let (payload_start, payload_len) = (written.payload_start, written.payload_len);
 
@@ -395,17 +439,35 @@ pub fn commit_gpt_member(
             }
             _ => (None, None, None, None),
         };
+    let (intent_start, intent_len, intent_part_uuid, intent_slice) =
+        match (written.intent_range, plan.intent_part_uuid) {
+            (Some((s, l)), Some(iu)) => {
+                debug_assert_eq!(l, plan.intent_len);
+                let fdev = backing
+                    .clone_file_dev()
+                    .with_context(|| format!("clone member disk fd ({})", path.display()))?;
+                let slice = fdev
+                    .slice(s, l)
+                    .with_context(|| format!("intent slice on {}", path.display()))?;
+                (Some(s), Some(l), Some(iu), Some(slice))
+            }
+            _ => (None, None, None, None),
+        };
 
     Ok(FormattedMember {
         part_uuid: plan.payload_part_uuid,
         meta_part_uuid,
+        intent_part_uuid,
         has_config: plan.has_config,
         payload_start,
         payload_len,
         meta_start,
         meta_len,
+        intent_start,
+        intent_len,
         usable_bytes: plan.usable_bytes,
         meta_slice,
+        intent_slice,
         wrote_block_gpt,
     })
 }
@@ -424,6 +486,9 @@ pub struct MemberGptLayout {
     pub meta_start: Option<u64>,
     pub meta_len: Option<u64>,
     pub meta_part_uuid: Option<MetaPartUuid>,
+    pub intent_start: Option<u64>,
+    pub intent_len: Option<u64>,
+    pub intent_part_uuid: Option<IntentPartUuid>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -451,6 +516,7 @@ fn extract_member_gpt_layout(
     };
     let payload_part_uuid = payload.payload_part_uuid()?;
     let meta = table.find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES);
+    let intent = table.find_unique_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES);
     let tl = table.logical_bs;
     Some(MemberGptLayout {
         logical_bs: tl,
@@ -463,6 +529,9 @@ fn extract_member_gpt_layout(
         meta_start: meta.map(|p| p.start_bytes(tl)),
         meta_len: meta.map(|p| p.len_bytes(tl)),
         meta_part_uuid: meta.and_then(gpt::GptPartition::meta_part_uuid),
+        intent_start: intent.map(|p| p.start_bytes(tl)),
+        intent_len: intent.map(|p| p.len_bytes(tl)),
+        intent_part_uuid: intent.and_then(gpt::GptPartition::intent_part_uuid),
     })
 }
 

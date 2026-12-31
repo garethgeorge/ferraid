@@ -23,5 +23,5 @@ pub mod parity;
 
 pub(crate) use data::DataDiskManager;
 pub use metrics::{CoreDiskError, DevErrorClass, DiskMetrics, IoOpKind};
-pub use parity::{ExternalIntentErrorPolicy, IntentLocation, IntentMeteredDev, ParityDiskManager};
 pub(crate) use parity::{HealthyParity, WritableParity};
+pub use parity::{IntentLocation, IntentMeteredDev, ParityDiskManager};

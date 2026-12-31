@@ -2776,9 +2776,15 @@ mod tests {
         let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
         for (i, path) in [&d0, &d1].iter().enumerate() {
             let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
-            let plan =
-                plan_gpt_member(path, lock.as_backing_ref(), MemberRole::Data, has_cfg, name)
-                    .unwrap();
+            let plan = plan_gpt_member(
+                path,
+                lock.as_backing_ref(),
+                MemberRole::Data,
+                has_cfg,
+                false,
+                name,
+            )
+            .unwrap();
             let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
             replicas.push((
                 fmt.meta_slice.unwrap(),
@@ -2799,6 +2805,7 @@ mod tests {
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
+            false,
             name,
         )
         .unwrap();
@@ -3053,6 +3060,7 @@ mod tests {
                     lock.as_backing_ref(),
                     MemberRole::Data,
                     true,
+                    false,
                     pool_name,
                 )
                 .unwrap();
@@ -3087,6 +3095,7 @@ mod tests {
                 p_lock.as_backing_ref(),
                 MemberRole::Parity,
                 true,
+                false,
                 pool_name,
             )
             .unwrap();
@@ -4056,6 +4065,7 @@ mod tests {
                 lock.as_backing_ref(),
                 MemberRole::Data,
                 true,
+                false,
                 "lateedge",
             )
             .unwrap();
@@ -4090,6 +4100,7 @@ mod tests {
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             true,
+            false,
             "lateedge",
         )
         .unwrap();

@@ -18,7 +18,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use ferraid_core::meta::{Guid, Hash128, MemberRole};
+use ferraid_core::meta::{ConfigPlacement, Guid, Hash128, MemberRole};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, PlanAction, PlanImpact, VdevMount,
 };
@@ -164,6 +164,7 @@ pub fn fingerprint_plan(
 pub(crate) struct OnlinePoolContext<'a> {
     pub pool_name: &'a str,
     pub pool_guid: Guid,
+    pub config_placement: ConfigPlacement,
     pub config_seqno: u64,
     pub healthy_parity_count: u32,
     pub degraded_member_count: u32,
@@ -221,6 +222,28 @@ fn inspect_and_fingerprint<'a>(
     Ok((dev, fp))
 }
 
+/// Verify that a kernel partition leaf node (`is_partition == true`) is allowed
+/// for this pool/operation: partition-leaf members are strictly restricted to
+/// `--host-only-config` (`ConfigPlacement::Host` + `IntentPlacement::Host`)
+/// payload-only pools (zero on-disk config or intent partitions).
+pub fn ensure_partition_leaf_allowed(
+    path: &Path,
+    role_or_label: &str,
+    config_placement: ConfigPlacement,
+    has_config: bool,
+    has_disk_intent: bool,
+) -> anyhow::Result<()> {
+    if config_placement != ConfigPlacement::Host || has_config || has_disk_intent {
+        anyhow::bail!(
+            "{role_or_label} ({}) is a kernel partition node; partition-leaf members require \
+             --host-only-config (config and intent logs live on the host and the partition \
+             is used purely for data or parity payload)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn plan_online_action(
     action: &PlanAction,
     ctx: &OnlinePoolContext<'_>,
@@ -273,6 +296,16 @@ pub(crate) fn plan_online_action(
                 &mut owned,
             )?;
             if let Some(dev) = dev {
+                if dev.identity.is_partition {
+                    ensure_partition_leaf_allowed(
+                        &path,
+                        name,
+                        ctx.config_placement,
+                        ctx.config_placement.has_disk_config(),
+                        false,
+                    )
+                    .map_err(|e| PlanError::InvalidAction(format!("{e:#}")))?;
+                }
                 let target_role = match role {
                     MemberRole::Data => TargetRole::DataReplace,
                     MemberRole::Parity => TargetRole::Parity,
@@ -653,6 +686,7 @@ mod tests {
         let ctx = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
+            config_placement: ConfigPlacement::OnDisk,
             config_seqno: 5,
             healthy_parity_count: 1,
             degraded_member_count: 1,
@@ -726,6 +760,7 @@ mod tests {
         let ctx0 = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
+            config_placement: ConfigPlacement::OnDisk,
             config_seqno: 2,
             healthy_parity_count: 1,
             degraded_member_count: 0,
@@ -734,6 +769,7 @@ mod tests {
         let ctx1 = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
+            config_placement: ConfigPlacement::OnDisk,
             config_seqno: 2,
             healthy_parity_count: 1,
             degraded_member_count: 0,
@@ -915,6 +951,7 @@ mod tests {
         let ctx = OnlinePoolContext {
             pool_name: "permtest",
             pool_guid: Guid([0x55; 16]),
+            config_placement: ConfigPlacement::OnDisk,
             config_seqno: 3,
             healthy_parity_count: 1,
             degraded_member_count: 1,
@@ -956,6 +993,7 @@ mod tests {
         let ctx = OnlinePoolContext {
             pool_name: "tank",
             pool_guid,
+            config_placement: ConfigPlacement::OnDisk,
             config_seqno: 1,
             healthy_parity_count: 1,
             degraded_member_count: 1,
@@ -993,5 +1031,50 @@ mod tests {
             reattach.target_fingerprint,
             fingerprint_plan(Some(pool_guid), 1, FingerprintTarget::MissingPath(&missing))
         );
+    }
+
+    #[test]
+    fn plan_online_replace_rejects_partition_leaf_under_on_disk_and_allows_host() {
+        let part_dev = InspectedDevice {
+            path: PathBuf::from("/dev/sda2"),
+            identity: BackingIdentity {
+                is_block: true,
+                is_partition: true,
+                len_bytes: 16 << 20,
+                logical_bs: 512,
+                physical_bs: 512,
+                key: DeviceKey::Block(8, 2),
+                dev_num: (8, 2),
+            },
+            signatures: Vec::new(),
+            summary: classify_signatures(&[]),
+            mounts: Vec::new(),
+            holders: Vec::new(),
+        };
+        let action = PlanAction::DiskReplace {
+            disk: "data-0".into(),
+            new_dev: "/dev/sda2".into(),
+        };
+        let make_ctx = |config_placement| OnlinePoolContext {
+            pool_name: "tank",
+            pool_guid: Guid([0x77; 16]),
+            config_placement,
+            config_seqno: 2,
+            healthy_parity_count: 1,
+            degraded_member_count: 1,
+            target_member: Some(("data-0".into(), Guid([0xC0; 16]), MemberRole::Data, None)),
+        };
+
+        let err = plan_online_action(&action, &make_ctx(ConfigPlacement::OnDisk), Some(&part_dev))
+            .unwrap_err();
+        assert!(
+            matches!(err, PlanError::InvalidAction(ref msg) if msg.contains("--host-only-config")),
+            "expected InvalidAction requiring --host-only-config, got {err:?}"
+        );
+
+        let ok_plan =
+            plan_online_action(&action, &make_ctx(ConfigPlacement::Host), Some(&part_dev))
+                .expect("Host config placement must allow partition-leaf replace target");
+        assert_eq!(ok_plan.config_seqno, 2);
     }
 }

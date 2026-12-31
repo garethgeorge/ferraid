@@ -25,8 +25,8 @@ pub use codec::{
     write_gpt_layout, write_gpt_to_slice,
 };
 pub use plan::{
-    DEFAULT_META_PARTITION_BYTES, MemberGptBounds, NotAdoptableError, PlannedFreshGpt,
-    plan_member_gpt, plan_member_gpt_bounds,
+    DEFAULT_INTENT_PARTITION_BYTES, DEFAULT_META_PARTITION_BYTES, MemberGptBounds,
+    NotAdoptableError, PlannedFreshGpt, plan_member_gpt, plan_member_gpt_bounds,
 };
 
 /// Standard UEFI GPT signature (`"EFI PART"`).

@@ -5,7 +5,9 @@ use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::format::sealed::PAGE_SIZE;
 use ferraid_core::layout::ArrayLayout;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid};
+use ferraid_core::meta::{
+    ArrayMeta, Guid, IntentPlacement, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
+};
 use ferraid_core::parity::{MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, ParityKind};
 use ferraid_datapath::disk::device::AnyExclusiveBacking;
 use ferraid_datapath::disk::host_config::pool_intent_path;
@@ -23,8 +25,9 @@ use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, PlanImpact};
 use crate::admin::op::{LocalPoolTarget, OfflineOp, PoolView, verify_plan_and_outcomes};
 use crate::admin::pool_create::{
     DataInitMode, HostFileStaging, MemberTargetInput, PlannedTargets, best_effort_udevadm_settle,
-    commit_planned_member, enforce_planned_targets, open_exclusive_members, open_inspect_all,
-    plan_member_targets, reject_unplanned_outcomes,
+    check_planned_on_disk_intent_len, commit_planned_member, enforce_planned_targets,
+    format_committed_on_disk_intent, open_exclusive_members, open_inspect_all, plan_member_targets,
+    reject_unplanned_outcomes,
 };
 
 use super::{expand_parity_intent_clean, mark_all_parity_dirty, sync_and_commit_offline_update};
@@ -274,9 +277,11 @@ fn plan_add(
         ensure_not_pool_member(input.path, input.backing, view.meta)?;
     }
 
+    let intent_placement = view.meta.intent_placement();
     let planned = plan_member_targets(
         inputs,
         view.meta.config_placement,
+        intent_placement,
         opts.data_init,
         opts.force,
         &view.meta.array_name,
@@ -314,6 +319,9 @@ fn plan_add(
             new_data_usables.iter().copied(),
             io_align,
         )?;
+        let req_intent_len =
+            intent_params_with_epoch([0; 16], [0; 16], view.meta.region_size, pc, 0)
+                .device_len_required();
         for (spec, usable) in new_parity_usables {
             if usable < pc {
                 bail!(
@@ -321,6 +329,45 @@ fn plan_add(
                     spec.label,
                     spec.path.display()
                 );
+            }
+        }
+        if intent_placement.has_disk_intent() {
+            for (spec, layout_opt) in specs.iter().zip(&planned.layouts) {
+                if spec.role == MemberRole::Parity {
+                    check_planned_on_disk_intent_len(
+                        &spec.label,
+                        spec.path,
+                        layout_opt
+                            .as_ref()
+                            .expect("all_planned")
+                            .planned_intent_len(),
+                        req_intent_len,
+                        view.meta.region_size,
+                        pc,
+                        false,
+                    )?;
+                }
+            }
+            if pc > view.meta.parity_cover() {
+                for m in view.meta.members_of(MemberRole::Parity) {
+                    if m.state != MemberState::Ok {
+                        continue;
+                    }
+                    if let Some((intent_len, path)) = view
+                        .present
+                        .parity_intent_len_and_path(m.part_uuid.as_guid())
+                    {
+                        check_planned_on_disk_intent_len(
+                            &m.label(),
+                            path,
+                            intent_len,
+                            req_intent_len,
+                            view.meta.region_size,
+                            pc,
+                            false,
+                        )?;
+                    }
+                }
             }
         }
         let mut staged_meta = view.meta.clone();
@@ -539,31 +586,37 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
             .clone()
             .unwrap_or_else(|| lp.intent_log_dir.clone());
 
-        // Stage & durably initialize intent logs ONLY for newly added parity
-        // members (`parity_epoch = 0`, all-dirty) BEFORE any disk GPT write or
-        // config commit. Existing parities are NOT dirtied for `--parity` adds.
+        let intent_placement = lp.meta.intent_placement();
+        // Stage & durably initialize host intent logs ONLY for newly added parity
+        // members under `IntentPlacement::Host` (`parity_epoch = 0`, all-dirty)
+        // BEFORE any disk GPT write or config commit. Under `IntentPlacement::OnDisk`,
+        // each new parity disk formats its own GPT Partition 3 before config commit.
+        // Existing parities are NOT dirtied for `--parity` adds.
         let mut staging = HostFileStaging::new();
         let mut new_parity_initialized = 0usize;
-        for (spec, layout_opt) in specs.iter().zip(&pa.planned.layouts) {
-            if spec.role != MemberRole::Parity {
-                continue;
+        if intent_placement == IntentPlacement::Host {
+            for (spec, layout_opt) in specs.iter().zip(&pa.planned.layouts) {
+                if spec.role != MemberRole::Parity {
+                    continue;
+                }
+                let layout = layout_opt
+                    .as_ref()
+                    .expect("verified Ok in enforce_planned_targets");
+                let staged_mm =
+                    layout.staged_member_meta(MemberRole::Parity, spec.slot, io_align)?;
+                let iparams = intent_params_with_epoch(
+                    array_uuid,
+                    *staged_mm.part_uuid.as_bytes(),
+                    region_size,
+                    pa.parity_cover,
+                    0,
+                );
+                let ipath = pool_intent_path(&intent_dir, &pool_id, &staged_mm.part_uuid.to_hex());
+                let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
+                smol::block_on(format_parity_intent(idev, &iparams))
+                    .with_context(|| format!("initialize intent log for added {}", spec.label))?;
+                new_parity_initialized += 1;
             }
-            let layout = layout_opt
-                .as_ref()
-                .expect("verified Ok in enforce_planned_targets");
-            let staged_mm = layout.staged_member_meta(MemberRole::Parity, spec.slot, io_align)?;
-            let iparams = intent_params_with_epoch(
-                array_uuid,
-                *staged_mm.part_uuid.as_bytes(),
-                region_size,
-                pa.parity_cover,
-                0,
-            );
-            let ipath = pool_intent_path(&intent_dir, &pool_id, &staged_mm.part_uuid.to_hex());
-            let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
-            smol::block_on(format_parity_intent(idev, &iparams))
-                .with_context(|| format!("initialize intent log for added {}", spec.label))?;
-            new_parity_initialized += 1;
         }
 
         // Update existing `Ok` parity intent logs BEFORE any GPT write so an
@@ -575,7 +628,7 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
         //   CLEAN so boot `recover()` does not block (online `ClearJob` zeroes
         //   the expanded tail before promoting any clearing disk).
         let mut parity_marked = 0usize;
-        let mut regions_to_sync = if new_parity_initialized > 0 {
+        let mut regions_to_sync = if specs.iter().any(|s| s.role == MemberRole::Parity) {
             full_region_count
         } else {
             0
@@ -644,6 +697,18 @@ impl<'a> OfflineOp for AddDisksOp<'a> {
                             )
                         },
                     )?;
+                }
+                if spec.role == MemberRole::Parity && intent_placement == IntentPlacement::OnDisk {
+                    format_committed_on_disk_intent(
+                        &spec.label,
+                        spec.path,
+                        committed.intent_slice.take(),
+                        array_uuid,
+                        part_uuid,
+                        region_size,
+                        pa.parity_cover,
+                    )?;
+                    new_parity_initialized += 1;
                 }
             } else if let Some((meta_pu, meta_slice)) = committed.meta_slice {
                 extra_mirror_disks.push((part_uuid, meta_pu, meta_slice));

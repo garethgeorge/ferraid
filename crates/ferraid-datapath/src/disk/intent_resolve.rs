@@ -1,230 +1,118 @@
-//! Shared dedicated GPT intent-partition (`FERRAID_INTENT_TYPE_GUID`)
+//! Shared same-disk dedicated GPT intent-partition (`FERRAID_INTENT_TYPE_GUID`)
 //! resolution and ownership verification.
 //!
 //! Used by both pool assembly ([`crate::disk::assemble`]) and live parity
-//! replacement (`crate::coordinator::replace`) so GPT type verification,
-//! `if is_block` kernel-partition checks, `OnDisk` vs `External` locality
-//! classification, and `IntentHeaderPage::parity_part_uuid` ownership checks
-//! exist in exactly one place.
+//! replacement (`crate::coordinator::replace`) so same-disk GPT lookup, GPT
+//! type verification, and `IntentHeaderPage::parity_part_uuid` ownership checks
+//! exist in exactly one place. Cross-disk external GPT intent partitions are
+//! forbidden: a parity member's dedicated intent partition must reside on that
+//! exact parity member's physical disk.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use ferraid_core::array::IntentLocation;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::format::sealed::{PAGE_SIZE, is_all_zero};
 use ferraid_core::intent::decode_intent_header_page;
 use ferraid_core::meta::{Guid, IntentPartUuid, PayloadPartUuid};
 
-use crate::disk::device::{
-    DEFAULT_PARTUUID_DIR, DeviceKey, KernelPartVerifyError, device_key_for, read_aligned_at,
-    resolve_parent_dev_num, verified_kernel_partition,
-};
+use crate::disk::device::{device_key_for, read_aligned_at};
 use crate::disk::gpt::{
     FERRAID_INTENT_TYPE_GUID, FERRAID_INTENT_TYPE_GUID_BYTES, try_read_gpt_any_lbs,
 };
 use crate::disk::identity_bind::guid_eq;
-use crate::disk::probe::{ProbedDisk, SliceOrigin};
+use crate::disk::probe::ProbedDisk;
 
-/// Physical device identity of the parity member owning a dedicated intent
-/// partition, used to classify [`IntentLocation::OnDisk`] vs
-/// [`IntentLocation::External`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ParityDiskAnchor {
-    pub key: Option<DeviceKey>,
-    pub dev_num: Option<(u32, u32)>,
-    pub parent_dev_num: Option<(u32, u32)>,
+/// Byte slice of a dedicated GPT intent partition (`FERRAID_INTENT_TYPE_GUID`)
+/// residing directly on the owning parity member's physical disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SameDiskIntentSlice {
+    pub off: u64,
+    pub len: u64,
 }
 
-impl ParityDiskAnchor {
-    /// Classify whether a dedicated intent partition at `(intent_key,
-    /// intent_parent_dev_num)` sits on the same physical disk as this parity
-    /// member (`OnDisk`) or on a separate device (`External`).
-    pub(crate) fn classify_location(
-        &self,
-        intent_key: DeviceKey,
-        intent_parent_dev_num: Option<(u32, u32)>,
-    ) -> IntentLocation {
-        let same_disk = self.key == Some(intent_key)
-            || (self.parent_dev_num.is_some() && self.parent_dev_num == intent_parent_dev_num)
-            || (self.dev_num.is_some() && intent_parent_dev_num == self.dev_num);
-        if same_disk {
-            IntentLocation::OnDisk
-        } else {
-            IntentLocation::External
-        }
-    }
-}
-
-/// Located dedicated GPT intent partition (`FERRAID_INTENT_TYPE_GUID`) prior to
-/// acquiring an exclusive handle.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ResolvedIntentTarget {
-    pub key: DeviceKey,
-    pub path: PathBuf,
-    pub slice_off: u64,
-    /// Explicit byte length for a virtual GPT slice (`Some`), or `None` when
-    /// addressing an entire kernel partition leaf node `[0..len)`.
-    pub slice_len: Option<u64>,
-    pub location: IntentLocation,
-    pub is_block: bool,
-    pub dev_num: (u32, u32),
-    pub parent_dev_num: Option<(u32, u32)>,
-}
-
-/// Result of resolving a dedicated intent partition for an already-held
-/// replacement spare descriptor ([`resolve_on_held_spare_or_partuuid`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SpareIntentResolution {
-    /// Dedicated intent partition sits directly inside the spare's own GPT.
-    SameSpareSlice { off: u64, len: u64 },
-    /// Dedicated intent partition resolved via `/dev/disk/by-partuuid/<uuid>`.
-    ExternalPath(ResolvedIntentTarget),
-}
-
-/// Resolve a dedicated intent partition via `/dev/disk/by-partuuid/<uuid>`,
-/// preserving `if is_block` kernel partition-table GPT type verification and
-/// classifying [`IntentLocation`].
-pub(crate) fn resolve_by_partuuid_link(
+/// Resolve a parity member's dedicated intent partition strictly from that
+/// exact parity member's probed GPT slices (never hunting across other disks
+/// or `/dev/disk/by-partuuid`).
+///
+/// Returns `Ok(None)` when `intent_uuid` does not exist on `parity_disk`
+/// (callers for active parity members convert `None` into a hard diagnostic
+/// error). Returns `Err` if `intent_uuid` exists on `parity_disk` with a
+/// non-`FERRAID_INTENT_TYPE_GUID` GPT partition type.
+pub(crate) fn resolve_same_disk_intent_slice(
     member_label: &str,
     intent_uuid: IntentPartUuid,
-    owner: &ParityDiskAnchor,
-) -> Result<Option<ResolvedIntentTarget>> {
-    let by_pu_path = Path::new(DEFAULT_PARTUUID_DIR).join(intent_uuid.to_string());
-    let Ok(canon) = std::fs::canonicalize(&by_pu_path) else {
+    parity_disk: &ProbedDisk,
+) -> Result<Option<SameDiskIntentSlice>> {
+    let target_guid = intent_uuid.as_guid();
+    let Some(slice) = parity_disk
+        .slices
+        .iter()
+        .find(|s| s.part_uuid == Some(target_guid))
+    else {
         return Ok(None);
     };
-    let Ok(md) = std::fs::metadata(&canon) else {
-        return Ok(None);
-    };
-    let Some((key, dev_num, is_block)) = device_key_for(&md) else {
-        return Ok(None);
-    };
-    let parent_dev_num = is_block
-        .then(|| resolve_parent_dev_num(dev_num.0, dev_num.1))
-        .flatten();
-    if is_block {
-        verified_kernel_partition(
-            dev_num,
-            Some(FERRAID_INTENT_TYPE_GUID),
-            Some(intent_uuid.into()),
-        )
-        .map_err(|err| match err {
-            KernelPartVerifyError::MissingParentGpt => anyhow::anyhow!(
-                "parity member '{member_label}' intent partition {intent_uuid} ({}) could not be verified against its parent GPT partition table",
-                canon.display()
-            ),
-            KernelPartVerifyError::TypeMismatch { expected, got } => anyhow::anyhow!(
-                "parity member '{member_label}' intent partition {intent_uuid} ({}) has GPT type {got}, expected {expected}",
-                canon.display()
-            ),
-            KernelPartVerifyError::PartUuidMismatch { expected, got } => anyhow::anyhow!(
-                "parity member '{member_label}' intent partition {} has verified PARTUUID {got}, expected {expected}",
-                canon.display()
-            ),
-        })?;
+    if !slice
+        .gpt_type_guid
+        .as_deref()
+        .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
+    {
+        bail!(
+            "parity member '{member_label}' intent partition UUID {intent_uuid} on {} has GPT type {:?}, expected {FERRAID_INTENT_TYPE_GUID}",
+            parity_disk.path.display(),
+            slice.gpt_type_guid
+        );
     }
-    let location = owner.classify_location(key, parent_dev_num);
-    Ok(Some(ResolvedIntentTarget {
-        key,
-        path: canon,
-        slice_off: 0,
-        slice_len: None,
-        location,
-        is_block,
-        dev_num,
-        parent_dev_num,
+    Ok(Some(SameDiskIntentSlice {
+        off: slice.slice_off,
+        len: slice.slice_len,
     }))
 }
 
-/// Resolve a parity member's dedicated intent partition from already-probed
-/// disks first, falling back to `/dev/disk/by-partuuid/<uuid>`.
-pub(crate) fn resolve_from_probed_disks(
-    member_label: &str,
-    intent_uuid: IntentPartUuid,
-    owner: &ParityDiskAnchor,
-    disks: &[ProbedDisk],
-) -> Result<Option<ResolvedIntentTarget>> {
-    let target_guid = intent_uuid.as_guid();
-    for disk in disks {
-        if let Some(slice) = disk
-            .slices
-            .iter()
-            .find(|s| s.part_uuid == Some(target_guid))
-        {
-            if !slice
-                .gpt_type_guid
-                .as_deref()
-                .is_some_and(|g| guid_eq(g, FERRAID_INTENT_TYPE_GUID))
-            {
-                bail!(
-                    "parity member '{member_label}' intent partition UUID {intent_uuid} has GPT type {:?}, expected {FERRAID_INTENT_TYPE_GUID}",
-                    slice.gpt_type_guid
-                );
-            }
-            let slice_parent = match slice.origin {
-                SliceOrigin::GptVirtual => Some(disk.dev_num),
-                SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
-            };
-            let location = owner.classify_location(disk.key, slice_parent);
-            return Ok(Some(ResolvedIntentTarget {
-                key: disk.key,
-                path: slice.path.clone(),
-                slice_off: slice.slice_off,
-                slice_len: Some(slice.slice_len),
-                location,
-                is_block: disk.is_block,
-                dev_num: disk.dev_num,
-                parent_dev_num: disk.parent_dev_num,
-            }));
-        }
-    }
-
-    resolve_by_partuuid_link(member_label, intent_uuid, owner)
-}
-
-/// Resolve a dedicated intent partition on an already-opened spare descriptor
-/// (`UringDev::try_clone_file()`) without re-opening the spare by path,
-/// falling back to `/dev/disk/by-partuuid/<uuid>`.
-pub(crate) fn resolve_on_held_spare_or_partuuid(
+/// Resolve a dedicated intent partition strictly inside an already-opened
+/// parity spare descriptor (`UringDev::try_clone_file()`) without re-opening by
+/// path or falling back to `/dev/disk/by-partuuid`.
+pub(crate) fn resolve_on_held_spare(
     member_label: &str,
     intent_uuid: IntentPartUuid,
     spare_file: &File,
     spare_len: u64,
     spare_lbs: u64,
-) -> Result<Option<SpareIntentResolution>> {
-    let spare_md = spare_file.metadata().ok();
-    let spare_id = spare_md.as_ref().and_then(device_key_for);
-    let spare_is_block = spare_id.is_some_and(|(_, _, is_blk)| is_blk);
-    let spare_dev = spare_id.map(|x| x.1);
-    let spare_parent = spare_is_block
-        .then(|| spare_dev.and_then(|d| resolve_parent_dev_num(d.0, d.1)))
-        .flatten();
-    let owner = ParityDiskAnchor {
-        key: spare_id.map(|x| x.0),
-        dev_num: spare_dev,
-        parent_dev_num: spare_parent,
+) -> Result<SameDiskIntentSlice> {
+    let spare_is_block = spare_file
+        .metadata()
+        .ok()
+        .and_then(|md| device_key_for(&md))
+        .is_some_and(|(_, _, is_blk)| is_blk);
+
+    let Some(tbl) = try_read_gpt_any_lbs(spare_file, spare_len, spare_lbs, spare_is_block) else {
+        bail!(
+            "parity member '{member_label}' dedicated intent partition {intent_uuid} not found: \
+             replacement spare has no valid UEFI GPT (dedicated intent partitions must reside on \
+             the same physical disk as the parity member)"
+        );
     };
-
-    if let Some(tbl) = try_read_gpt_any_lbs(spare_file, spare_len, spare_lbs, spare_is_block)
-        && let Some(part) = tbl.find_by_part_uuid(intent_uuid)
-    {
-        if part.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES {
-            bail!(
-                "parity member '{member_label}' intent partition {intent_uuid} on spare has GPT type {}, expected {FERRAID_INTENT_TYPE_GUID}",
-                part.type_guid_str()
-            );
-        }
-        let off = part.start_bytes(tbl.logical_bs);
-        let len = part.len_bytes(tbl.logical_bs);
-        if off.checked_add(len).is_some_and(|e| e <= spare_len) {
-            return Ok(Some(SpareIntentResolution::SameSpareSlice { off, len }));
-        }
+    let Some(part) = tbl.find_by_part_uuid(intent_uuid) else {
+        bail!(
+            "parity member '{member_label}' dedicated intent partition {intent_uuid} was not found \
+             on the parity spare disk (dedicated intent partitions must reside on the same physical \
+             disk as the parity member)"
+        );
+    };
+    if part.type_guid != FERRAID_INTENT_TYPE_GUID_BYTES {
+        bail!(
+            "parity member '{member_label}' intent partition {intent_uuid} on spare has GPT type {}, expected {FERRAID_INTENT_TYPE_GUID}",
+            part.type_guid_str()
+        );
     }
-
-    Ok(resolve_by_partuuid_link(member_label, intent_uuid, &owner)?
-        .map(SpareIntentResolution::ExternalPath))
+    let off = part.start_bytes(tbl.logical_bs);
+    let len = part.len_bytes(tbl.logical_bs);
+    if !off.checked_add(len).is_some_and(|e| e <= spare_len) {
+        bail!(
+            "parity member '{member_label}' intent partition {intent_uuid} [{off}..+{len}) exceeds spare length {spare_len}"
+        );
+    }
+    Ok(SameDiskIntentSlice { off, len })
 }
 
 /// Validated fields from the highest-epoch sealed v2 intent header in an
@@ -356,41 +244,6 @@ mod tests {
     use crate::disk::member_format::{format_parity_intent, intent_params_with_epoch};
     use crate::test_support::temp_disk;
     use ferraid_core::file_dev::FileDev;
-
-    #[test]
-    fn parity_disk_anchor_classifies_on_disk_vs_external() {
-        let whole_disk = ParityDiskAnchor {
-            key: Some(DeviceKey::Block(8, 0)),
-            dev_num: Some((8, 0)),
-            parent_dev_num: None,
-        };
-        assert_eq!(
-            whole_disk.classify_location(DeviceKey::Block(8, 0), Some((8, 0))),
-            IntentLocation::OnDisk
-        );
-        assert_eq!(
-            whole_disk.classify_location(DeviceKey::Block(8, 3), Some((8, 0))),
-            IntentLocation::OnDisk
-        );
-        assert_eq!(
-            whole_disk.classify_location(DeviceKey::Block(259, 1), Some((259, 0))),
-            IntentLocation::External
-        );
-
-        let part_leaf = ParityDiskAnchor {
-            key: Some(DeviceKey::Block(8, 1)),
-            dev_num: Some((8, 1)),
-            parent_dev_num: Some((8, 0)),
-        };
-        assert_eq!(
-            part_leaf.classify_location(DeviceKey::Block(8, 3), Some((8, 0))),
-            IntentLocation::OnDisk
-        );
-        assert_eq!(
-            part_leaf.classify_location(DeviceKey::Block(8, 17), Some((8, 16))),
-            IntentLocation::External
-        );
-    }
 
     #[test]
     fn verify_intent_header_owner_checks_array_and_parity_part_uuid() {
@@ -684,7 +537,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_from_probed_disks_and_held_spare_cover_locality_type_and_bounds() {
+    fn resolve_same_disk_intent_and_held_spare_cover_type_presence_and_bounds() {
+        use std::path::PathBuf;
+
+        use crate::disk::device::DeviceKey;
         use crate::disk::gpt::{
             FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition,
             generate_gpt_uuid, write_gpt_layout,
@@ -693,99 +549,58 @@ mod tests {
 
         let intent_uuid_bytes = [0x51u8; 16];
         let intent_uuid = IntentPartUuid::from_bytes(intent_uuid_bytes).unwrap();
-        let owner_key = DeviceKey::Block(8, 0);
-        let other_key = DeviceKey::Block(8, 16);
-        let owner = ParityDiskAnchor {
-            key: Some(owner_key),
-            dev_num: Some((8, 0)),
+        let other_uuid = IntentPartUuid::from_bytes([0x52u8; 16]).unwrap();
+
+        let make_probed = |gpt_type: &str, slice_uuid: IntentPartUuid| ProbedDisk {
+            key: DeviceKey::Block(8, 0),
+            path: PathBuf::from("/dev/fake"),
+            dev_num: (8, 0),
             parent_dev_num: None,
-        };
-
-        let make_probed = |key: DeviceKey,
-                           dev_num: (u32, u32),
-                           origin: SliceOrigin,
-                           parent: Option<(u32, u32)>,
-                           gpt_type: &str| {
-            ProbedDisk {
-                key,
+            dev_len_bytes: 16 << 20,
+            logical_bs: 512,
+            is_block: true,
+            is_partition: false,
+            has_holders: false,
+            disk_guid: None,
+            slices: vec![ProbedSlice {
                 path: PathBuf::from("/dev/fake"),
-                dev_num,
-                parent_dev_num: parent,
-                dev_len_bytes: 16 << 20,
-                logical_bs: 512,
-                is_block: true,
-                is_partition: origin == SliceOrigin::KernelPartitionLeaf,
-                has_holders: false,
+                slice_off: 4096,
+                slice_len: 1 << 20,
+                part_uuid: Some(slice_uuid.as_guid()),
+                gpt_type_guid: Some(gpt_type.to_string()),
                 disk_guid: None,
-                slices: vec![ProbedSlice {
-                    origin,
-                    path: PathBuf::from("/dev/fake"),
-                    slice_off: 4096,
-                    slice_len: 1 << 20,
-                    part_uuid: Some(intent_uuid.as_guid()),
-                    gpt_type_guid: Some(gpt_type.to_string()),
-                    disk_guid: None,
-                }],
-                config_slices: Vec::new(),
-            }
+            }],
+            config_slices: Vec::new(),
         };
 
-        // Virtual GPT slice on the parity disk itself -> OnDisk.
-        let on_disk = resolve_from_probed_disks(
-            "parity-0",
-            intent_uuid,
-            &owner,
-            &[make_probed(
-                owner_key,
-                (8, 0),
-                SliceOrigin::GptVirtual,
-                None,
-                FERRAID_INTENT_TYPE_GUID,
-            )],
-        )
-        .unwrap()
-        .expect("should resolve OnDisk");
-        assert_eq!(on_disk.location, IntentLocation::OnDisk);
-        assert_eq!(on_disk.slice_off, 4096);
-        assert_eq!(on_disk.slice_len, Some(1 << 20));
+        // Virtual GPT slice on the parity disk itself -> resolved.
+        let same_disk = make_probed(FERRAID_INTENT_TYPE_GUID, intent_uuid);
+        let on_disk = resolve_same_disk_intent_slice("parity-0", intent_uuid, &same_disk)
+            .unwrap()
+            .expect("should resolve on same disk");
+        assert_eq!(
+            on_disk,
+            SameDiskIntentSlice {
+                off: 4096,
+                len: 1 << 20,
+            }
+        );
 
-        // Different disk -> External.
-        let ext = resolve_from_probed_disks(
-            "parity-0",
-            intent_uuid,
-            &owner,
-            &[make_probed(
-                other_key,
-                (8, 16),
-                SliceOrigin::GptVirtual,
-                None,
-                FERRAID_INTENT_TYPE_GUID,
-            )],
-        )
-        .unwrap()
-        .expect("should resolve External");
-        assert_eq!(ext.location, IntentLocation::External);
+        // Missing from parity disk -> Ok(None) (never looks on other disks).
+        assert_eq!(
+            resolve_same_disk_intent_slice("parity-0", other_uuid, &same_disk).unwrap(),
+            None
+        );
 
         // Wrong GPT type -> error naming expected intent type GUID.
-        let err = resolve_from_probed_disks(
-            "parity-0",
-            intent_uuid,
-            &owner,
-            &[make_probed(
-                owner_key,
-                (8, 0),
-                SliceOrigin::GptVirtual,
-                None,
-                crate::disk::gpt::FERRAID_META_TYPE_GUID,
-            )],
-        )
-        .unwrap_err();
+        let wrong_disk = make_probed(crate::disk::gpt::FERRAID_META_TYPE_GUID, intent_uuid);
+        let err = resolve_same_disk_intent_slice("parity-0", intent_uuid, &wrong_disk).unwrap_err();
         assert!(
             format!("{err:#}").contains(FERRAID_INTENT_TYPE_GUID),
             "unexpected error: {err:#}"
         );
 
-        // resolve_on_held_spare_or_partuuid: SameSpareSlice, wrong type, oversized fallback.
+        // resolve_on_held_spare: same-spare slice, missing, oversized, wrong type.
         let dev_len = 8u64 << 20;
         let lbs = 512u64;
         let spare = temp_disk(dev_len);
@@ -806,35 +621,38 @@ mod tests {
             std::slice::from_ref(&good_part),
         )
         .unwrap();
-        let found = resolve_on_held_spare_or_partuuid(
-            "parity-0",
-            intent_uuid,
-            spare.as_file(),
-            dev_len,
-            lbs,
-        )
-        .unwrap()
-        .expect("should find SameSpareSlice");
+        let found =
+            resolve_on_held_spare("parity-0", intent_uuid, spare.as_file(), dev_len, lbs).unwrap();
         assert_eq!(
             found,
-            SpareIntentResolution::SameSpareSlice {
+            SameDiskIntentSlice {
                 off: 1 << 20,
                 len: 1 << 20,
             }
         );
 
-        // Oversized slice (spare_len smaller than partition end) falls back to Ok(None)
-        // when no /dev/disk/by-partuuid link exists.
-        assert_eq!(
-            resolve_on_held_spare_or_partuuid(
-                "parity-0",
-                intent_uuid,
-                spare.as_file(),
-                (1 << 20) + 4096,
-                lbs,
-            )
-            .unwrap(),
-            None
+        // Missing intent UUID on held spare fails with clear same-disk diagnostic.
+        let missing_err =
+            resolve_on_held_spare("parity-0", other_uuid, spare.as_file(), dev_len, lbs)
+                .unwrap_err();
+        assert!(
+            format!("{missing_err:#}").contains("same physical disk"),
+            "unexpected missing error: {missing_err:#}"
+        );
+
+        // Oversized slice (spare_len smaller than partition end) fails loudly.
+        let over_err = resolve_on_held_spare(
+            "parity-0",
+            intent_uuid,
+            spare.as_file(),
+            (1 << 20) + 4096,
+            lbs,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{over_err:#}").contains("exceeds spare length")
+                || format!("{over_err:#}").contains("no valid UEFI GPT"),
+            "unexpected oversized error: {over_err:#}"
         );
 
         // Wrong GPT type on held spare fails loudly.
@@ -850,14 +668,9 @@ mod tests {
             &[wrong_part],
         )
         .unwrap();
-        let wrong_err = resolve_on_held_spare_or_partuuid(
-            "parity-0",
-            intent_uuid,
-            spare.as_file(),
-            dev_len,
-            lbs,
-        )
-        .unwrap_err();
+        let wrong_err =
+            resolve_on_held_spare("parity-0", intent_uuid, spare.as_file(), dev_len, lbs)
+                .unwrap_err();
         assert!(
             format!("{wrong_err:#}").contains(FERRAID_INTENT_TYPE_GUID),
             "unexpected error: {wrong_err:#}"

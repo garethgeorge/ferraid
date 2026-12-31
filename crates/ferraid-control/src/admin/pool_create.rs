@@ -19,13 +19,14 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use ferraid_core::blockdev::BLOCK_ALIGN;
+use ferraid_core::blockdev::{BLOCK_ALIGN, BlockDev};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::{
-    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, MAX_IO_ALIGN, MIN_IO_ALIGN,
-    MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
+    ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, Guid, IntentPartUuid, IntentPlacement,
+    MAX_IO_ALIGN, MIN_IO_ALIGN, MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid,
+    PoolGuid, PoolName,
 };
 use ferraid_core::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind};
 
@@ -43,7 +44,9 @@ use ferraid_datapath::disk::member_format::{
     ensure_external_intent_file, format_parity_intent, generate_guid, intent_params_with_epoch,
     plan_gpt_member, probe_zero_touch_member,
 };
-use ferraid_datapath::disk::planner::{FingerprintTarget, PlanError, fingerprint_plan};
+use ferraid_datapath::disk::planner::{
+    FingerprintTarget, PlanError, ensure_partition_leaf_allowed, fingerprint_plan,
+};
 use ferraid_datapath::disk::preflight::{
     InspectedDevice, PlannedAction, PreflightOpts, TargetRole, assess_target_policy,
     dedup_canonical_devices, ensure_unmounted_and_unheld, inspect_backing,
@@ -71,6 +74,10 @@ pub enum DataInitMode {
 pub struct CreateOptions {
     /// Config replica placement policy (default [`ConfigPlacement::OnDisk`]).
     pub config_placement: ConfigPlacement,
+    /// Store parity write-intent logs on the host (`intent_*.img`) instead of
+    /// on-disk GPT Partition 3 (`--host-only-intent`). Automatically implied by
+    /// `config_placement == ConfigPlacement::Host` or `intent_log_dir.is_some()`.
+    pub host_only_intent: bool,
     /// Data-disk initialization mode.
     pub data_init: DataInitMode,
     /// Explicit destructive override (`--force`) for foreign or inactive
@@ -92,11 +99,29 @@ impl Default for CreateOptions {
     fn default() -> Self {
         Self {
             config_placement: ConfigPlacement::OnDisk,
+            host_only_intent: false,
             data_init: DataInitMode::Fresh,
             force: false,
             host_config_dir: None,
             intent_log_dir: None,
             io_align: 0,
+        }
+    }
+}
+
+impl CreateOptions {
+    /// Effective pool-wide parity write-intent placement:
+    /// - [`IntentPlacement::Host`] when `config_placement == ConfigPlacement::Host`,
+    ///   `host_only_intent == true`, or `intent_log_dir.is_some()`,
+    /// - [`IntentPlacement::OnDisk`] otherwise (same-disk `8 MiB` GPT Partition 3).
+    pub fn effective_intent_placement(&self) -> IntentPlacement {
+        if self.config_placement == ConfigPlacement::Host
+            || self.host_only_intent
+            || self.intent_log_dir.is_some()
+        {
+            IntentPlacement::Host
+        } else {
+            IntentPlacement::OnDisk
         }
     }
 }
@@ -113,6 +138,9 @@ pub struct FormatDiskReport {
     /// Bytes reserved on this disk for ferraid Partition 2 metadata (`0` when
     /// `has_config == false`).
     pub meta_bytes: u64,
+    /// Bytes allocated on this parity disk for ferraid Partition 3 write-intent
+    /// log (`0` for data disks or when `intent_placement == IntentPlacement::Host`).
+    pub intent_bytes: u64,
 }
 
 /// What [`CreatePoolOp`] / `format_pool_with_options` built, for the CLI to
@@ -121,6 +149,7 @@ pub struct FormatDiskReport {
 pub struct FormatReport {
     pub array_guid: Guid,
     pub config_placement: ConfigPlacement,
+    pub intent_placement: IntentPlacement,
     /// Per-disk summary, data members then parity members, in CLI order.
     pub disks: Vec<FormatDiskReport>,
     /// Parity coverage: the `io_align`-aligned max usable data length each
@@ -194,11 +223,25 @@ impl PlannedMemberLayout {
         io_align: u64,
     ) -> Result<MemberMeta> {
         let usable_bytes = self.usable_bytes_aligned(role, io_align)?;
-        let (part_uuid, meta_part_uuid) = match self {
-            Self::ZeroTouch(z) => (z.part_uuid, None),
-            Self::GptFormat(p) => (p.payload_part_uuid, p.meta_part_uuid),
+        let (part_uuid, meta_part_uuid, intent_part_uuid) = match self {
+            Self::ZeroTouch(z) => (z.part_uuid, None, None),
+            Self::GptFormat(p) => (p.payload_part_uuid, p.meta_part_uuid, p.intent_part_uuid),
         };
-        build_member_meta(role, slot, part_uuid, usable_bytes, meta_part_uuid)
+        build_member_meta(
+            role,
+            slot,
+            part_uuid,
+            usable_bytes,
+            meta_part_uuid,
+            intent_part_uuid,
+        )
+    }
+
+    pub(crate) fn planned_intent_len(&self) -> u64 {
+        match self {
+            Self::ZeroTouch(_) => 0,
+            Self::GptFormat(p) => p.intent_len,
+        }
     }
 }
 
@@ -256,13 +299,8 @@ pub(crate) fn open_exclusive_members(
         let rname = role_name(*role);
         let adopt_role = *role == MemberRole::Data && data_init == DataInitMode::Adopt;
         let is_part = is_block_partition(path);
-        if !adopt_role && has_disk_config && is_part {
-            bail!(
-                "{label} ({}) is a partition node; on-disk config placement requires whole disks \
-                 on {rname} members for Partition 2 — pass the whole disk, use --keep-existing-data \
-                 (data disks), or use --host-only-config",
-                path.display(),
-            );
+        if is_part {
+            ensure_partition_leaf_allowed(path, label, config_placement, has_disk_config, false)?;
         }
         let zero_touch = adopt_role || (!has_disk_config && is_part);
         let ctx = || {
@@ -328,6 +366,7 @@ pub(crate) fn enforce_outcomes<'a>(
 pub(crate) fn plan_member_targets(
     targets: &[MemberTargetInput<'_>],
     config_placement: ConfigPlacement,
+    intent_placement: IntentPlacement,
     data_init: DataInitMode,
     force: bool,
     pool_name: &str,
@@ -346,17 +385,35 @@ pub(crate) fn plan_member_targets(
     let mut outcomes = Vec::with_capacity(targets.len());
 
     let has_disk_config = config_placement.has_disk_config();
+    let has_disk_intent = intent_placement.has_disk_intent();
     let plan_layout = |t: &MemberTargetInput<'_>, adopt: bool| {
         if adopt || (!has_disk_config && t.backing.is_partition()) {
             probe_zero_touch_member(t.path, t.backing).map(PlannedMemberLayout::ZeroTouch)
         } else {
-            plan_gpt_member(t.path, t.backing, t.role, has_disk_config, pool_name)
-                .map(PlannedMemberLayout::GptFormat)
+            plan_gpt_member(
+                t.path,
+                t.backing,
+                t.role,
+                has_disk_config,
+                has_disk_intent,
+                pool_name,
+            )
+            .map(PlannedMemberLayout::GptFormat)
         }
     };
 
     for t in targets {
         let rname = role_name(t.role);
+        if t.backing.is_partition() {
+            ensure_partition_leaf_allowed(
+                t.path,
+                &t.label,
+                config_placement,
+                has_disk_config,
+                has_disk_intent,
+            )?;
+        }
+
         let target_role = match t.role {
             MemberRole::Data => TargetRole::DataAdd,
             MemberRole::Parity => TargetRole::Parity,
@@ -372,17 +429,6 @@ pub(crate) fn plan_member_targets(
         let can_try_adopt_preview = allow_adopt_preview
             && is_unflagged_non_blank_data
             && insp.summary.is_adoptable_existing();
-
-        if !adopt_explicit && !can_try_adopt_preview && has_disk_config && t.backing.is_partition()
-        {
-            bail!(
-                "{} ({}) is a partition node; on-disk config placement requires whole disks \
-                 on {rname} members for Partition 2 — pass the whole disk, use --keep-existing-data \
-                 (data disks), or use --host-only-config",
-                t.label,
-                t.path.display(),
-            );
-        }
 
         let force_preview_assessment = || {
             assess_target_policy(
@@ -431,14 +477,6 @@ pub(crate) fn plan_member_targets(
             match plan_layout(t, true) {
                 Ok(l) => (Some(l), false),
                 Err(e) if e.downcast_ref::<NotAdoptableError>().is_some() => {
-                    if has_disk_config && t.backing.is_partition() {
-                        bail!(
-                            "{} ({}) is a partition node; on-disk config placement requires whole disks \
-                             on {rname} members for Partition 2 — pass the whole disk or use --host-only-config",
-                            t.label,
-                            t.path.display(),
-                        );
-                    }
                     let fb = force_preview_assessment();
                     target_impacts = fb.impacts;
                     target_required = fb.required;
@@ -536,7 +574,9 @@ pub(crate) fn reject_unplanned_outcomes(planned: &PlannedTargets) -> Result<()> 
 pub(crate) struct CommittedMemberDisk {
     pub(crate) member: MemberMeta,
     pub(crate) meta_bytes: u64,
+    pub(crate) intent_bytes: u64,
     pub(crate) meta_slice: Option<(MetaPartUuid, FileDev)>,
+    pub(crate) intent_slice: Option<FileDev>,
     pub(crate) lock: AnyExclusiveBacking,
     pub(crate) wrote_block_gpt: bool,
 }
@@ -547,6 +587,7 @@ fn build_member_meta(
     part_uuid: PayloadPartUuid,
     usable_bytes: u64,
     meta_part_uuid: Option<MetaPartUuid>,
+    intent_part_uuid: Option<IntentPartUuid>,
 ) -> Result<MemberMeta> {
     Ok(match role {
         MemberRole::Data => MemberMeta::new_data(
@@ -564,14 +605,15 @@ fn build_member_meta(
             usable_bytes,
             0,
             meta_part_uuid,
-            None,
+            intent_part_uuid,
         ),
     })
 }
 
 /// Commit a `(AnyExclusiveBacking, PlannedMemberLayout)` pair to disk (writing
 /// GPT when planned, or keeping zero-touch disks byte-untouched) and return its
-/// [`MemberMeta`], optional Partition 2 config slice, and held exclusive lock.
+/// [`MemberMeta`], optional Partition 2 config slice, optional Partition 3
+/// intent slice, and held exclusive lock.
 pub(crate) fn commit_planned_member(
     path: &Path,
     role: MemberRole,
@@ -584,6 +626,7 @@ pub(crate) fn commit_planned_member(
         (AnyExclusiveBacking::Rw(lock), PlannedMemberLayout::GptFormat(plan)) => {
             let fmt = commit_gpt_member(path, &lock, &plan)?;
             let meta_bytes = fmt.meta_len.unwrap_or(0);
+            let intent_bytes = fmt.intent_len.unwrap_or(0);
             let meta_slice = match fmt.meta_slice {
                 Some(slice) => {
                     let meta_pu = fmt
@@ -603,23 +646,33 @@ pub(crate) fn commit_planned_member(
                 "member usable capacity ({} bytes) is smaller than pool io_align ({io_align} bytes)",
                 fmt.usable_bytes
             );
-            let member =
-                build_member_meta(role, slot, fmt.part_uuid, usable_bytes, fmt.meta_part_uuid)?;
+            let member = build_member_meta(
+                role,
+                slot,
+                fmt.part_uuid,
+                usable_bytes,
+                fmt.meta_part_uuid,
+                fmt.intent_part_uuid,
+            )?;
             Ok(CommittedMemberDisk {
                 member,
                 meta_bytes,
+                intent_bytes,
                 meta_slice,
+                intent_slice: fmt.intent_slice,
                 lock: lock.into(),
                 wrote_block_gpt: fmt.wrote_block_gpt,
             })
         }
         (AnyExclusiveBacking::Ro(lock), PlannedMemberLayout::ZeroTouch(probed)) => {
             let usable_bytes = zero_touch_usable_bytes(probed.usable_bytes, role, io_align)?;
-            let member = build_member_meta(role, slot, probed.part_uuid, usable_bytes, None)?;
+            let member = build_member_meta(role, slot, probed.part_uuid, usable_bytes, None, None)?;
             Ok(CommittedMemberDisk {
                 member,
                 meta_bytes: 0,
+                intent_bytes: 0,
                 meta_slice: None,
+                intent_slice: None,
                 lock: lock.into(),
                 wrote_block_gpt: false,
             })
@@ -673,6 +726,70 @@ pub struct CreatePoolOp<'a> {
     pub parity: &'a [PathBuf],
     pub region_size: u64,
     pub opts: &'a CreateOptions,
+}
+
+/// Verify that a parity member's on-disk GPT Partition 3 write-intent slice
+/// (`intent_len`) can hold the required intent log for `(region_size, parity_cover)`.
+pub(crate) fn check_planned_on_disk_intent_len(
+    label: &str,
+    path: &Path,
+    intent_len: u64,
+    req_intent_len: u64,
+    region_size: u64,
+    parity_cover: u64,
+    create_hint: bool,
+) -> Result<()> {
+    if req_intent_len > intent_len {
+        let hint = if create_hint {
+            "; increase --region-size or pass --host-only-intent"
+        } else {
+            ""
+        };
+        bail!(
+            "{label} ({}) on-disk intent partition ({intent_len} bytes) is smaller than required \
+             ({req_intent_len} bytes) for region_size={region_size} and parity_cover={parity_cover}{hint}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Format an all-dirty epoch-0 [`IntentLog`] directly onto a freshly committed
+/// parity member's same-disk GPT Partition 3 (`intent_slice`).
+pub(crate) fn format_committed_on_disk_intent(
+    label: &str,
+    path: &Path,
+    intent_slice: Option<FileDev>,
+    array_uuid: [u8; 16],
+    part_uuid: PayloadPartUuid,
+    region_size: u64,
+    parity_cover: u64,
+) -> Result<()> {
+    let intent_slice = intent_slice.ok_or_else(|| {
+        anyhow::anyhow!(
+            "internal error: on-disk intent parity {label} ({}) missing Partition 3 slice",
+            path.display()
+        )
+    })?;
+    let iparams = intent_params_with_epoch(
+        array_uuid,
+        *part_uuid.as_bytes(),
+        region_size,
+        parity_cover,
+        0,
+    );
+    check_planned_on_disk_intent_len(
+        label,
+        path,
+        intent_slice.len_bytes(),
+        iparams.device_len_required(),
+        region_size,
+        parity_cover,
+        false,
+    )?;
+    smol::block_on(format_parity_intent(intent_slice, &iparams))
+        .with_context(|| format!("format on-disk intent partition for {label}"))?;
+    Ok(())
 }
 
 struct PlannedCreate {
@@ -746,9 +863,11 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
     let layout = ArrayLayout::new(op.region_size, op.data.len() as u32, op.parity.len() as u32)
         .context("invalid geometry")?;
 
+    let intent_placement = op.opts.effective_intent_placement();
     let planned = plan_member_targets(
         targets,
         op.opts.config_placement,
+        intent_placement,
         op.opts.data_init,
         op.opts.force,
         op.name,
@@ -793,21 +912,32 @@ fn plan_create(op: &CreatePoolOp<'_>, targets: &[MemberTargetInput<'_>]) -> Resu
             })
             .collect::<Result<Vec<_>>>()?;
         let pc = layout.required_parity_len_aligned(data_usables, io_align_u64);
+        let req_intent_len =
+            intent_params_with_epoch([0; 16], [0; 16], op.region_size, pc, 0).device_len_required();
         for (idx, (t, l)) in targets
             .iter()
             .zip(&planned.layouts)
             .filter(|(t, _)| t.role == MemberRole::Parity)
             .enumerate()
         {
-            let usable = l
-                .as_ref()
-                .expect("all_planned")
-                .usable_bytes_aligned(t.role, io_align_u64)?;
+            let layout_item = l.as_ref().expect("all_planned");
+            let usable = layout_item.usable_bytes_aligned(t.role, io_align_u64)?;
             if usable < pc {
                 bail!(
                     "parity-{idx} ({}) is too small: {usable} usable bytes < required {pc} bytes",
                     t.path.display()
                 );
+            }
+            if intent_placement.has_disk_intent() {
+                check_planned_on_disk_intent_len(
+                    &format!("parity-{idx}"),
+                    t.path,
+                    layout_item.planned_intent_len(),
+                    req_intent_len,
+                    op.region_size,
+                    pc,
+                    true,
+                )?;
             }
         }
         pc
@@ -938,23 +1068,27 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         };
         meta.validate().context("generated config invalid")?;
 
+        let intent_placement = self.opts.effective_intent_placement();
         let mut staging = HostFileStaging::new();
         let host_dev = staging.stage_config_img(&cfg_path)?;
-        let mut preopened_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> = Vec::new();
+        let mut preopened_host_intents: Vec<(ferraid_core::intent::IntentParams, FileDev)> =
+            Vec::new();
 
-        let intent_dir =
-            effective_intent_dir(self.opts.intent_log_dir.as_deref(), Some(&pc.host_dir));
-        for m in meta.members_of(MemberRole::Parity) {
-            let iparams = intent_params_with_epoch(
-                *array_guid.as_bytes(),
-                *m.part_uuid.as_bytes(),
-                self.region_size,
-                pc.parity_cover,
-                0,
-            );
-            let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
-            let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
-            preopened_intents.push((iparams, idev));
+        if intent_placement == IntentPlacement::Host {
+            let intent_dir =
+                effective_intent_dir(self.opts.intent_log_dir.as_deref(), Some(&pc.host_dir));
+            for m in meta.members_of(MemberRole::Parity) {
+                let iparams = intent_params_with_epoch(
+                    *array_guid.as_bytes(),
+                    *m.part_uuid.as_bytes(),
+                    self.region_size,
+                    pc.parity_cover,
+                    0,
+                );
+                let ipath = pool_intent_path(&intent_dir, &pool_id, &m.part_uuid.to_hex());
+                let idev = staging.stage_intent_file(&ipath, iparams.device_len_required())?;
+                preopened_host_intents.push((iparams, idev));
+            }
         }
 
         // ---- Commit member GPT layouts & collect replica handles ----
@@ -977,15 +1111,27 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
             .with_context(|| format!("format member {} ({})", s.label, s.path.display()))?;
             wrote_block_gpt |= committed.wrote_block_gpt;
             report_disks.push(FormatDiskReport {
-                label: s.label,
+                label: s.label.clone(),
                 guid: committed.member.part_uuid.as_guid(),
                 path: s.path.to_path_buf(),
                 role: s.role,
                 usable_bytes: committed.member.usable_bytes,
                 meta_bytes: committed.meta_bytes,
+                intent_bytes: committed.intent_bytes,
             });
             if let Some((meta_pu, meta_slice)) = committed.meta_slice {
                 mirror_replicas.push((meta_slice, ReplicaId::Disk(meta_pu)));
+            }
+            if intent_placement == IntentPlacement::OnDisk && s.role == MemberRole::Parity {
+                format_committed_on_disk_intent(
+                    &s.label,
+                    s.path,
+                    committed.intent_slice,
+                    *array_guid.as_bytes(),
+                    committed.member.part_uuid,
+                    self.region_size,
+                    pc.parity_cover,
+                )?;
             }
             members.push(committed.member);
             held_locks.push(committed.lock);
@@ -995,7 +1141,7 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         meta.validate().context("generated config invalid (bug)")?;
 
         mirror_replicas.push((host_dev, ReplicaId::Host(0)));
-        for (iparams, idev) in preopened_intents {
+        for (iparams, idev) in preopened_host_intents {
             smol::block_on(format_parity_intent(idev, &iparams))
                 .context("format host intent file")?;
         }
@@ -1024,6 +1170,7 @@ impl<'a> OfflineOp for CreatePoolOp<'a> {
         Ok(FormatReport {
             array_guid,
             config_placement: self.opts.config_placement,
+            intent_placement,
             disks: report_disks,
             parity_cover: pc.parity_cover,
             regions_to_sync: region_count,
@@ -1082,7 +1229,9 @@ mod tests {
     use ferraid_core::blockdev::BlockDev;
     use ferraid_core::config_store::ConfigMirror;
     use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
-    use ferraid_datapath::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+    use ferraid_datapath::disk::gpt::{
+        DEFAULT_INTENT_PARTITION_BYTES, DEFAULT_META_PARTITION_BYTES,
+    };
     use ferraid_datapath::disk::host_config::{
         CONFIG_IMG_FILENAME, host_config_path, pool_intent_path, read_verified_config_img,
     };
@@ -1123,6 +1272,7 @@ mod tests {
 
         let rep = format_pool_with_options("tank", &data, &parity, REGION, &opts).unwrap();
         assert_eq!(rep.config_placement, ConfigPlacement::OnDisk);
+        assert_eq!(rep.intent_placement, IntentPlacement::OnDisk);
         assert_eq!(rep.config_redundancy_warning, None);
         assert_eq!(rep.disks.len(), 3);
         assert_eq!(rep.disks[0].label, "data-0");
@@ -1131,23 +1281,35 @@ mod tests {
         assert_eq!(rep.disks[0].meta_bytes, DEFAULT_META_PARTITION_BYTES);
         assert_eq!(rep.disks[1].meta_bytes, DEFAULT_META_PARTITION_BYTES);
         assert_eq!(rep.disks[2].meta_bytes, DEFAULT_META_PARTITION_BYTES);
+        assert_eq!(rep.disks[0].intent_bytes, 0);
+        assert_eq!(rep.disks[1].intent_bytes, 0);
+        assert_eq!(rep.disks[2].intent_bytes, DEFAULT_INTENT_PARTITION_BYTES);
         assert_eq!(
             rep.disks[0].usable_bytes, rep.disks[2].usable_bytes,
             "equal-sized symmetric GPT data & parity P1 must match to the byte"
         );
-        assert_eq!(rep.disks[0].usable_bytes, 17 << 20);
-        assert_eq!(rep.parity_cover, 17 << 20);
-        assert_eq!(rep.regions_to_sync, (17 << 20) / REGION);
+        // 20 MiB - (2 MiB GPT alignment + 1 MiB P2 + 8 MiB symmetric P3/slack) = 9 MiB.
+        assert_eq!(rep.disks[0].usable_bytes, 9 << 20);
+        assert_eq!(rep.parity_cover, 9 << 20);
+        assert_eq!(rep.regions_to_sync, (9 << 20) / REGION);
 
-        // Every member (data AND parity) has GPT P1 + 1 MiB P2 carrying ConfigPage at seqno 1!
+        // Data members carry P1 + 1 MiB P2 (with 8 MiB slack); parity carries P1 + 1 MiB P2 + 8 MiB P3.
         let mut p2_devs = Vec::new();
         for (i, path) in data.iter().chain(parity.iter()).enumerate() {
             let layout = find_member_gpt_layout(path).unwrap().expect("member GPT");
-            assert_eq!(layout.partition_count, 2);
+            let is_parity = i >= 2;
+            assert_eq!(layout.partition_count, if is_parity { 3 } else { 2 });
             assert_eq!(layout.payload_len, rep.disks[i].usable_bytes);
-            assert_eq!(layout.payload_is_ferraid_parity, i >= 2);
+            assert_eq!(layout.payload_is_ferraid_parity, is_parity);
             assert_eq!(layout.payload_part_uuid.as_guid(), rep.disks[i].guid);
             assert_eq!(layout.meta_len, Some(DEFAULT_META_PARTITION_BYTES));
+            if is_parity {
+                assert_eq!(layout.intent_len, Some(DEFAULT_INTENT_PARTITION_BYTES));
+                assert!(layout.intent_part_uuid.is_some());
+            } else {
+                assert_eq!(layout.intent_len, None);
+                assert!(layout.intent_part_uuid.is_none());
+            }
             let fdev = FileDev::open(path, false).unwrap();
             let p2_slice = fdev
                 .slice(layout.meta_start.unwrap(), layout.meta_len.unwrap())
@@ -1164,20 +1326,40 @@ mod tests {
         let meta = mirror.current();
         assert_eq!(meta.format_version, ARRAY_META_FORMAT_VERSION);
         assert_eq!(meta.config_placement, ConfigPlacement::OnDisk);
+        assert_eq!(meta.intent_placement(), IntentPlacement::OnDisk);
         assert_eq!(meta.members.len(), 3);
         assert!(meta.members.iter().all(|m| m.has_config()));
+        let p0_meta = meta
+            .members
+            .iter()
+            .find(|m| m.role() == MemberRole::Parity)
+            .unwrap();
+        let p0_layout = find_member_gpt_layout(&parity[0]).unwrap().unwrap();
+        assert_eq!(p0_meta.intent_part_uuid(), p0_layout.intent_part_uuid);
 
-        // Verify parity host intent file carries ALL-DIRTY epoch-0 intent log.
+        // Verify parity same-disk GPT Partition 3 carries ALL-DIRTY epoch-0 intent log
+        // AND zero host intent_*.img files were created!
         let p0_guid = rep.disks[2].guid;
         let p0_ipath = pool_intent_path(&pools_dir, &rep.array_guid.to_hex(), &p0_guid.to_hex());
-        let p0_idev = FileDev::open(&p0_ipath, false).unwrap();
+        assert!(
+            !p0_ipath.exists(),
+            "OnDisk intent pool must not create host intent file {}",
+            p0_ipath.display()
+        );
+        let p0_fdev = FileDev::open(&parity[0], false).unwrap();
+        let p0_idev = p0_fdev
+            .slice(
+                p0_layout.intent_start.unwrap(),
+                p0_layout.intent_len.unwrap(),
+            )
+            .unwrap();
         let intent = smol::block_on(open_parity_intent(
             p0_idev,
             *rep.array_guid.as_bytes(),
             None,
         ))
         .unwrap()
-        .expect("valid parity intent log");
+        .expect("valid same-disk parity intent log");
         assert_eq!(intent.params().parity_epoch(), 0);
         assert!(!intent.was_clean_shutdown());
         assert_eq!(intent.dirty_regions().len() as u64, rep.regions_to_sync);
@@ -1193,7 +1375,7 @@ mod tests {
         devs.extend(parity);
         let attached = crate::test_support::AttachedSet::new(&devs);
         let mut start_opts = ferraid_datapath::coordinator::StartOptions::for_pool("tank");
-        start_opts.host_config_dir = Some(pools_dir);
+        start_opts.host_config_dir = Some(pools_dir.clone());
         start_opts.scan = attached.scan();
         let boot = ferraid_datapath::coordinator::spawn_with_options(start_opts).unwrap();
         let outcome = boot.waiter.wait().unwrap();
@@ -1202,6 +1384,21 @@ mod tests {
         boot.handle.settle().unwrap();
         boot.handle.shutdown();
         boot.join.join().unwrap().unwrap();
+
+        // Confirm zero host intent_*.img files exist even after boot, recovery, and settle!
+        let host_intents: Vec<_> = std::fs::read_dir(pools_dir.join(rep.array_guid.to_hex()))
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("intent_") && n.ends_with(".img"))
+            })
+            .collect();
+        assert!(
+            host_intents.is_empty(),
+            "OnDisk intent pool must never create host intent_*.img files: {host_intents:?}"
+        );
     }
 
     #[test]
@@ -1348,12 +1545,23 @@ mod tests {
 
     #[test]
     fn gpt_supports_external_intent_log_dir() {
+        // 1. `--intent-log-dir <dir>` selects `IntentPlacement::Host` with P1 + 1 MiB P2 (no P3)
+        //    and creates host `intent_*.img` in the custom directory.
         let dir = tempdir();
         let (data, parity, mut opts) = setup(&dir);
         let intent_dir = dir.path().join("nvme_intents");
         opts.intent_log_dir = Some(intent_dir.clone());
 
         let rep = format_pool_with_options("extint", &data, &parity, REGION, &opts).unwrap();
+        assert_eq!(rep.config_placement, ConfigPlacement::OnDisk);
+        assert_eq!(rep.intent_placement, IntentPlacement::Host);
+        assert_eq!(rep.disks[0].usable_bytes, 17 << 20);
+        assert_eq!(rep.disks[2].usable_bytes, 17 << 20);
+        assert_eq!(rep.disks[2].intent_bytes, 0);
+        let p0_layout = find_member_gpt_layout(&parity[0]).unwrap().unwrap();
+        assert_eq!(p0_layout.partition_count, 2);
+        assert_eq!(p0_layout.intent_len, None);
+        assert_eq!(p0_layout.intent_part_uuid, None);
         let p0_guid = rep.disks[2].guid;
         let ipath = pool_intent_path(&intent_dir, &rep.array_guid.to_hex(), &p0_guid.to_hex());
         assert!(ipath.is_file(), "external intent file must be created");
@@ -1362,6 +1570,85 @@ mod tests {
             .unwrap()
             .expect("valid external intent log");
         assert_eq!(intent.dirty_regions().len() as u64, rep.regions_to_sync);
+
+        // 2. `--host-only-intent` (without `--intent-log-dir`) also selects `IntentPlacement::Host`,
+        //    formats P1 + 1 MiB P2 (no P3), and creates host `intent_*.img` inside `host_config_dir`.
+        let dir2 = tempdir();
+        let (data2, parity2, mut opts2) = setup(&dir2);
+        let pools_dir2 = opts2.host_config_dir.clone().unwrap();
+        opts2.host_only_intent = true;
+
+        let rep2 = format_pool_with_options("hostint", &data2, &parity2, REGION, &opts2).unwrap();
+        assert_eq!(rep2.config_placement, ConfigPlacement::OnDisk);
+        assert_eq!(rep2.intent_placement, IntentPlacement::Host);
+        assert_eq!(rep2.disks[0].usable_bytes, 17 << 20);
+        assert_eq!(rep2.disks[2].usable_bytes, 17 << 20);
+        assert_eq!(rep2.disks[2].intent_bytes, 0);
+        let p0_layout2 = find_member_gpt_layout(&parity2[0]).unwrap().unwrap();
+        assert_eq!(p0_layout2.partition_count, 2);
+        assert_eq!(p0_layout2.intent_len, None);
+        let ipath2 = pool_intent_path(
+            &pools_dir2,
+            &rep2.array_guid.to_hex(),
+            &rep2.disks[2].guid.to_hex(),
+        );
+        assert!(
+            ipath2.is_file(),
+            "host intent file must be created in pools dir"
+        );
+        let intent2 = smol::block_on(open_parity_intent(
+            FileDev::open(&ipath2, false).unwrap(),
+            *rep2.array_guid.as_bytes(),
+            None,
+        ))
+        .unwrap()
+        .expect("valid host-only intent log");
+        assert_eq!(intent2.dirty_regions().len() as u64, rep2.regions_to_sync);
+    }
+
+    #[test]
+    fn partition_leaf_targets_require_host_only_config_and_effective_intent_placement_rules() {
+        // Effective intent placement matrix.
+        assert_eq!(
+            CreateOptions::default().effective_intent_placement(),
+            IntentPlacement::OnDisk
+        );
+        assert_eq!(
+            CreateOptions {
+                host_only_intent: true,
+                ..Default::default()
+            }
+            .effective_intent_placement(),
+            IntentPlacement::Host
+        );
+        assert_eq!(
+            CreateOptions {
+                intent_log_dir: Some(PathBuf::from("/tmp/intents")),
+                ..Default::default()
+            }
+            .effective_intent_placement(),
+            IntentPlacement::Host
+        );
+        assert_eq!(
+            CreateOptions {
+                config_placement: ConfigPlacement::Host,
+                ..Default::default()
+            }
+            .effective_intent_placement(),
+            IntentPlacement::Host
+        );
+
+        // Partition-leaf guard rejects OnDisk (regardless of role/data_init) and allows Host.
+        let part = Path::new("/dev/sda2");
+        let err =
+            ensure_partition_leaf_allowed(part, "data-0", ConfigPlacement::OnDisk, true, false)
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("kernel partition node") && msg.contains("--host-only-config"),
+            "unexpected partition-leaf refusal message: {msg}"
+        );
+        ensure_partition_leaf_allowed(part, "data-0", ConfigPlacement::Host, false, false).unwrap();
     }
 
     #[test]
@@ -1879,6 +2166,7 @@ mod tests {
             inspect.as_backing_ref(),
             MemberRole::Parity,
             true,
+            false,
             "tinyalign",
         )
         .unwrap();

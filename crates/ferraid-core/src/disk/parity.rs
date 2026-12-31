@@ -148,29 +148,14 @@ pub enum IntentLocation {
     External,
 }
 
-/// Write-path failure policy when an [`IntentLocation::External`] intent log
-/// encounters a fatal device IO error (`EIO` / `ENOSPC` / `Dead`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ExternalIntentErrorPolicy {
-    /// Latch `intent_degraded = true`, treat all regions as conservatively
-    /// dirty, suppress clears and clean-shutdown writes, and allow guest writes
-    /// to continue updating data + parity (an unclean crash triggers a full
-    /// parity resync).
-    #[default]
-    DegradeIntent,
-    /// Latch `intent_degraded = true`, suppress clears and clean-shutdown
-    /// writes, and propagate `IntentError::Dev(e)` to fail guest writes whose
-    /// region is not yet durable-dirty while keeping the parity disk `Healthy`.
-    FailClosed,
-}
-
 /// Outcome of [`ParityDiskManager::mark_dirty`].
 ///
 /// Propagates `Err(IntentError)` strictly for errors that MUST fail the guest
-/// write (transient device errors, out-of-range regions, or fatal errors on an
-/// [`IntentLocation::External`] log configured with
-/// [`ExternalIntentErrorPolicy::FailClosed`]).
+/// write (transient device errors or out-of-range regions). Fatal errors on an
+/// [`IntentLocation::OnDisk`] log fail the parity disk and return
+/// [`Self::ParityFailedOrReplaced`]; fatal errors on an
+/// [`IntentLocation::External`] log latch `intent_degraded = true` and return
+/// [`Self::ExternalDegraded`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkDirtyOutcome {
     /// Regions were durably marked dirty on this parity member's intent log.
@@ -179,8 +164,7 @@ pub enum MarkDirtyOutcome {
     /// before/during the `mark_dirty` I/O; guest writes degrade around this
     /// parity slot rather than failing closed.
     ParityFailedOrReplaced,
-    /// An [`IntentLocation::External`] intent log with
-    /// [`ExternalIntentErrorPolicy::DegradeIntent`] latched `intent_degraded`
+    /// An [`IntentLocation::External`] intent log latched `intent_degraded`
     /// (or was already degraded); all regions are conservatively dirty and the
     /// parity disk remains healthy.
     ExternalDegraded,
@@ -256,7 +240,6 @@ pub struct ParityDiskManager<D: BlockDev> {
     /// pollute a newer spare's metrics.
     install_gen: Rc<Cell<u64>>,
     intent_location: Cell<IntentLocation>,
-    external_policy: Cell<ExternalIntentErrorPolicy>,
     intent_degraded: Cell<bool>,
     /// Shared monotonic health-transition generation owned by [`ArrayCore`],
     /// bumped on every `DiskHealth` change.
@@ -383,7 +366,6 @@ impl<D: BlockDev> ParityDiskManager<D> {
             state: RefCell::new(state),
             install_gen,
             intent_location: Cell::new(IntentLocation::OnDisk),
-            external_policy: Cell::new(ExternalIntentErrorPolicy::DegradeIntent),
             intent_degraded: Cell::new(false),
             health_gen: Rc::new(Cell::new(0)),
             intent_degraded_gen: Rc::new(Cell::new(0)),
@@ -696,14 +678,9 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     /// Configure whether this parity disk's intent log resides on the parity
-    /// disk itself or externally on host storage, and the external error policy.
-    pub(crate) fn set_intent_location(
-        &self,
-        loc: IntentLocation,
-        policy: ExternalIntentErrorPolicy,
-    ) {
+    /// disk itself or externally on host storage.
+    pub(crate) fn set_intent_location(&self, loc: IntentLocation) {
         self.intent_location.set(loc);
-        self.external_policy.set(policy);
     }
 
     /// True if an [`IntentLocation::External`] intent log experienced a fatal
@@ -839,19 +816,12 @@ impl<D: BlockDev> ParityDiskManager<D> {
                             self.bump_intent_degraded_gen();
                             log::warn!(
                                 "parity disk {:?} external intent log IO error ({e}); \
-                                 latching intent_degraded (policy={:?}); parity disk stays {:?}",
+                                 latching intent_degraded; parity disk stays {:?}",
                                 self.id,
-                                self.external_policy.get(),
                                 self.health(),
                             );
                         }
-                        if !is_mark
-                            || self.external_policy.get()
-                                == ExternalIntentErrorPolicy::DegradeIntent
-                        {
-                            return Ok(MarkDirtyOutcome::ExternalDegraded);
-                        }
-                        Err(IntentError::Dev(e))
+                        Ok(MarkDirtyOutcome::ExternalDegraded)
                     }
                 }
             }
@@ -864,10 +834,7 @@ impl<D: BlockDev> ParityDiskManager<D> {
         let Some(log) = self.state.borrow().intent().cloned() else {
             return Ok(MarkDirtyOutcome::ParityFailedOrReplaced);
         };
-        if self.intent_degraded.get()
-            && self.intent_location.get() == IntentLocation::External
-            && self.external_policy.get() == ExternalIntentErrorPolicy::DegradeIntent
-        {
+        if self.intent_degraded.get() && self.intent_location.get() == IntentLocation::External {
             if regions.start < regions.end && regions.end > log.params().region_count() {
                 return Err(IntentError::RegionOutOfRange {
                     region: regions.end - 1,
@@ -1022,55 +989,48 @@ mod tests {
     use crate::intent::IntentParams;
     use crate::test_support::{MemDev, TokenDev, block_on};
 
-    fn make_external_parity(
-        policy: ExternalIntentErrorPolicy,
-    ) -> (ParityDiskManager<MemDev>, MemDev) {
+    fn make_external_parity() -> (ParityDiskManager<MemDev>, MemDev) {
         let params = IntentParams::new([0x42; 16], [0x51; 16], 16 * 1024, 64);
         let intent_dev = MemDev::new(params.device_len_required() as usize);
         let log = block_on(IntentLog::create(intent_dev.clone(), params)).unwrap();
         let parity_dev = MemDev::new(64 * 1024);
         let mgr =
             ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, parity_dev, log);
-        mgr.set_intent_location(IntentLocation::External, policy);
+        mgr.set_intent_location(IntentLocation::External);
         (mgr, intent_dev)
     }
 
     #[test]
     fn external_intent_transient_eagain_does_not_degrade() {
-        for policy in [
-            ExternalIntentErrorPolicy::DegradeIntent,
-            ExternalIntentErrorPolicy::FailClosed,
-        ] {
-            let (mgr, intent_dev) = make_external_parity(policy);
-            let eagain = DevError::Io {
-                errno: 11,
-                transient: true,
-            };
+        let (mgr, intent_dev) = make_external_parity();
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
+        };
 
-            intent_dev.set_fail_write(Some(eagain));
-            let err = block_on(mgr.mark_dirty(0..1)).unwrap_err();
-            assert_eq!(err, IntentError::Dev(eagain));
-            assert!(
-                !mgr.intent_degraded(),
-                "transient EAGAIN must not latch intent_degraded (policy={policy:?})"
-            );
-            assert_eq!(mgr.health(), DiskHealth::Healthy);
+        intent_dev.set_fail_write(Some(eagain));
+        let err = block_on(mgr.mark_dirty(0..1)).unwrap_err();
+        assert_eq!(err, IntentError::Dev(eagain));
+        assert!(
+            !mgr.intent_degraded(),
+            "transient EAGAIN must not latch intent_degraded"
+        );
+        assert_eq!(mgr.health(), DiskHealth::Healthy);
 
-            // Clearing the transient error allows normal intent operations to succeed.
-            intent_dev.set_fail_write(None);
-            assert_eq!(
-                block_on(mgr.mark_dirty(0..1)).unwrap(),
-                MarkDirtyOutcome::Marked
-            );
-            assert!(!mgr.intent_degraded());
-            assert!(mgr.is_dirty(0));
+        // Clearing the transient error allows normal intent operations to succeed.
+        intent_dev.set_fail_write(None);
+        assert_eq!(
+            block_on(mgr.mark_dirty(0..1)).unwrap(),
+            MarkDirtyOutcome::Marked
+        );
+        assert!(!mgr.intent_degraded());
+        assert!(mgr.is_dirty(0));
 
-            intent_dev.set_fail_write(Some(eagain));
-            let err = block_on(mgr.clear_dirty(&[0])).unwrap_err();
-            assert_eq!(err, IntentError::Dev(eagain));
-            assert!(!mgr.intent_degraded());
-            assert_eq!(mgr.health(), DiskHealth::Healthy);
-        }
+        intent_dev.set_fail_write(Some(eagain));
+        let err = block_on(mgr.clear_dirty(&[0])).unwrap_err();
+        assert_eq!(err, IntentError::Dev(eagain));
+        assert!(!mgr.intent_degraded());
+        assert_eq!(mgr.health(), DiskHealth::Healthy);
     }
 
     #[test]
@@ -1080,8 +1040,8 @@ mod tests {
             transient: false,
         };
 
-        // DegradeIntent: latches intent_degraded and returns ExternalDegraded on mark_dirty.
-        let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::DegradeIntent);
+        // External fatal EIO latches intent_degraded and returns ExternalDegraded on mark_dirty.
+        let (mgr, intent_dev) = make_external_parity();
         assert!(!mgr.has_dirty_regions());
         intent_dev.set_fail_write(Some(eio));
         assert_eq!(
@@ -1104,14 +1064,6 @@ mod tests {
         assert_eq!(block_on(mgr.set_clean_shutdown()), Ok(()));
         assert!(!mgr.was_clean_shutdown());
         assert!(mgr.has_dirty_regions());
-        assert_eq!(mgr.health(), DiskHealth::Healthy);
-
-        // FailClosed: latches intent_degraded and propagates the error on mark_dirty.
-        let (mgr, intent_dev) = make_external_parity(ExternalIntentErrorPolicy::FailClosed);
-        intent_dev.set_fail_write(Some(eio));
-        let err = block_on(mgr.mark_dirty(0..1)).unwrap_err();
-        assert_eq!(err, IntentError::Dev(eio));
-        assert!(mgr.intent_degraded());
         assert_eq!(mgr.health(), DiskHealth::Healthy);
     }
 
@@ -1291,10 +1243,7 @@ mod tests {
 
         let (p_a, dev_tok_a, log_a, intent_tok_a, p_rg, p_wg, i_wg) = make_parked_pair();
         let mgr = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, p_a, log_a);
-        mgr.set_intent_location(
-            IntentLocation::External,
-            ExternalIntentErrorPolicy::DegradeIntent,
-        );
+        mgr.set_intent_location(IntentLocation::External);
 
         // Arm gates and park a payload read, payload write, and intent mark_dirty on A.
         p_rg.arm();

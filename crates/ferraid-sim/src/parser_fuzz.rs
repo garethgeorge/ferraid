@@ -1144,6 +1144,7 @@ pub mod structured {
             ));
         }
         let parity_min = ferraid_core::layout::align_up(max_data, u64::from(io_align));
+        let on_disk_intent = on_disk && u.arbitrary().unwrap_or(true);
         for j in 0..n_parity {
             let usable = parity_min + u.int_in_range(0..=4u64).unwrap_or(0) * step;
             let st = match u.int_in_range(0..=5u8).unwrap_or(0) {
@@ -1152,10 +1153,7 @@ pub mod structured {
                 _ => MemberState::Ok,
             };
             let mu = on_disk.then(|| MetaPartUuid::try_new(next_g()).unwrap());
-            let iu = u
-                .arbitrary()
-                .unwrap_or(true)
-                .then(|| IntentPartUuid::try_new(next_g()).unwrap());
+            let iu = on_disk_intent.then(|| IntentPartUuid::try_new(next_g()).unwrap());
             let pu = PayloadPartUuid::try_new(next_g()).unwrap();
             let ep = u.int_in_range(0..=100u64).unwrap_or(0);
             members.push(MemberMeta::new_parity(

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use ferraid_core::blockdev::BlockDev;
 use ferraid_core::meta::{ArrayMeta, Guid};
 use ferraid_datapath::disk::assemble::{
     AssembleError, InspectedPool, OfflineDisk, OfflinePool, OpenPoolOptions,
@@ -126,22 +127,45 @@ impl<'a> LocalPoolTarget<'a> {
 /// Zero-allocation member-presence view shared by [`InspectedPool`] and
 /// [`OfflinePool`].
 pub(crate) enum PresentMembers<'a> {
-    Inspected(&'a BTreeMap<Guid, PathBuf>),
+    Inspected {
+        members: &'a BTreeMap<Guid, PathBuf>,
+        intent_lens: &'a BTreeMap<Guid, u64>,
+    },
     Located(&'a BTreeMap<Guid, OfflineDisk>),
 }
 
 impl<'a> PresentMembers<'a> {
     pub(crate) fn contains(&self, guid: Guid) -> bool {
         match self {
-            Self::Inspected(m) => m.contains_key(&guid),
+            Self::Inspected { members, .. } => members.contains_key(&guid),
             Self::Located(m) => m.contains_key(&guid),
         }
     }
 
     pub(crate) fn collect_paths(&self) -> Vec<PathBuf> {
         match self {
-            Self::Inspected(m) => m.values().cloned().collect(),
+            Self::Inspected { members, .. } => members.values().cloned().collect(),
             Self::Located(m) => m.values().map(|d| d.path.clone()).collect(),
+        }
+    }
+
+    /// Return `(intent_partition_len, member_disk_path)` for a present parity
+    /// member carrying an on-disk GPT Partition 3 write-intent slice.
+    pub(crate) fn parity_intent_len_and_path(&self, guid: Guid) -> Option<(u64, &Path)> {
+        match self {
+            Self::Inspected {
+                members,
+                intent_lens,
+            } => {
+                let len = *intent_lens.get(&guid)?;
+                let path = members.get(&guid)?;
+                Some((len, path.as_path()))
+            }
+            Self::Located(m) => {
+                let d = m.get(&guid)?;
+                let (dev, _) = d.intent_part.as_ref()?;
+                Some((dev.len_bytes(), d.path.as_path()))
+            }
         }
     }
 }
@@ -160,7 +184,10 @@ impl<'a> PoolView<'a> {
             meta: &p.meta,
             seqno: p.seqno,
             host_config_dir: &p.host_config_dir,
-            present: PresentMembers::Inspected(&p.present_members),
+            present: PresentMembers::Inspected {
+                members: &p.present_members,
+                intent_lens: &p.present_intent_lens,
+            },
         }
     }
 

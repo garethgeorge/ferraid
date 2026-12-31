@@ -39,7 +39,7 @@ use anyhow::Result;
 use ferraid_core::meta::Guid;
 
 use crate::disk::device::fill_random_bytes;
-pub use crate::disk::gpt::NotAdoptableError;
+pub use crate::disk::gpt::{DEFAULT_INTENT_PARTITION_BYTES, NotAdoptableError};
 
 pub use gpt_member::{
     FormattedMember, PlannedGptMember, ZeroTouchMember, commit_gpt_member, plan_gpt_member,

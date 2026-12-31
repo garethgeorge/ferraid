@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::array::status::{OpUnit, Progress};
-use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind, RecoveryReport};
+use ferraid_core::array::{DiskHealth, OpKind, RecoveryReport};
 use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PoolGuid, PoolName};
 use ferraid_proto::rpc::{
     ConflictReason, PROTOCOL_VERSION, RpcErrorCode, RpcRequest, RpcResponse, StatusInfo,
@@ -702,7 +702,6 @@ impl PoolService {
         start_opts.host_config_dir = Some(host_dir.clone());
         start_opts.intent_log_dir = cfg.intent_log_dir.clone();
         start_opts.scan = cfg.scan;
-        start_opts.external_intent_policy = cfg.external_intent_policy;
 
         // 4. Boot coordinator (opens member devices exclusively and begins
         //    crash/initial parity recovery asynchronously).
@@ -1183,11 +1182,10 @@ where
         || cfg.read_only
         || cfg.intent_log_dir.is_some()
         || cfg.by_ferraid_dir.is_some()
-        || cfg.external_intent_policy != ExternalIntentErrorPolicy::DegradeIntent
     {
         bail!(
             "runtime override flags (--allow-missing-disks/--read-only/--intent-log-dir/\
-             --by-ferraid-dir/--intent-error-policy) cannot be forwarded to systemd; pass \
+             --by-ferraid-dir) cannot be forwarded to systemd; pass \
              --foreground or configure a ferraid@{}.service drop-in",
             target.pool_guid.to_hex()
         );

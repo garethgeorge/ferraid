@@ -700,8 +700,6 @@ fn seed_external_host_pool(host_dir: &Path, name: &str, guid: Guid) {
 
 #[test]
 fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemctl() {
-    use ferraid_core::array::ExternalIntentErrorPolicy;
-
     let run_dir_guard = short_tempdir();
     let run_dir = run_dir_guard.path().to_path_buf();
     let dir = tempdir();
@@ -811,7 +809,6 @@ fn cmd_up_with_outcome_refuses_foreign_live_unknown_and_overrides_before_systemc
         Box::new(|c| c.read_only = true),
         Box::new(|c| c.intent_log_dir = Some(PathBuf::from("/tmp/i"))),
         Box::new(|c| c.by_ferraid_dir = Some(PathBuf::from("/tmp/b"))),
-        Box::new(|c| c.external_intent_policy = ExternalIntentErrorPolicy::FailClosed),
     ];
     for mutate in cases {
         let mut cfg = PoolServiceConfig::for_pool("uppool");
@@ -1672,7 +1669,7 @@ fn cleanup_orphan_runtime_handles_corrupt_v2_and_stale_hash_ublk_json() {
     std::fs::create_dir_all(&run_dir).unwrap();
     std::fs::create_dir_all(&by_ferraid).unwrap();
 
-    let (_d0, _p0, created) = format_two_disk_pool(dir.path(), &host_dir, "orphantest", 4 << 20);
+    let (_d0, _p0, created) = format_two_disk_pool(dir.path(), &host_dir, "orphantest", 12 << 20);
     let guid = created.array_guid;
     let ublk_path = ublk_json_path(&run_dir, guid);
     let meta_path = meta_json_path(&run_dir, guid);
@@ -2661,9 +2658,9 @@ fn serve_until_stop_with_late_attach_wakes_attaches_and_prioritizes_stop() {
     let sym_dir = dir.path().join("by-ferraid");
     std::fs::create_dir_all(&run_dir).unwrap();
 
-    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "pollpool", 8 << 20);
+    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "pollpool", 16 << 20);
     let d1 = dir.path().join("d1.img");
-    make_disk(&d1, 8 << 20);
+    make_disk(&d1, 16 << 20);
     let scan = ScanConfig::only_dir(dir.path());
     let add_rep = add_data_disks_with_options(
         "pollpool",
@@ -2785,9 +2782,9 @@ fn serve_until_stop_with_late_attach_emits_clear_error_event_when_attach_fails()
     let run_dir = dir.path().join("run");
     std::fs::create_dir_all(&run_dir).unwrap();
 
-    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "failattach", 8 << 20);
+    let (_d0, _p0, rep) = format_two_disk_pool(dir.path(), &host_dir, "failattach", 16 << 20);
     let d1 = dir.path().join("d1.img");
-    make_disk(&d1, 8 << 20);
+    make_disk(&d1, 16 << 20);
     let scan = ScanConfig::only_dir(dir.path());
     let add_rep = add_data_disks_with_options(
         "failattach",

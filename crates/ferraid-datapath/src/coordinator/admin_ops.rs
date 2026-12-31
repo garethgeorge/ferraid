@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 use ferraid_core::array::{DiskHealth, OpKind, OpUnit, Progress, ScrubReport, VerifyReport};
 use ferraid_core::disk::CoreDiskError;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberRole, MemberState, PayloadPartUuid, PoolGuid};
+use ferraid_core::meta::{
+    ArrayMeta, ConfigPlacement, Guid, MemberRole, MemberState, PayloadPartUuid, PoolGuid,
+};
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, JobAction, PlanAction, RpcErrorCode,
 };
@@ -901,6 +903,7 @@ impl CoordState {
         Ok(OwnedOnlinePlanInputs {
             pool_name: doc.array_name.into_string(),
             pool_guid: doc.array_guid.as_guid(),
+            config_placement: doc.config_placement,
             config_seqno: seqno,
             healthy_parity_count,
             degraded_member_count,
@@ -953,6 +956,7 @@ impl CoordState {
                     let ctx = OnlinePoolContext {
                         pool_name: &inputs.pool_name,
                         pool_guid: inputs.pool_guid,
+                        config_placement: inputs.config_placement,
                         config_seqno: inputs.config_seqno,
                         healthy_parity_count: inputs.healthy_parity_count,
                         degraded_member_count: inputs.degraded_member_count,
@@ -1392,6 +1396,7 @@ fn format_core_disk_error(ce: CoreDiskError) -> String {
 struct OwnedOnlinePlanInputs {
     pool_name: String,
     pool_guid: Guid,
+    config_placement: ConfigPlacement,
     config_seqno: u64,
     healthy_parity_count: u32,
     degraded_member_count: u32,
@@ -1534,6 +1539,7 @@ pub(crate) fn preview_online_plan(
     let ctx = OnlinePoolContext {
         pool_name: &snap.status.array_name,
         pool_guid: snap.status.array_guid,
+        config_placement: snap.status.metadata.config_placement,
         config_seqno: snap.status.config_seqno,
         healthy_parity_count,
         degraded_member_count,
@@ -1921,6 +1927,7 @@ mod tests {
                 lock.as_backing_ref(),
                 MemberRole::Data,
                 has_cfg,
+                false,
                 "p2p",
             )
             .unwrap();
@@ -1945,6 +1952,7 @@ mod tests {
                 lock.as_backing_ref(),
                 MemberRole::Parity,
                 has_cfg,
+                false,
                 "p2p",
             )
             .unwrap();
@@ -2376,6 +2384,7 @@ mod tests {
                 lock.as_backing_ref(),
                 MemberRole::Data,
                 has_cfg,
+                false,
                 "hpool",
             )
             .unwrap();
@@ -2395,6 +2404,7 @@ mod tests {
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
+            false,
             "hpool",
         )
         .unwrap();

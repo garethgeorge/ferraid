@@ -10,7 +10,7 @@ use crate::disk::gpt::{
 use crate::disk::gpt::{generate_gpt_uuid, plan_member_gpt, write_gpt_layout};
 use crate::disk::host_config::host_config_path;
 use crate::disk::host_config::{CONFIG_IMG_FILENAME, create_or_ensure_config_img};
-use crate::disk::probe::{ProbedDisk, ProbedSlice, ScanConfig, SliceOrigin};
+use crate::disk::probe::{ProbedDisk, ProbedSlice, ScanConfig};
 use crate::io::uring_dev::UringReactor;
 use crate::test_support::{AttachedSet, make_sparse, tempdir};
 use ferraid_core::config_store::ReplicaId;
@@ -40,7 +40,7 @@ fn write_member_gpt(
     let disk_len: u64 = 20 << 20;
     let lbs: u64 = 512;
     make_sparse(path, disk_len);
-    let planned = plan_member_gpt(disk_len, lbs, role, label, pool_name, has_cfg).unwrap();
+    let planned = plan_member_gpt(disk_len, lbs, role, label, pool_name, has_cfg, false).unwrap();
     let pu = planned.payload.part_uuid_guid();
     let p1_len = planned.payload.len_bytes(lbs);
     let (mu, p2_coord) = match planned.meta {
@@ -618,7 +618,6 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
-                origin: SliceOrigin::GptVirtual,
                 path: PathBuf::from("/dev/sda"),
                 slice_off: 1 << 20,
                 slice_len: 16 << 20,
@@ -640,7 +639,6 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
-                origin: SliceOrigin::KernelPartitionLeaf,
                 path: PathBuf::from("/dev/sda1"),
                 slice_off: 0,
                 slice_len: 16 << 20,
@@ -662,7 +660,6 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             has_holders: false,
             disk_guid: None,
             slices: vec![ProbedSlice {
-                origin: SliceOrigin::GptVirtual,
                 path: PathBuf::from("/dev/sdb"),
                 slice_off: 1 << 20,
                 slice_len: 16 << 20,
@@ -685,7 +682,6 @@ fn claimed_device_set_excludes_parent_whole_disk_of_active_partition_leaves() {
             has_holders: true,
             disk_guid: None,
             slices: vec![ProbedSlice {
-                origin: SliceOrigin::GptVirtual,
                 path: PathBuf::from("/dev/sdc"),
                 slice_off: 1 << 20,
                 slice_len: 16 << 20,
@@ -858,7 +854,7 @@ fn phase1_ignores_retired_spare_catches_split_brain_and_lag_and_recovers_via_acc
     let format_disk = |path: &Path, role: MemberRole| {
         let b = crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(path)
             .unwrap();
-        let plan = plan_gpt_member(path, b.as_backing_ref(), role, true, "f3pool").unwrap();
+        let plan = plan_gpt_member(path, b.as_backing_ref(), role, true, false, "f3pool").unwrap();
         commit_gpt_member(path, &b, &plan).unwrap()
     };
     let fmt_d0 = format_disk(&d0, MemberRole::Data);
@@ -1078,8 +1074,15 @@ fn backing_store_catches_device_key_mismatch_and_gpt_layout_shift() {
     let mut fmt = {
         let b = crate::disk::device::open_exclusive_backing::<crate::disk::device::ReadWrite>(&d0)
             .unwrap();
-        let plan =
-            plan_gpt_member(&d0, b.as_backing_ref(), MemberRole::Data, true, "f4pool").unwrap();
+        let plan = plan_gpt_member(
+            &d0,
+            b.as_backing_ref(),
+            MemberRole::Data,
+            true,
+            false,
+            "f4pool",
+        )
+        .unwrap();
         commit_gpt_member(&d0, &b, &plan).unwrap()
     };
     drop(fmt.meta_slice.take());
@@ -1243,7 +1246,8 @@ fn phase1_backing_store_and_resolve_edge_branches() {
 
     let fmt_one = |path: &Path, role: MemberRole| {
         let b = open_exclusive_backing::<crate::disk::device::ReadWrite>(path).unwrap();
-        let plan = plan_gpt_member(path, b.as_backing_ref(), role, true, "edgepool").unwrap();
+        let plan =
+            plan_gpt_member(path, b.as_backing_ref(), role, true, false, "edgepool").unwrap();
         commit_gpt_member(path, &b, &plan).unwrap()
     };
     let fmt_d0 = fmt_one(&d0, MemberRole::Data);
@@ -1629,12 +1633,12 @@ fn phase1_backing_store_and_resolve_edge_branches() {
 }
 
 #[test]
-fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_handles_p2_only() {
-    use super::phase1::{
-        finish_inspect_pool, phase1_inspect_pool, reject_standalone_meta_partition_leaf,
-    };
+fn inspect_pool_readonly_handles_p2_only_and_rejects_cross_disk_intent() {
     use crate::disk::device::open_exclusive_backing;
-    use crate::disk::gpt::{FERRAID_META_TYPE_GUID_BYTES, read_gpt, write_gpt_layout};
+    use crate::disk::gpt::{
+        FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES, GptPartition,
+        generate_gpt_uuid, read_gpt, write_gpt_layout,
+    };
     use crate::disk::member_format::{commit_gpt_member, plan_gpt_member};
     use ferraid_core::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, PoolName,
@@ -1653,7 +1657,7 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
 
     let fmt_one = |path: &Path, role: MemberRole| {
         let b = open_exclusive_backing::<crate::disk::device::ReadWrite>(path).unwrap();
-        let plan = plan_gpt_member(path, b.as_backing_ref(), role, true, "p2only").unwrap();
+        let plan = plan_gpt_member(path, b.as_backing_ref(), role, true, false, "p2only").unwrap();
         commit_gpt_member(path, &b, &plan).unwrap()
     };
     let fmt_d0 = fmt_one(&d0, MemberRole::Data);
@@ -1723,7 +1727,7 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
 
     let p2_set = AttachedSet::from_paths(&[d0_p2_only.clone(), p0.clone()]);
     let mut opts = OpenPoolOptions::for_pool("p2only");
-    opts.host_config_dir = Some(host_dir);
+    opts.host_config_dir = Some(host_dir.clone());
     opts.scan = p2_set.scan.clone();
     opts.allow_missing_payloads = false;
     let without_p2 = super::inspect_pool_readonly(&opts).unwrap();
@@ -1756,35 +1760,73 @@ fn inspect_pool_readonly_rejects_standalone_meta_leaf_before_bind_error_and_hand
             .contains_key(&fmt_p0.part_uuid.as_guid())
     );
 
-    // Direct helper check + precedence: InvalidMemberBacking must beat IdentityBindFailed.
-    let mut snap = phase1_inspect_pool(&opts).unwrap();
-    let rep = snap.selected.disk_config_slices[0].clone();
-    assert!(reject_standalone_meta_partition_leaf(&snap.selected.disks, &rep).is_ok());
-    let disk = snap
-        .selected
-        .disks
-        .iter_mut()
-        .find(|d| d.key == rep.key)
+    // Cross-disk FERRAID_INTENT_TYPE_GUID partition with matching UUID on a DIFFERENT
+    // disk MUST be rejected during assembly with InvalidMemberBacking.
+    let other_disk = dir.path().join("other_intent.img");
+    std::fs::File::create(&other_disk)
+        .unwrap()
+        .set_len(16 << 20)
         .unwrap();
-    disk.is_partition = true;
+    let cross_raw_uuid = generate_gpt_uuid().unwrap();
+    let cross_tbl = {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&other_disk)
+            .unwrap();
+        write_gpt_layout(
+            &f,
+            16 << 20,
+            512,
+            generate_gpt_uuid().unwrap(),
+            &[GptPartition {
+                part_num: 1,
+                type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                part_uuid: cross_raw_uuid,
+                first_lba: (1 << 20) / 512,
+                last_lba: (9 << 20) / 512 - 1,
+                attributes: 0,
+                name: "cross-disk-intent".into(),
+            }],
+        )
+        .unwrap()
+    };
+    let cross_intent_uuid = cross_tbl.partitions[0].intent_part_uuid().unwrap();
+    {
+        let full_set = AttachedSet::from_paths(&[d0.clone(), p0.clone()]);
+        let mut full_opts = OpenPoolOptions::for_pool("p2only");
+        full_opts.host_config_dir = Some(host_dir.clone());
+        full_opts.scan = full_set.scan;
+        let mut off = open_offline_pool(&full_opts).unwrap();
+        smol::block_on(off.mirror.update(|m| {
+            let p = m
+                .members
+                .iter_mut()
+                .find(|mm| mm.role() == MemberRole::Parity)
+                .unwrap();
+            *p = MemberMeta::new_parity(
+                p.part_uuid,
+                ParityKind::P,
+                p.state,
+                p.usable_bytes,
+                p.parity_epoch(),
+                p.meta_part_uuid,
+                Some(cross_intent_uuid),
+            );
+        }))
+        .unwrap();
+    }
+    let cross_set = AttachedSet::from_paths(&[d0, p0, other_disk]);
+    let mut cross_opts = OpenPoolOptions::for_pool("p2only");
+    cross_opts.host_config_dir = Some(host_dir);
+    cross_opts.scan = cross_set.scan;
+    let cross_err = open_offline_pool(&cross_opts)
+        .err()
+        .expect("cross-disk intent partition must be rejected");
     assert!(matches!(
-        reject_standalone_meta_partition_leaf(&snap.selected.disks, &rep)
-            .unwrap_err()
-            .downcast_ref::<AssembleError>(),
-        Some(AssembleError::InvalidMemberBacking { .. })
-    ));
-    snap.bind_res
-        .errors
-        .push(crate::disk::identity_bind::BindError::AmbiguousMember {
-            member_guid: fmt_d0.part_uuid.as_guid(),
-            member_label: "data-0".into(),
-            candidates: Vec::new(),
-        });
-    opts.allow_bind_errors = false;
-    let err = finish_inspect_pool(snap, &opts).err().unwrap();
-    assert!(matches!(
-        err.downcast_ref::<AssembleError>(),
-        Some(AssembleError::InvalidMemberBacking { .. })
+        cross_err.downcast_ref::<AssembleError>(),
+        Some(AssembleError::InvalidMemberBacking { detail })
+            if detail.contains("same physical disk")
     ));
 }
 

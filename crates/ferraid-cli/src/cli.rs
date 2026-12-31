@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser as _};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use ferraid_core::array::{ExternalIntentErrorPolicy, OpKind};
+use ferraid_core::array::OpKind;
 use ferraid_core::layout::DEFAULT_REGION_SIZE;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState, PoolGuid, ShortHex};
 use ferraid_proto::rpc::{ActionPlan, ConfirmFlags, JobAction};
@@ -44,15 +44,6 @@ fn cancellable_job_kind_parser() -> impl clap::builder::TypedValueParser<Value =
         "verify" => OpKind::Verify,
         "rebuild" => OpKind::Rebuild,
         "sync" => OpKind::SyncParity,
-        _ => unreachable!(),
-    })
-}
-
-fn intent_error_policy_parser()
--> impl clap::builder::TypedValueParser<Value = ExternalIntentErrorPolicy> {
-    PossibleValuesParser::new(["degrade-log", "fail-writes"]).map(|s| match s.as_str() {
-        "degrade-log" => ExternalIntentErrorPolicy::DegradeIntent,
-        "fail-writes" => ExternalIntentErrorPolicy::FailClosed,
         _ => unreachable!(),
     })
 }
@@ -123,15 +114,12 @@ pub struct ServeArgs {
     /// Serve the pool strictly read-only (zero metadata/intent writes).
     #[arg(long)]
     pub read_only: bool,
-    /// Override directory for external write-intent logs (`intent_p*.img`).
+    /// Override directory for external write-intent logs (`intent_*.img`).
     #[arg(long)]
     pub intent_log_dir: Option<PathBuf>,
     /// Override base directory for `/dev/disk/by-ferraid/<pool>/<member>` symlinks.
     #[arg(long)]
     pub by_ferraid_dir: Option<PathBuf>,
-    /// Write-path error policy when an external `intent_p*.img` hits EIO/ENOSPC.
-    #[arg(long, value_parser = intent_error_policy_parser(), default_value = "degrade-log")]
-    pub intent_error_policy: ExternalIntentErrorPolicy,
 }
 
 impl ServeArgs {
@@ -154,7 +142,6 @@ impl ServeArgs {
             intent_log_dir: self.intent_log_dir,
             allow_missing_disks: self.allow_missing_disks,
             read_only: self.read_only,
-            external_intent_policy: self.intent_error_policy,
         }
     }
 }
@@ -368,7 +355,11 @@ pub enum PoolCommand {
         /// Store config only on the host (`config.img`) with zero Partition 2 replicas on disks.
         #[arg(long)]
         host_only_config: bool,
-        /// Directory for external write-intent logs (`intent_p*.img`).
+        /// Store parity write-intent logs on the host (`intent_*.img`) instead of
+        /// on-disk GPT Partition 3 (implied by `--host-only-config` or `--intent-log-dir`).
+        #[arg(long)]
+        host_only_intent: bool,
+        /// Directory for external write-intent logs (`intent_*.img`; implies `--host-only-intent`).
         #[arg(long)]
         intent_log_dir: Option<PathBuf>,
         /// Write-intent dirty-region size in bytes.
@@ -817,6 +808,7 @@ fn dispatch_inner(
                 data,
                 parity,
                 host_only_config,
+                host_only_intent,
                 intent_log_dir,
                 region_size,
                 keep_existing_data,
@@ -835,6 +827,7 @@ fn dispatch_inner(
                 };
                 let opts = ferraid_control::admin::pool_create::CreateOptions {
                     config_placement,
+                    host_only_intent,
                     data_init,
                     force,
                     host_config_dir,
@@ -1183,13 +1176,14 @@ mod tests {
             .is_err()
         );
 
-        // `--host-only-config` parses cleanly.
+        // `--host-only-config` and `--host-only-intent` parse cleanly.
         let host = Cli::try_parse_from([
             "ferraid",
             "pool",
             "create",
             "extpool",
             "--host-only-config",
+            "--host-only-intent",
             "--data",
             "/dev/sda",
             "--parity",
@@ -1203,6 +1197,7 @@ mod tests {
             Command::Pool {
                 action: PoolCommand::Create {
                     host_only_config: true,
+                    host_only_intent: true,
                     ..
                 }
             }
@@ -1443,8 +1438,6 @@ mod tests {
             "--json",
             "--intent-log-dir",
             "/mnt/nvme",
-            "--intent-error-policy",
-            "fail-writes",
             "--host-config-dir",
             "/mnt/usb",
             "--run-dir",
@@ -1458,7 +1451,7 @@ mod tests {
             Command::Up {
                 foreground: true,
                 serve: ServeArgs {
-                    intent_error_policy: ExternalIntentErrorPolicy::FailClosed,
+                    intent_log_dir: Some(_),
                     ..
                 },
                 ..
@@ -1471,8 +1464,6 @@ mod tests {
             sample_guid,
             "--intent-log-dir",
             "/mnt/nvme",
-            "--intent-error-policy",
-            "degrade-log",
             "--host-config-dir",
             "/mnt/usb",
         ])
@@ -1483,11 +1474,32 @@ mod tests {
             Command::Serve {
                 pool_guid,
                 serve: ServeArgs {
-                    intent_error_policy: ExternalIntentErrorPolicy::DegradeIntent,
+                    intent_log_dir: Some(_),
                     ..
                 },
             } if pool_guid.to_hex() == sample_guid
         ));
+        // Removed `--intent-error-policy` flag must be rejected on both `up` and `serve`.
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "up",
+                "tank",
+                "--intent-error-policy",
+                "fail-writes"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ferraid",
+                "serve",
+                sample_guid,
+                "--intent-error-policy",
+                "degrade-log"
+            ])
+            .is_err()
+        );
         // `ferraid serve` MUST reject plain pool names and all-zero GUIDs (`P2-K6`).
         assert!(Cli::try_parse_from(["ferraid", "serve", "tank"]).is_err());
         assert!(

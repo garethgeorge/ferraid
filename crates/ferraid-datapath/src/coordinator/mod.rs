@@ -158,7 +158,6 @@ pub(crate) struct BootContext {
     pub(crate) read_only: bool,
     pub(crate) read_only_was_clean: bool,
     pub(crate) intent_log_dir: PathBuf,
-    pub(crate) external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy,
     pub(crate) rebuild_checkpoint_bytes: u64,
     pub(crate) rebuild_checkpoint_interval: Duration,
     #[cfg(any(test, feature = "test-utils"))]

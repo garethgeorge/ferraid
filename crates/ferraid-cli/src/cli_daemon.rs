@@ -136,7 +136,6 @@ mod tests {
             run_dir: None,
             required_guid: None,
             read_only: false,
-            external_intent_policy: ferraid_core::array::ExternalIntentErrorPolicy::default(),
         }
     }
 

@@ -369,7 +369,7 @@ impl DiskHealth {
 
 use crate::blockdev::DevResult;
 use crate::disk::data::HealthyData;
-pub use crate::disk::parity::{ExternalIntentErrorPolicy, IntentLocation, MarkDirtyOutcome};
+pub use crate::disk::parity::{IntentLocation, MarkDirtyOutcome};
 use crate::disk::{DataDiskManager, DiskMetrics, HealthyParity, ParityDiskManager, WritableParity};
 use std::cell::Cell;
 
@@ -1050,15 +1050,9 @@ impl<D: BlockDev> ArrayCore<D> {
         (clamped_end - off) as usize
     }
 
-    /// Configure the intent-log physical location and external error policy
-    /// for parity disk `idx`.
-    pub fn set_parity_intent_location(
-        &self,
-        idx: usize,
-        loc: IntentLocation,
-        policy: ExternalIntentErrorPolicy,
-    ) {
-        self.parity[idx].set_intent_location(loc, policy);
+    /// Configure the intent-log physical location for parity disk `idx`.
+    pub fn set_parity_intent_location(&self, idx: usize, loc: IntentLocation) {
+        self.parity[idx].set_intent_location(loc);
     }
 
     /// True if parity disk `idx` has latched `intent_degraded` after an
@@ -1199,10 +1193,11 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Durably mark `regions` dirty on every WRITABLE parity member's own
     /// log, returning only when each mark is durable on its own disk. Fatal
     /// `OnDisk` errors or concurrent parity replacement return
-    /// [`MarkDirtyOutcome::ParityFailedOrReplaced`], while `External`
-    /// `DegradeIntent` errors return [`MarkDirtyOutcome::ExternalDegraded`];
-    /// only transient errors and `External` `FailClosed` errors propagate.
-    /// Zero writable parity members ⇒ nothing to protect, no IO.
+    /// [`MarkDirtyOutcome::ParityFailedOrReplaced`], while fatal `External`
+    /// errors latch `intent_degraded` and return
+    /// [`MarkDirtyOutcome::ExternalDegraded`]; only transient errors and
+    /// out-of-range regions propagate. Zero writable parity members ⇒ nothing
+    /// to protect, no IO.
     async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
         for p in self.writable_parity() {
             match p.mark_dirty(regions.clone()).await? {
@@ -5406,11 +5401,7 @@ mod tests {
         //    First settle/clear so the write issues a real intent-log write!
         smol::block_on(core.recover()).unwrap();
         smol::block_on(core.settle()).unwrap();
-        core.set_parity_intent_location(
-            0,
-            IntentLocation::External,
-            ExternalIntentErrorPolicy::DegradeIntent,
-        );
+        core.set_parity_intent_location(0, IntentLocation::External);
         intent0_dev.set_fail_write(Some(DevError::Io {
             errno: 5,
             transient: false,
@@ -5550,11 +5541,7 @@ mod tests {
             dense_parity(vec![p0], vec![log0]),
         )
         .unwrap();
-        core.set_parity_intent_location(
-            0,
-            IntentLocation::OnDisk,
-            ExternalIntentErrorPolicy::DegradeIntent,
-        );
+        core.set_parity_intent_location(0, IntentLocation::OnDisk);
 
         // Arm the intent write gate and park a guest write inside OnDisk parity mark_dirty.
         intent_gate.arm();
@@ -5595,8 +5582,8 @@ mod tests {
         smol::block_on(core.read(0, 0, &mut rbuf)).unwrap();
         assert_eq!(rbuf.as_slice(), &[0xA5; 4096]);
 
-        // Converse check: External + FailClosed parity concurrently admin-failed
-        // (without replacement) during fatal mark_dirty EIO MUST still fail closed!
+        // Converse check: transient EAGAIN on External parity concurrently
+        // admin-failed (without replacement) still propagates cleanly.
         let gate2 = WriteGate::new();
         let i_ext = GateDev::gated(ilen, Rc::clone(&gate2));
         let log_ext = smol::block_on(IntentLog::create(i_ext, params)).unwrap();
@@ -5607,27 +5594,23 @@ mod tests {
             dense_parity(vec![GateDev::plain(disk_len)], vec![log_ext]),
         )
         .unwrap();
-        core2.set_parity_intent_location(
-            0,
-            IntentLocation::External,
-            ExternalIntentErrorPolicy::FailClosed,
-        );
+        core2.set_parity_intent_location(0, IntentLocation::External);
         gate2.arm();
         let mut w_fut2 = Box::pin(core2.write(0, 0, &wbuf));
         assert!(poll_once(w_fut2.as_mut()).is_pending());
         assert!(gate2.parked.get());
 
-        // Admin fails parity-0 without replacing it (`!accepts_writes()`), then EIO lands.
+        // Admin fails parity-0 without replacing it (`!accepts_writes()`), then transient EAGAIN lands.
         core2.fail_disk(DiskRef::Parity(0));
-        let eio = DevError::Io {
-            errno: 5,
-            transient: false,
+        let eagain = DevError::Io {
+            errno: 11,
+            transient: true,
         };
-        gate2.release(Err(eio));
+        gate2.release(Err(eagain));
         let res2 = smol::block_on(w_fut2);
         assert!(
-            matches!(res2, Err(ArrayError::Intent(IntentError::Dev(e))) if e == eio),
-            "External+FailClosed fatal EIO must not be swallowed when parity fails concurrently: {res2:?}"
+            matches!(res2, Err(ArrayError::Intent(IntentError::Dev(e))) if e == eagain),
+            "External transient EAGAIN must not be swallowed when parity fails concurrently: {res2:?}"
         );
     }
 
@@ -7133,16 +7116,8 @@ mod tests {
         )
         .unwrap();
 
-        core.set_parity_intent_location(
-            0,
-            IntentLocation::External,
-            ExternalIntentErrorPolicy::DegradeIntent,
-        );
-        core.set_parity_intent_location(
-            1,
-            IntentLocation::External,
-            ExternalIntentErrorPolicy::DegradeIntent,
-        );
+        core.set_parity_intent_location(0, IntentLocation::External);
+        core.set_parity_intent_location(1, IntentLocation::External);
         assert_eq!(core.intent_degraded_count(), 0);
 
         let eio = DevError::Io {

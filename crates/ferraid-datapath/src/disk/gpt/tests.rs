@@ -115,6 +115,7 @@ fn gpt_roundtrip_512b_and_4kn_primary_and_backup_verified() {
             "ferraid-parity-tank",
             "tank",
             true,
+            false,
         )
         .unwrap();
         let specs = planned.partitions();
@@ -171,6 +172,7 @@ fn corrupt_primary_falls_back_to_backup_gpt() {
         "ferraid-data-tank",
         "tank",
         true,
+        false,
     )
     .unwrap()
     .partitions();
@@ -226,6 +228,7 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-data-pool0",
             "pool0",
             true,
+            false,
         )
         .unwrap();
         let parity_plan = plan_member_gpt(
@@ -235,6 +238,7 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-parity-pool0",
             "pool0",
             true,
+            false,
         )
         .unwrap();
 
@@ -283,13 +287,60 @@ fn symmetric_member_gpt_data_p1_equals_parity_p1() {
             "ferraid-data-pool0",
             "pool0",
             false,
+            false,
         )
         .unwrap();
         assert!(host_only_data.meta.is_none());
+        assert!(host_only_data.intent.is_none());
         assert_eq!(
             host_only_data.payload.len_bytes(lbs),
             pp1.len_bytes(lbs) + DEFAULT_META_PARTITION_BYTES
         );
+
+        // On-disk intent mode reserves symmetric 8 MiB tail on BOTH data and parity
+        // so equal-sized drives get identical usable_bytes, while materializing
+        // GPT Partition 3 (`FERRAID_INTENT_TYPE_GUID`) on parity only.
+        let data_with_intent = plan_member_gpt(
+            dev_len,
+            lbs,
+            MemberRole::Data,
+            "ferraid-data-pool0",
+            "pool0",
+            true,
+            true,
+        )
+        .unwrap();
+        let parity_with_intent = plan_member_gpt(
+            dev_len,
+            lbs,
+            MemberRole::Parity,
+            "ferraid-parity-pool0",
+            "pool0",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            data_with_intent.payload.len_bytes(lbs),
+            parity_with_intent.payload.len_bytes(lbs)
+        );
+        assert_eq!(
+            data_with_intent.payload.len_bytes(lbs) + DEFAULT_INTENT_PARTITION_BYTES,
+            dp1.len_bytes(lbs)
+        );
+        assert!(data_with_intent.intent.is_none());
+        assert_eq!(data_with_intent.partitions().len(), 2);
+        let p_meta = parity_with_intent.meta.as_ref().expect("parity P2");
+        let p_intent = parity_with_intent.intent.as_ref().expect("parity P3");
+        assert_eq!(parity_with_intent.partitions().len(), 3);
+        assert_eq!(p_meta.part_num, 2);
+        assert_eq!(p_meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
+        assert_eq!(p_intent.part_num, 3);
+        assert_eq!(p_intent.type_guid, FERRAID_INTENT_TYPE_GUID_BYTES);
+        assert_eq!(p_intent.name, "ferraid-intent-pool0");
+        assert_eq!(p_intent.first_lba, p_meta.last_lba + 1);
+        assert_eq!(p_intent.len_bytes(lbs), DEFAULT_INTENT_PARTITION_BYTES);
+        assert!(p_intent.last_lba <= last_usable);
     }
 }
 
@@ -341,6 +392,7 @@ fn sfdisk_verifies_written_gpt_if_available() {
                     "ferraid-data-pool0",
                     "pool0",
                     true,
+                    true,
                 )
                 .unwrap()
                 .partitions(),
@@ -353,6 +405,7 @@ fn sfdisk_verifies_written_gpt_if_available() {
                     MemberRole::Parity,
                     "ferraid-parity-pool0",
                     "pool0",
+                    true,
                     true,
                 )
                 .unwrap()
@@ -462,9 +515,17 @@ fn parse_gpt_rejects_bad_revision_reserved_and_alternate_lba() {
     let make_valid_disk = || {
         let tmp = temp_disk(dev_len);
         let dg = generate_gpt_uuid().unwrap();
-        let specs = plan_member_gpt(dev_len, lbs, MemberRole::Data, "ferraid-data-t", "t", true)
-            .unwrap()
-            .partitions();
+        let specs = plan_member_gpt(
+            dev_len,
+            lbs,
+            MemberRole::Data,
+            "ferraid-data-t",
+            "t",
+            true,
+            false,
+        )
+        .unwrap()
+        .partitions();
         write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
         tmp
     };
@@ -548,9 +609,17 @@ fn parse_gpt_rejects_entry_array_overlaps() {
     let make_valid_disk = || {
         let tmp = temp_disk(dev_len);
         let dg = generate_gpt_uuid().unwrap();
-        let specs = plan_member_gpt(dev_len, lbs, MemberRole::Data, "ferraid-data-t", "t", false)
-            .unwrap()
-            .partitions();
+        let specs = plan_member_gpt(
+            dev_len,
+            lbs,
+            MemberRole::Data,
+            "ferraid-data-t",
+            "t",
+            false,
+            false,
+        )
+        .unwrap()
+        .partitions();
         write_gpt_layout(tmp.as_file(), dev_len, lbs, dg, &specs).unwrap();
         tmp
     };
@@ -1315,6 +1384,7 @@ struct PlanMemberCase {
     lbs: LbsChoice,
     role: RoleChoice,
     has_config: bool,
+    has_disk_intent: bool,
     dev_len: MemberDevLenChoice,
 }
 
@@ -1417,10 +1487,19 @@ fn check_plan_member_case(case: &PlanMemberCase) {
     let lbs = case.lbs.bytes();
     let role = case.role.role();
     let has_config = case.has_config;
+    let has_disk_intent = case.has_disk_intent;
     let dev_len = case.dev_len.bytes(lbs);
 
-    let bounds_res = plan_member_gpt_bounds(dev_len, lbs, has_config);
-    let plan_res = plan_member_gpt(dev_len, lbs, role, "prop-payload", "prop", has_config);
+    let bounds_res = plan_member_gpt_bounds(dev_len, lbs, has_config, has_disk_intent);
+    let plan_res = plan_member_gpt(
+        dev_len,
+        lbs,
+        role,
+        "prop-payload",
+        "prop",
+        has_config,
+        has_disk_intent,
+    );
     assert_eq!(bounds_res.is_ok(), plan_res.is_ok());
 
     match plan_res {
@@ -1454,24 +1533,47 @@ fn check_plan_member_case(case: &PlanMemberCase) {
                 assert_eq!(meta.type_guid, FERRAID_META_TYPE_GUID_BYTES);
                 assert_ne!(meta.part_uuid, [0u8; 16]);
                 assert_eq!(meta.first_lba, planned.payload.last_lba + 1);
-                assert_eq!(meta.last_lba, bounds.tail_last_lba);
                 assert!(meta.last_lba <= last_u);
-                assert!(
-                    meta.len_bytes(lbs) >= DEFAULT_META_PARTITION_BYTES
-                        && meta.len_bytes(lbs).is_multiple_of(GPT_ALIGN_1MIB)
-                );
+                assert_eq!(meta.len_bytes(lbs), DEFAULT_META_PARTITION_BYTES);
                 assert_eq!(meta.len_bytes(lbs), bounds.meta_len);
             } else {
                 assert!(planned.meta.is_none());
                 assert_eq!(bounds.meta_len, 0);
             }
+            if has_disk_intent && role == MemberRole::Parity {
+                let intent = planned
+                    .intent
+                    .as_ref()
+                    .expect("parity with has_disk_intent must plan intent");
+                assert_eq!(intent.part_num, if has_config { 3 } else { 2 });
+                assert_eq!(intent.type_guid, FERRAID_INTENT_TYPE_GUID_BYTES);
+                assert_ne!(intent.part_uuid, [0u8; 16]);
+                assert_eq!(intent.last_lba, bounds.tail_last_lba);
+                assert!(intent.last_lba <= last_u);
+                assert_eq!(intent.len_bytes(lbs), DEFAULT_INTENT_PARTITION_BYTES);
+                assert_eq!(intent.len_bytes(lbs), bounds.intent_len);
+            } else {
+                assert!(planned.intent.is_none());
+                assert_eq!(
+                    bounds.intent_len,
+                    if has_disk_intent {
+                        DEFAULT_INTENT_PARTITION_BYTES
+                    } else {
+                        0
+                    }
+                );
+            }
         }
         Err(_) => {
-            let tail = if has_config {
+            let tail = (if has_config {
                 DEFAULT_META_PARTITION_BYTES
             } else {
                 0
-            };
+            }) + (if has_disk_intent {
+                DEFAULT_INTENT_PARTITION_BYTES
+            } else {
+                0
+            });
             let should_fail = standard_gpt_bounds(dev_len, lbs).is_err() || {
                 let (_, _, _, last_u) = standard_gpt_bounds(dev_len, lbs).unwrap();
                 let Some(usable_end) = last_u.checked_add(1).and_then(|l| l.checked_mul(lbs))
@@ -1485,7 +1587,7 @@ fn check_plan_member_case(case: &PlanMemberCase) {
             };
             assert!(
                 should_fail,
-                "unexpected Err (dev_len={dev_len}, lbs={lbs}, has_config={has_config})"
+                "unexpected Err (dev_len={dev_len}, lbs={lbs}, has_config={has_config}, has_disk_intent={has_disk_intent})"
             );
         }
     }

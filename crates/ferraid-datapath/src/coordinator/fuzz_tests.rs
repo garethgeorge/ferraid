@@ -600,6 +600,7 @@ fn sim_coordinator_total_config_commit_failure() {
                 lock.as_backing_ref(),
                 MemberRole::Data,
                 has_cfg,
+                false,
                 "cfuzzh",
             )
             .unwrap();
@@ -619,6 +620,7 @@ fn sim_coordinator_total_config_commit_failure() {
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
+            false,
             "cfuzzh",
         )
         .unwrap();

@@ -14,20 +14,15 @@
 //!    - bad-magic/version v2 header rejected (`IntentError::NoValidHeader`)
 //!    - epoch mismatch detection & all-dirty recreation at new epoch
 //! 3. `IntentLocation::External` `intent_degraded` resilience on fatal `EIO`:
-//!    - `ExternalIntentErrorPolicy::DegradeIntent` (writes continue, parity HDD
-//!      stays `Healthy`, `intent_degraded == true`, `clear_idle` & `settle`
-//!      refuse to clear/mark clean, crash + recreate all-dirty + `recover`
-//!      restores 100% consistent parity, `replace_log` resets `intent_degraded`)
-//!    - `ExternalIntentErrorPolicy::FailClosed` (clean-region write returns
-//!      `Err`, already-dirty region still writes, parity HDD stays `Healthy`,
-//!      `intent_degraded == true`)
+//!    - writes continue, parity HDD stays `Healthy`, `intent_degraded == true`,
+//!      `clear_idle` & `settle` refuse to clear/mark clean, crash + recreate
+//!      all-dirty + `recover` restores 100% consistent parity, `replace_log`
+//!      resets `intent_degraded`.
 
 use std::rc::Rc;
 
-use ferraid_core::array::{
-    ArrayCore, ArrayError, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
-};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, IntentLocation};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::{FORMAT_VERSION, PAGE_SIZE};
 use ferraid_core::intent::{
@@ -785,11 +780,8 @@ fn external_intent_eio_degrade_intent_resilience() {
     let mut rng = substream(seed, "external-degrade");
 
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
-    rig.core.set_parity_intent_location(
-        0,
-        IntentLocation::External,
-        ExternalIntentErrorPolicy::DegradeIntent,
-    );
+    rig.core
+        .set_parity_intent_location(0, IntentLocation::External);
     assert!(!rig.core.parity_intent_degraded(0));
 
     let mut shadow: Vec<Vec<u8>> = data_lens.iter().map(|&l| vec![0u8; l as usize]).collect();
@@ -939,112 +931,20 @@ fn external_intent_eio_degrade_intent_resilience() {
 }
 
 #[test]
-fn external_intent_eio_fail_closed_and_on_parity_contrast() {
-    let _seed = sim_test_seed("external_intent_eio_fail_closed_and_on_parity_contrast");
+fn on_disk_intent_eio_fails_parity_in_contrast_to_external() {
+    let _seed = sim_test_seed("on_disk_intent_eio_fails_parity_in_contrast_to_external");
     let seed = _seed.get();
     let data_lens = [4 * REGION_64K, 4 * REGION_64K];
     let parity_len = 4 * REGION_64K;
     let mut ex = SimExecutor::from_seed(seed);
-    let mut rng = substream(seed, "external-failclosed");
+    let mut rng = substream(seed, "ondisk-contrast");
 
-    // --- Part A: External + FailClosed ---
-    let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
-    rig.core.set_parity_intent_location(
-        0,
-        IntentLocation::External,
-        ExternalIntentErrorPolicy::FailClosed,
-    );
-
-    // Mark region 0 durable-dirty BEFORE the external intent EIO hits.
-    {
-        let buf = make_buf(4096, &mut rng);
-        let c = rig.core.clone();
-        drive(&mut ex, async move { c.write(0, 0, &buf).await.unwrap() });
-    }
-    assert!(!rig.core.parity_intent_degraded(0));
-
-    // Inject sticky fatal EIO on external intent SimDev.
-    rig.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-
-    // Write to CLEAN region 1 MUST fail closed with IntentError::Dev(fatal EIO)!
-    let r1_before =
-        rig.data[0].durable_snapshot()[REGION_64K as usize..REGION_64K as usize + 4096].to_vec();
-    {
-        let buf = make_buf(4096, &mut rng);
-        let c = rig.core.clone();
-        let err = drive(&mut ex, async move { c.write(0, REGION_64K, &buf).await })
-            .expect_err("FailClosed must reject write to clean region on external intent EIO");
-        assert!(
-            matches!(
-                err,
-                ArrayError::Intent(IntentError::Dev(DevError::Io {
-                    transient: false,
-                    ..
-                }))
-            ),
-            "expected fatal IntentError::Dev, got {err:?}"
-        );
-    }
-
-    // Parity disk MUST stay Healthy (NOT failed!), and intent_degraded MUST be latched.
-    assert!(rig.core.parity_intent_degraded(0));
-    assert_eq!(
-        rig.core
-            .health()
-            .into_iter()
-            .find(|(d, _)| *d == DiskRef::Parity(0)),
-        Some((DiskRef::Parity(0), DiskHealth::Healthy)),
-        "FailClosed external intent EIO must keep parity HDD Healthy"
-    );
-    let p_metrics = rig
-        .core
-        .disk_metrics()
-        .into_iter()
-        .find(|(d, _)| *d == DiskRef::Parity(0))
-        .unwrap()
-        .1;
-    assert_eq!(p_metrics.write_errors, 0);
-    assert_eq!(p_metrics.failed, 0);
-
-    // Data in region 1 was never written (aborted before data/parity writes).
-    let r1_after =
-        rig.data[0].durable_snapshot()[REGION_64K as usize..REGION_64K as usize + 4096].to_vec();
-    assert_eq!(r1_before, r1_after);
-
-    // Write to region 0 (ALREADY durable-dirty before the EIO) still succeeds via fast path!
-    {
-        let buf = make_buf(4096, &mut rng);
-        let c = rig.core.clone();
-        drive(&mut ex, async move { c.write(0, 0, &buf).await })
-            .expect("already durable-dirty region must remain writable under FailClosed");
-    }
-
-    // clear_idle / settle must refuse to clear or mark clean while intent_degraded == true.
-    rig.intents[0].clear_faults();
-    let cleared = {
-        let c = rig.core.clone();
-        drive(
-            &mut ex,
-            async move { c.clear_idle(10_000, 100).await.unwrap() },
-        )
-    };
-    assert_eq!(cleared, 0);
-    {
-        let c = rig.core.clone();
-        drive(&mut ex, async move { c.settle().await.unwrap() });
-    }
-    assert_eq!(
-        rig.core.dirty_region_union().ones().collect::<Vec<_>>(),
-        vec![0, 1, 2, 3]
-    );
-
-    // --- Part B: Contrast — default OnParityDisk still fails parity disk on fatal intent EIO ---
+    // Default OnDisk intent fatal EIO fails the parity disk while guest write succeeds degraded.
     let rig_on_disk = build_exact_rig(&mut ex, seed ^ 0xFF, &data_lens, parity_len, 1, 4096);
     rig_on_disk.intents[0].set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
     {
         let buf = make_buf(4096, &mut rng);
         let c = rig_on_disk.core.clone();
-        // Guest write still succeeds by degrading the parity disk (existing behavior).
         drive(&mut ex, async move { c.write(0, 0, &buf).await }).unwrap();
     }
     assert!(!rig_on_disk.core.parity_intent_degraded(0));
@@ -1055,7 +955,7 @@ fn external_intent_eio_fail_closed_and_on_parity_contrast() {
             .into_iter()
             .find(|(d, _)| *d == DiskRef::Parity(0)),
         Some((DiskRef::Parity(0), DiskHealth::Failed)),
-        "OnParityDisk fatal intent EIO must continue failing the parity disk"
+        "OnDisk fatal intent EIO must fail the parity disk"
     );
 }
 
@@ -1070,11 +970,8 @@ fn external_intent_transient_errors_propagate_in_clear_idle_and_settle() {
     let mut rng = substream(seed, "ext-transient");
 
     let rig = build_exact_rig(&mut ex, seed, &data_lens, parity_len, 1, 4096);
-    rig.core.set_parity_intent_location(
-        0,
-        IntentLocation::External,
-        ExternalIntentErrorPolicy::DegradeIntent,
-    );
+    rig.core
+        .set_parity_intent_location(0, IntentLocation::External);
 
     let buf = make_buf(4096, &mut rng);
     {

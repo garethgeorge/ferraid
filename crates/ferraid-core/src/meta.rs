@@ -975,20 +975,22 @@ impl fmt::Display for MemberState {
 ///
 /// Individual members still record whether they actually carry an on-disk
 /// config replica via [`MemberMeta::meta_part_uuid`] (`Some` iff present;
-/// [`MemberMeta::has_config`]), e.g. an adopted existing data disk
-/// (`--keep-existing-data`) or kernel partition leaf has `meta_part_uuid: None`
-/// even in an `OnDisk` pool.
+/// [`MemberMeta::has_config`]), e.g. an adopted existing whole-disk data member
+/// (`--keep-existing-data`) has `meta_part_uuid: None` even in an `OnDisk`
+/// pool. Under [`ConfigPlacement::Host`], no member may carry `meta_part_uuid`
+/// or `intent_part_uuid`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConfigPlacement {
-    /// Freshly formatted data and parity disks carry GPT Partition 2
+    /// Freshly formatted whole data and parity disks carry GPT Partition 2
     /// (`FERRAID_META_TYPE_GUID`) alongside the host `config.img` replica.
-    /// Adopted existing data disks (`--keep-existing-data`) and kernel
-    /// partition leaves stay strictly zero-touch (`meta_part_uuid = None`).
+    /// Adopted existing whole data disks (`--keep-existing-data`) stay strictly
+    /// zero-touch (`meta_part_uuid = None`).
     #[default]
     OnDisk,
-    /// Zero GPT Partition 2 on any disk; config lives solely in host
-    /// `config.img`.
+    /// Zero GPT Partition 2 or Partition 3 on any disk; config lives solely in
+    /// host `config.img` and write-intent logs live on the host (`intent_*.img`).
+    /// Required when using kernel partition-leaf members.
     Host,
 }
 
@@ -1008,6 +1010,46 @@ impl ConfigPlacement {
 }
 
 impl fmt::Display for ConfigPlacement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Pool-wide policy governing where parity write-intent logs live (`OnDisk`
+/// same-disk GPT Partition 3 vs `Host` `intent_*.img` files).
+///
+/// Derived uniformly from parity members' [`MemberMeta::intent_part_uuid`]
+/// (`Some` on every parity member => `OnDisk`; `None` on every parity member =>
+/// `Host`), with zero duplicate CBOR field on [`ArrayMeta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentPlacement {
+    /// Every parity disk carries an `8 MiB` GPT Partition 3
+    /// (`FERRAID_INTENT_TYPE_GUID`) on that same physical disk
+    /// (`intent_part_uuid.is_some()` across all parity members).
+    #[default]
+    OnDisk,
+    /// Zero on-disk intent partitions (`intent_part_uuid.is_none()` across all
+    /// parity members); intent logs live on the host in
+    /// `<intent_dir>/<pool_id>/intent_<member_id>.img`.
+    Host,
+}
+
+impl IntentPlacement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnDisk => "on_disk",
+            Self::Host => "host",
+        }
+    }
+
+    /// True when parity members carry a dedicated on-disk GPT intent partition.
+    pub const fn has_disk_intent(self) -> bool {
+        matches!(self, Self::OnDisk)
+    }
+}
+
+impl fmt::Display for IntentPlacement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1232,6 +1274,12 @@ pub enum MetaError {
     DuplicateMemberSlot(PayloadPartUuid),
     /// A parity member's `parity_epoch` reached `u64::MAX` and cannot advance.
     ParityEpochOverflow(PayloadPartUuid),
+    /// Parity members mix on-disk (`intent_part_uuid: Some`) and host
+    /// (`intent_part_uuid: None`) write-intent placement within the same pool.
+    MixedIntentPlacement,
+    /// A member carries on-disk `meta_part_uuid` or `intent_part_uuid` in a
+    /// pool with `config_placement: ConfigPlacement::Host`.
+    HostConfigForbidsOnDiskPartitions(PayloadPartUuid),
     /// A size or geometry rule failed (delegated to [`ArrayLayout::new`]).
     Layout(LayoutError),
 }
@@ -1284,6 +1332,13 @@ impl fmt::Display for MetaError {
             MetaError::ParityEpochOverflow(g) => {
                 write!(f, "member {g} parity_epoch overflow")
             }
+            MetaError::MixedIntentPlacement => f.write_str(
+                "parity members must uniformly all carry intent_part_uuid (on_disk) or all omit it (host)",
+            ),
+            MetaError::HostConfigForbidsOnDiskPartitions(g) => write!(
+                f,
+                "member {g} cannot carry on-disk meta_part_uuid or intent_part_uuid when config_placement is host"
+            ),
             MetaError::Layout(e) => write!(f, "geometry error: {e}"),
         }
     }
@@ -1346,8 +1401,15 @@ impl ArrayMeta {
         let mut seen_data_slots = [0u64; 4];
         let mut seen_parity_slots = 0u8;
         let mut non_clearing_data = 0usize;
+        let mut parity_with_intent = 0usize;
+        let mut parity_without_intent = 0usize;
 
         for m in &self.members {
+            if self.config_placement == ConfigPlacement::Host
+                && (m.meta_part_uuid.is_some() || m.intent_part_uuid().is_some())
+            {
+                return Err(MetaError::HostConfigForbidsOnDiskPartitions(m.part_uuid));
+            }
             if !seen_uuids.insert(m.part_uuid.as_guid()) {
                 return Err(MetaError::DuplicateGuid(m.part_uuid.as_guid()));
             }
@@ -1401,10 +1463,13 @@ impl ArrayMeta {
                         return Err(MetaError::DuplicateMemberSlot(m.part_uuid));
                     }
                     seen_parity_slots |= bit;
-                    if let Some(intent_uuid) = intent_part_uuid
-                        && !seen_uuids.insert(intent_uuid.as_guid())
-                    {
-                        return Err(MetaError::DuplicateGuid(intent_uuid.as_guid()));
+                    if let Some(intent_uuid) = intent_part_uuid {
+                        parity_with_intent += 1;
+                        if !seen_uuids.insert(intent_uuid.as_guid()) {
+                            return Err(MetaError::DuplicateGuid(intent_uuid.as_guid()));
+                        }
+                    } else {
+                        parity_without_intent += 1;
                     }
                 }
             }
@@ -1412,12 +1477,29 @@ impl ArrayMeta {
         if non_clearing_data == 0 {
             return Err(MetaError::NoNonClearingDataMembers);
         }
+        if parity_with_intent > 0 && parity_without_intent > 0 {
+            return Err(MetaError::MixedIntentPlacement);
+        }
 
         self.to_layout()?;
         if (self.io_align as u64) > self.region_size {
             return Err(MetaError::BadIoAlign(self.io_align));
         }
         Ok(())
+    }
+
+    /// Pool-wide parity write-intent placement derived from parity members:
+    /// [`IntentPlacement::OnDisk`] if parity members carry `intent_part_uuid`,
+    /// otherwise [`IntentPlacement::Host`].
+    pub fn intent_placement(&self) -> IntentPlacement {
+        if self
+            .members_of(MemberRole::Parity)
+            .any(|m| m.intent_part_uuid().is_some())
+        {
+            IntentPlacement::OnDisk
+        } else {
+            IntentPlacement::Host
+        }
     }
 
     /// Build the [`ArrayLayout`] this document describes.
@@ -2689,5 +2771,70 @@ mod tests {
         );
         assert_eq!(overflow.members[3].parity_epoch(), 7);
         assert_eq!(overflow.members[4].parity_epoch(), u64::MAX);
+    }
+
+    #[test]
+    fn intent_placement_uniformity_and_host_config_on_disk_partition_guards() {
+        assert_eq!(IntentPlacement::OnDisk.as_str(), "on_disk");
+        assert!(IntentPlacement::OnDisk.has_disk_intent());
+        assert_eq!(IntentPlacement::Host.as_str(), "host");
+        assert!(!IntentPlacement::Host.has_disk_intent());
+        assert_eq!(format!("{}", IntentPlacement::OnDisk), "on_disk");
+        assert_eq!(format!("{}", IntentPlacement::Host), "host");
+
+        // All parity members without intent_part_uuid => IntentPlacement::Host.
+        let mut m = base();
+        m.members.push(parity_member(4, ParityKind::Q));
+        assert_eq!(m.validate(), Ok(()));
+        assert_eq!(m.intent_placement(), IntentPlacement::Host);
+
+        // Mixed Some + None across parity members => MixedIntentPlacement.
+        m.members[2].role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::P,
+            parity_epoch: 0,
+            intent_part_uuid: Some(intent_part_uuid(0x51)),
+        };
+        assert_eq!(m.validate(), Err(MetaError::MixedIntentPlacement));
+
+        // All parity members with intent_part_uuid => IntentPlacement::OnDisk.
+        m.members[3].role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::Q,
+            parity_epoch: 0,
+            intent_part_uuid: Some(intent_part_uuid(0x52)),
+        };
+        assert_eq!(m.validate(), Ok(()));
+        assert_eq!(m.intent_placement(), IntentPlacement::OnDisk);
+
+        // ConfigPlacement::Host forbids meta_part_uuid on any member.
+        let mut host_with_meta = base();
+        host_with_meta.config_placement = ConfigPlacement::Host;
+        assert_eq!(
+            host_with_meta.validate(),
+            Err(MetaError::HostConfigForbidsOnDiskPartitions(
+                host_with_meta.members[0].part_uuid
+            ))
+        );
+
+        // ConfigPlacement::Host with zero meta/intent partitions is valid.
+        let mut host_clean = base();
+        host_clean.config_placement = ConfigPlacement::Host;
+        for mm in &mut host_clean.members {
+            mm.meta_part_uuid = None;
+        }
+        assert_eq!(host_clean.validate(), Ok(()));
+        assert_eq!(host_clean.intent_placement(), IntentPlacement::Host);
+
+        // ConfigPlacement::Host forbids intent_part_uuid on parity members.
+        host_clean.members[2].role_spec = MemberRoleSpec::Parity {
+            kind: ParityKind::P,
+            parity_epoch: 0,
+            intent_part_uuid: Some(intent_part_uuid(0x61)),
+        };
+        assert_eq!(
+            host_clean.validate(),
+            Err(MetaError::HostConfigForbidsOnDiskPartitions(
+                host_clean.members[2].part_uuid
+            ))
+        );
     }
 }

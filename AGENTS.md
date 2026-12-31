@@ -10,9 +10,13 @@ commit) are replicated across GPT Partition 2
 (`FERRAID_META_TYPE_GUID`) and the host config directory
 (`<dir>/<pool_guid_hex>/config.img`, default `/var/lib/ferraid/pools`,
 overridable via `--host-config-dir <DIR>`), controlled by `ConfigPlacement`
-(`OnDisk` by default, or `Host` via `--host-only-config`). Parity write-intent logs live either in dedicated `FERRAID_INTENT_TYPE_GUID` GPT
-partitions or off-array in `<intent_dir>/<pool_id>/intent_<member_id>.img`
-(`intent_*.img`), alongside `<intent_dir>/<pool_id>/checkpoints.state`
+(`OnDisk` by default, or `Host` via `--host-only-config`). Parity write-intent
+logs are controlled pool-wide by `IntentPlacement` (`OnDisk` by default:
+symmetric `8 MiB` same-disk `FERRAID_INTENT_TYPE_GUID` GPT Partition 3 on
+parity disks with matching `8 MiB` tail slack on data disks, `11 MiB` total GPT
+overhead; or `Host` via `--host-only-intent`, `--intent-log-dir`, or
+`--host-only-config`: off-array `<intent_dir>/<pool_id>/intent_<member_id>.img`
+(`intent_*.img`)), alongside `<intent_dir>/<pool_id>/checkpoints.state`
 (`TaskCheckpoints` + `LastSweepSummary` in a `1 MiB` A/B container, kept for the
 pool's lifetime) for resumable rebuilds, online parity syncs (`SyncParity`),
 and online data-disk clearing (`OpKind::Clear`). Members have deterministic
@@ -109,16 +113,20 @@ crate.
   `ferraid-proto`, `ferraid-datapath`, `ferraid-control`, and `ferraid-cli` by
   the `no_error_string_matching_in_production` unit test.
 - **Whole-disk GPT slicing & partition-leaf discovery:** prefer whole-disk
-  userspace GPT slicing with explicit kernel partition-leaf support (no
-  child-partition expansion or 3-tree udev merging). Unified `ScanConfig`
-  always scans whole block devices from `/sys/block` **UNION** `extra_dirs`
-  (global repeatable `--scan-dir` + `:`-separated `FERRAID_SCAN_DIRS`; test-only
-  `include_sys_block` gated under `#[cfg(any(test, feature = "test-utils"))]`),
-  suppressing shadowed held backing disks (`suppress_shadowed_held_disks` via
-  `ProbedDisk.has_holders`) while preserving unshadowed held pool disks.
-  Direct `/dev/disk/by-partuuid/<uuid>` lookups are used only for
-  partition-leaf (when `includes_sys_block()` is true) / external intent
-  binding.
+  userspace GPT slicing (no child-partition expansion or 3-tree udev merging).
+  Kernel partition-leaf members (`is_partition() == true`) are strictly
+  restricted to `--host-only-config` (`ConfigPlacement::Host` +
+  `IntentPlacement::Host`) payload-only pools (`ensure_partition_leaf_allowed`).
+  Unified `ScanConfig` always scans whole block devices from `/sys/block`
+  **UNION** `extra_dirs` (global repeatable `--scan-dir` + `:`-separated
+  `FERRAID_SCAN_DIRS`; test-only `include_sys_block` gated under
+  `#[cfg(any(test, feature = "test-utils"))]`), suppressing shadowed held
+  backing disks (`suppress_shadowed_held_disks` via `ProbedDisk.has_holders`)
+  while preserving unshadowed held pool disks. Direct
+  `/dev/disk/by-partuuid/<uuid>` lookups are used only for `--host-only-config`
+  partition-leaf payload binding (when `includes_sys_block()` is true); on-disk
+  `intent_part_uuid` always resolves strictly on the parity member's own
+  physical disk (zero cross-disk external GPT intent).
 - **Test taxonomy & naming rules:**
   - `fuzz_<target>`: Bolero raw `&[u8]` byte targets (`crates/ferraid-fuzz`
     only, for untrusted/on-disk parsing and protocol boundaries).
@@ -172,6 +180,7 @@ crate.
   `SealedFrame`/`AbSlot` formats (`512 KiB` CBOR `Config` & `TaskCheckpoints`
   incl. `LastSweepSummary`, `4 KiB` CBOR `IntentHeader` + raw `zerocopy`
   `IntentBitmap`, `MAX_MEMBERS = 258`), `ConfigMirror`,
+  `ConfigPlacement::{OnDisk, Host}`, `IntentPlacement::{OnDisk, Host}`,
   `MemberState::{Ok, Failed, Clearing, Syncing}`, typed GUID newtypes
   (`PoolGuid`, `PartUuid`, `PayloadPartUuid`, `MetaPartUuid`, `IntentPartUuid`)
   and `ShortHex`/`ShortGuidEllipsis`,

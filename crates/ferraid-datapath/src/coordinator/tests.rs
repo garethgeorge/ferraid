@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use crate::disk::probe::ScanConfig;
 use crate::test_support::{AttachedSet, make_sparse, tempdir};
 
-use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy, OpKind};
+use ferraid_core::array::{DiskHealth, OpKind};
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
@@ -28,9 +28,7 @@ use ferraid_proto::status::{
 use crate::disk::checkpoints::{checkpoints_path, read_checkpoints, write_checkpoints};
 use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::gpt::{
-    DEFAULT_META_PARTITION_BYTES, FERRAID_INTENT_TYPE_GUID_BYTES, FERRAID_META_TYPE_GUID_BYTES,
-    FERRAID_PARITY_TYPE_GUID_BYTES, GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES,
-    generate_gpt_uuid, write_gpt_layout,
+    GptPartition, LINUX_FILESYSTEM_TYPE_GUID_BYTES, generate_gpt_uuid, write_gpt_layout,
 };
 use crate::disk::host_config::{
     CONFIG_IMG_FILENAME, create_or_ensure_config_img, host_config_path, pool_intent_path,
@@ -168,8 +166,15 @@ fn create_gpt_fixture_impl(
     let has_cfg = ConfigPlacement::OnDisk.has_disk_config();
     for (i, path) in [&d0, &d1].iter().enumerate() {
         let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
-        let plan =
-            plan_gpt_member(path, lock.as_backing_ref(), MemberRole::Data, has_cfg, name).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            lock.as_backing_ref(),
+            MemberRole::Data,
+            has_cfg,
+            false,
+            name,
+        )
+        .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         let meta_slice = fmt.meta_slice.unwrap();
         let meta_pu = fmt.meta_part_uuid.unwrap();
@@ -195,6 +200,7 @@ fn create_gpt_fixture_impl(
             p_lock.as_backing_ref(),
             MemberRole::Parity,
             has_cfg,
+            false,
             name,
         )
         .unwrap();
@@ -958,12 +964,9 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         "host-only replacement spare must not carry Partition 2"
     );
 
-    for policy in [
-        ExternalIntentErrorPolicy::DegradeIntent,
-        ExternalIntentErrorPolicy::FailClosed,
-    ] {
+    {
         let memfd = create_sealable_memfd("external_intent");
-        let intent_dir = fx._dir.path().join(format!("intent_memfd_{policy:?}"));
+        let intent_dir = fx._dir.path().join("intent_memfd_degrade");
         let intent_link =
             pool_intent_path(&intent_dir, &fx.array_guid.to_hex(), &cur_p0_guid.to_hex());
         fs::create_dir_all(intent_link.parent().unwrap()).unwrap();
@@ -975,7 +978,6 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
             opts.host_config_dir = Some(fx.pools_dir.clone());
             opts.scan = fx.scan();
             opts.intent_log_dir = Some(intent_dir.clone());
-            opts.external_intent_policy = policy;
             opts
         })
         .unwrap();
@@ -992,12 +994,7 @@ fn external_boot_single_copy_warning_and_intent_degraded() {
         assert_eq!(rc, 0, "F_ADD_SEALS(F_SEAL_WRITE) failed");
 
         let wres = write_vdev(&b.handle, 0, 128 << 10, 0x77, 4096);
-        match policy {
-            ExternalIntentErrorPolicy::DegradeIntent => assert_eq!(wres, 4096),
-            ExternalIntentErrorPolicy::FailClosed => {
-                assert!(wres < 0, "FailClosed must fail write")
-            }
-        }
+        assert_eq!(wres, 4096);
         let st_deg = b.handle.status().unwrap();
         assert_eq!(st_deg.intent_degraded_members, vec!["parity-0".to_string()]);
         let p0_h = st_deg
@@ -1343,6 +1340,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         lock.as_backing_ref(),
         MemberRole::Parity,
         true,
+        false,
         "jctlpool",
     )
     .unwrap();
@@ -1451,6 +1449,7 @@ fn job_control_errors_and_deterministic_resume_from_cursor_and_cancel_rollback()
         lock.as_backing_ref(),
         MemberRole::Parity,
         true,
+        false,
         "eppool",
     )
     .unwrap();
@@ -1539,17 +1538,12 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     let d1 = dir.path().join("d1.img");
     let p0 = dir.path().join("p0.img");
     let q0 = dir.path().join("q0.img");
-    let nvme = dir.path().join("nvme_intent.img");
 
-    let lbs: u64 = 512;
     let region: u64 = 64 << 10;
     let disk_len: u64 = 24 << 20;
-    let p0_disk_len: u64 = 32 << 20;
-    for p in [&d0, &d1, &q0] {
+    for p in [&d0, &d1, &p0, &q0] {
         make_sparse(p, disk_len);
     }
-    make_sparse(&p0, p0_disk_len);
-    make_sparse(&nvme, 4 << 20);
 
     let array_guid = generate_guid().unwrap();
 
@@ -1561,6 +1555,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
             path,
             lock.as_backing_ref(),
             MemberRole::Data,
+            true,
             true,
             "p2intent",
         )
@@ -1578,150 +1573,44 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     }
     let usable = members[0].usable_bytes;
 
-    // Format p0 with 3 partitions: P1 parity, P2 meta, P3 FERRAID_INTENT_TYPE_GUID (OnDisk).
-    let p0_intent_uuid_raw = generate_gpt_uuid().unwrap();
-    let p0_specs = vec![
-        GptPartition {
-            part_num: 1,
-            type_guid: FERRAID_PARITY_TYPE_GUID_BYTES,
-            part_uuid: generate_gpt_uuid().unwrap(),
-            first_lba: (1 << 20) / lbs,
-            last_lba: ((1 << 20) + usable) / lbs - 1,
-            attributes: 0,
-            name: "ferraid-parity".into(),
-        },
-        GptPartition {
-            part_num: 2,
-            type_guid: FERRAID_META_TYPE_GUID_BYTES,
-            part_uuid: generate_gpt_uuid().unwrap(),
-            first_lba: ((1 << 20) + usable) / lbs,
-            last_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES) / lbs - 1,
-            attributes: 0,
-            name: "ferraid-meta".into(),
-        },
-        GptPartition {
-            part_num: 3,
-            type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
-            part_uuid: p0_intent_uuid_raw,
-            first_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES) / lbs,
-            last_lba: ((1 << 20) + usable + DEFAULT_META_PARTITION_BYTES + (2 << 20)) / lbs - 1,
-            attributes: 0,
-            name: "ferraid-intent-p0".into(),
-        },
-    ];
-    let p0_f = OpenOptions::new().read(true).write(true).open(&p0).unwrap();
-    let p0_tbl = write_gpt_layout(
-        &p0_f,
-        p0_disk_len,
-        lbs,
-        generate_gpt_uuid().unwrap(),
-        &p0_specs,
-    )
-    .unwrap();
-    let p0_p1 = p0_tbl
-        .find_unique_by_type(&FERRAID_PARITY_TYPE_GUID_BYTES)
+    // Format both p0 and q0 with symmetric same-disk P1 + 1 MiB P2 + 8 MiB P3 (OnDisk).
+    for (kind, path) in [(ParityKind::P, &p0), (ParityKind::Q, &q0)] {
+        let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            lock.as_backing_ref(),
+            MemberRole::Parity,
+            true,
+            true,
+            "p2intent",
+        )
         .unwrap();
-    let p0_p2 = p0_tbl
-        .find_unique_by_type(&FERRAID_META_TYPE_GUID_BYTES)
+        let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
+        assert_eq!(fmt.usable_bytes, usable);
+        let iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *fmt.part_uuid.as_bytes(),
+            region,
+            usable,
+            0,
+        );
+        smol::block_on(crate::disk::member_format::format_parity_intent(
+            fmt.intent_slice.unwrap(),
+            &iparams,
+        ))
         .unwrap();
-    let p0_p3 = p0_tbl
-        .find_unique_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)
-        .unwrap();
-    let p0_fdev = FileDev::open(&p0, true).unwrap();
-    let p0_p2_slice = p0_fdev
-        .slice(p0_p2.start_bytes(lbs), p0_p2.len_bytes(lbs))
-        .unwrap();
-    let p0_p3_slice = p0_fdev
-        .slice(p0_p3.start_bytes(lbs), p0_p3.len_bytes(lbs))
-        .unwrap();
-    let p0_iparams = intent_params_with_epoch(
-        *array_guid.as_bytes(),
-        p0_p1.part_uuid_guid().0,
-        region,
-        usable,
-        0,
-    );
-    smol::block_on(crate::disk::member_format::format_parity_intent(
-        p0_p3_slice,
-        &p0_iparams,
-    ))
-    .unwrap();
-    let p0_meta_pu = p0_p2.meta_part_uuid().unwrap();
-    mirror_replicas.push((p0_p2_slice, ReplicaId::Disk(p0_meta_pu)));
-    members.push(MemberMeta::new_parity(
-        p0_p1.payload_part_uuid().unwrap(),
-        ParityKind::P,
-        MemberState::Ok,
-        p0_p1.len_bytes(lbs),
-        0,
-        Some(p0_meta_pu),
-        Some(p0_p3.intent_part_uuid().unwrap()),
-    ));
-
-    // Format q0 with standard GPT P1+P2, and dedicated FERRAID_INTENT_TYPE_GUID on nvme_intent.img (External).
-    let q0_lock = open_exclusive_backing::<ReadWrite>(&q0).unwrap();
-    let q0_plan = plan_gpt_member(
-        &q0,
-        q0_lock.as_backing_ref(),
-        MemberRole::Parity,
-        true,
-        "p2intent",
-    )
-    .unwrap();
-    let q0_fmt = commit_gpt_member(&q0, &q0_lock, &q0_plan).unwrap();
-    drop(q0_lock);
-    let nvme_specs = vec![GptPartition {
-        part_num: 1,
-        type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
-        part_uuid: generate_gpt_uuid().unwrap(),
-        first_lba: (1 << 20) / lbs,
-        last_lba: (3 << 20) / lbs - 1,
-        attributes: 0,
-        name: "ferraid-intent-q0".into(),
-    }];
-    let nvme_f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&nvme)
-        .unwrap();
-    let nvme_tbl = write_gpt_layout(
-        &nvme_f,
-        4 << 20,
-        lbs,
-        generate_gpt_uuid().unwrap(),
-        &nvme_specs,
-    )
-    .unwrap();
-    let nvme_p1 = nvme_tbl
-        .find_unique_by_type(&FERRAID_INTENT_TYPE_GUID_BYTES)
-        .unwrap();
-    let nvme_fdev = FileDev::open(&nvme, true).unwrap();
-    let nvme_slice = nvme_fdev
-        .slice(nvme_p1.start_bytes(lbs), nvme_p1.len_bytes(lbs))
-        .unwrap();
-    let q0_iparams = intent_params_with_epoch(
-        *array_guid.as_bytes(),
-        *q0_fmt.part_uuid.as_bytes(),
-        region,
-        usable,
-        0,
-    );
-    smol::block_on(crate::disk::member_format::format_parity_intent(
-        nvme_slice,
-        &q0_iparams,
-    ))
-    .unwrap();
-    let q0_meta_pu = q0_fmt.meta_part_uuid.unwrap();
-    mirror_replicas.push((q0_fmt.meta_slice.unwrap(), ReplicaId::Disk(q0_meta_pu)));
-    members.push(MemberMeta::new_parity(
-        q0_fmt.part_uuid,
-        ParityKind::Q,
-        MemberState::Ok,
-        q0_fmt.usable_bytes,
-        0,
-        q0_fmt.meta_part_uuid,
-        Some(nvme_p1.intent_part_uuid().unwrap()),
-    ));
+        let meta_pu = fmt.meta_part_uuid.unwrap();
+        mirror_replicas.push((fmt.meta_slice.unwrap(), ReplicaId::Disk(meta_pu)));
+        members.push(MemberMeta::new_parity(
+            fmt.part_uuid,
+            kind,
+            MemberState::Ok,
+            fmt.usable_bytes,
+            0,
+            fmt.meta_part_uuid,
+            fmt.intent_part_uuid,
+        ));
+    }
 
     let meta = ArrayMeta {
         format_version: ARRAY_META_FORMAT_VERSION,
@@ -1753,38 +1642,41 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     assert_eq!(flush_vdev(&boot.handle, 0), 0);
     stop_unclean(boot);
 
-    // Prepare a parity-0 spare whose region 0 parity is poisoned with zeros, plus a crashed
-    // (`clean_pause = false`, cursor = 64 KiB) rebuild.state. Witness q0 has region 0 dirty,
-    // so boot must compute RecomputeRegionsThenResume { regions: [0], cursor_bytes: 65536 }
-    // and recompute region 0 on p0_spare!
+    // Prepare a parity-0 spare with symmetric P1 + P2 + P3 whose region 0 parity is poisoned
+    // with zeros, plus a crashed (`clean_pause = false`, cursor = 64 KiB) checkpoints.state.
+    // Witness q0 has region 0 dirty, so boot must compute RecomputeRegionsThenResume { regions: [0],
+    // cursor_bytes: 65536 } and recompute region 0 on p0_spare!
     let p0_spare = dir.path().join("p0_crash_spare.img");
     make_sparse(&p0_spare, disk_len);
-    let sp_lock = open_exclusive_backing::<ReadWrite>(&p0_spare).unwrap();
-    let sp_plan = plan_gpt_member(
-        &p0_spare,
-        sp_lock.as_backing_ref(),
-        MemberRole::Parity,
-        true,
-        "p2intent",
-    )
-    .unwrap();
-    let sp_fmt = commit_gpt_member(&p0_spare, &sp_lock, &sp_plan).unwrap();
-    let sp_part_uuid = sp_fmt.part_uuid;
-    let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
-    drop(sp_fmt);
-    drop(sp_lock);
-    let sp_iparams = intent_params_with_epoch(
-        *array_guid.as_bytes(),
-        *sp_part_uuid.as_bytes(),
-        region,
-        usable,
-        0,
-    );
-    format_host_intent_file(
-        &pool_intent_path(&pools_dir, &array_guid.to_hex(), &sp_part_uuid.to_hex()),
-        &sp_iparams,
-    )
-    .unwrap();
+    let (sp_part_uuid, sp_meta_part_uuid, sp_intent_part_uuid) = {
+        let sp_lock = open_exclusive_backing::<ReadWrite>(&p0_spare).unwrap();
+        let sp_plan = plan_gpt_member(
+            &p0_spare,
+            sp_lock.as_backing_ref(),
+            MemberRole::Parity,
+            true,
+            true,
+            "p2intent",
+        )
+        .unwrap();
+        let sp_fmt = commit_gpt_member(&p0_spare, &sp_lock, &sp_plan).unwrap();
+        let sp_part_uuid = sp_fmt.part_uuid;
+        let sp_meta_part_uuid = sp_fmt.meta_part_uuid;
+        let sp_intent_part_uuid = sp_fmt.intent_part_uuid;
+        let sp_iparams = intent_params_with_epoch(
+            *array_guid.as_bytes(),
+            *sp_part_uuid.as_bytes(),
+            region,
+            usable,
+            0,
+        );
+        smol::block_on(crate::disk::member_format::format_parity_intent(
+            sp_fmt.intent_slice.unwrap(),
+            &sp_iparams,
+        ))
+        .unwrap();
+        (sp_part_uuid, sp_meta_part_uuid, sp_intent_part_uuid)
+    };
     let cfg = read_verified_config_img(&cfg_img).unwrap();
     let p0_m = cfg
         .meta
@@ -1803,7 +1695,7 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
                 old_part_uuid: p0_m.part_uuid,
                 new_part_uuid: sp_part_uuid,
                 new_meta_part_uuid: sp_meta_part_uuid,
-                new_intent_part_uuid: None,
+                new_intent_part_uuid: sp_intent_part_uuid,
                 cursor_bytes: 16 * 4096,
                 parity_epoch: p0_m.parity_epoch(),
             },
@@ -1816,6 +1708,20 @@ fn dedicated_intent_partition_and_crashed_parity_rebuild_fences_via_witness() {
     assert_eq!(
         wait_job_kind_done(&boot2.handle, OpKind::SyncParity).terminal,
         JobTerminalState::Succeeded
+    );
+    // Verify zero host intent_*.img files were created under IntentPlacement::OnDisk!
+    let host_intents: Vec<_> = fs::read_dir(pools_dir.join(array_guid.to_hex()))
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("intent_") && n.ends_with(".img"))
+        })
+        .collect();
+    assert!(
+        host_intents.is_empty(),
+        "OnDisk intent pool must not create host intent_*.img files: {host_intents:?}"
     );
     // Fail BOTH data-0 AND parity-1 so only parity-0 remains to reconstruct data-0 region 0!
     boot2.handle.fail("data-0".into()).unwrap();
@@ -3641,7 +3547,6 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 read_only: state.boot.read_only,
                 read_only_was_clean: state.boot.read_only_was_clean,
                 intent_log_dir: state.boot.intent_log_dir.clone(),
-                external_intent_policy: state.boot.external_intent_policy,
                 rebuild_checkpoint_bytes: state.boot.rebuild_checkpoint_bytes,
                 rebuild_checkpoint_interval: state.boot.rebuild_checkpoint_interval,
                 test_rebuild_gate: None,
@@ -4116,6 +4021,7 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
             lock.as_backing_ref(),
             MemberRole::Data,
             false,
+            false,
             "fbhost",
         )
         .unwrap();
@@ -4134,6 +4040,7 @@ fn flush_persistence_barrier_persists_runtime_failed_data_before_ack_and_fails_o
         &p0,
         p_lock.as_backing_ref(),
         MemberRole::Parity,
+        false,
         false,
         "fbhost",
     )
@@ -4517,6 +4424,7 @@ fn attach_syncing_parity_to_fixture(
         lock.as_backing_ref(),
         MemberRole::Parity,
         true,
+        false,
         "syncpool",
     )
     .unwrap();
@@ -5044,6 +4952,7 @@ fn attach_clearing_data_to_fixture(
         lock.as_backing_ref(),
         MemberRole::Data,
         true,
+        false,
         "clearpool",
     )
     .unwrap();
@@ -5130,6 +5039,7 @@ fn clear_job_p0_fatal_error_during_parity_tail_atomically_fences_p0_on_promotion
             lock.as_backing_ref(),
             MemberRole::Data,
             true,
+            false,
             "tailfence",
         )
         .unwrap();
@@ -5157,6 +5067,7 @@ fn clear_job_p0_fatal_error_during_parity_tail_atomically_fences_p0_on_promotion
             lock.as_backing_ref(),
             MemberRole::Parity,
             true,
+            false,
             "tailfence",
         )
         .unwrap();
@@ -5521,6 +5432,7 @@ fn clear_job_crash_resume_payload_and_parity_tail_plus_corrupt_checkpoints_fallb
             lock.as_backing_ref(),
             MemberRole::Data,
             true,
+            false,
             "clrcrash",
         )
         .unwrap();
@@ -5546,6 +5458,7 @@ fn clear_job_crash_resume_payload_and_parity_tail_plus_corrupt_checkpoints_fallb
             lock.as_backing_ref(),
             MemberRole::Parity,
             true,
+            false,
             "clrcrash",
         )
         .unwrap();
@@ -5767,6 +5680,7 @@ fn clear_job_p0_failure_mid_parity_tail_fences_p0_before_checkpoint_advances() {
             lock.as_backing_ref(),
             MemberRole::Data,
             true,
+            false,
             "tailckpt",
         )
         .unwrap();
@@ -5794,6 +5708,7 @@ fn clear_job_p0_failure_mid_parity_tail_fences_p0_before_checkpoint_advances() {
             lock.as_backing_ref(),
             MemberRole::Parity,
             true,
+            false,
             "tailckpt",
         )
         .unwrap();
@@ -6209,8 +6124,15 @@ fn create_oversized_clear_fixture(
     let mut replicas = Vec::new();
     let d0_fmt = {
         let lock = open_exclusive_backing::<ReadWrite>(&d0).unwrap();
-        let plan =
-            plan_gpt_member(&d0, lock.as_backing_ref(), MemberRole::Data, true, name).unwrap();
+        let plan = plan_gpt_member(
+            &d0,
+            lock.as_backing_ref(),
+            MemberRole::Data,
+            true,
+            false,
+            name,
+        )
+        .unwrap();
         commit_gpt_member(&d0, &lock, &plan).unwrap()
     };
     replicas.push((
@@ -6231,8 +6153,15 @@ fn create_oversized_clear_fixture(
     let parity_paths: Vec<&PathBuf> = std::iter::once(&p0).chain(p1.iter()).collect();
     for (&kind, path) in parity_kinds.iter().zip(parity_paths) {
         let lock = open_exclusive_backing::<ReadWrite>(path).unwrap();
-        let plan =
-            plan_gpt_member(path, lock.as_backing_ref(), MemberRole::Parity, true, name).unwrap();
+        let plan = plan_gpt_member(
+            path,
+            lock.as_backing_ref(),
+            MemberRole::Parity,
+            true,
+            false,
+            name,
+        )
+        .unwrap();
         let fmt = commit_gpt_member(path, &lock, &plan).unwrap();
         drop(lock);
         format_host_intent_file(

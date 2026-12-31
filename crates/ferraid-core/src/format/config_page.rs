@@ -458,7 +458,7 @@ mod tests {
                     16 << 20,
                     0,
                     Some(guid(31)),
-                    None,
+                    Some(guid(32)),
                 ),
             ],
         }

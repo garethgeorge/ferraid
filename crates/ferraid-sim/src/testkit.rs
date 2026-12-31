@@ -28,8 +28,7 @@ use std::future::Future;
 use std::rc::Rc;
 
 use ferraid_core::array::{
-    ArrayCore, ArrayError, DataMemberInit, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
-    ParityMemberInit,
+    ArrayCore, ArrayError, DataMemberInit, DiskHealth, IntentLocation, ParityMemberInit,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev};
 use ferraid_core::disk::DiskMetrics;
@@ -306,16 +305,15 @@ pub fn open_sim_core(
     ArrayCore::new(layout, io_align, d_inits, p_inits)
 }
 
-/// Intent-log placement + fatal-error policy for a simulated parity member
-/// (`F10` / `F11`).
+/// Intent-log placement for a simulated parity member (`F10` / `F11`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SimIntentMode {
     /// Dedicated GPT intent partition on the parity disk (`IntentLocation::OnDisk`).
     #[default]
     OnDisk,
-    /// Off-array host intent file (`IntentLocation::External`) with the chosen
-    /// fatal-error policy.
-    External(ExternalIntentErrorPolicy),
+    /// Off-array host intent file (`IntentLocation::External`); fatal errors
+    /// latch `intent_degraded` while keeping the parity disk healthy.
+    External,
 }
 
 /// How a healthy parity member's intent log should be initialized on assembly.
@@ -667,8 +665,8 @@ pub async fn assemble_sim_core(
     let core =
         ArrayCore::new(layout, io_align, d_inits, p_inits).map_err(|e| format!("assemble: {e}"))?;
     for (j, mode) in p_modes.into_iter().enumerate() {
-        if let Some(SimIntentMode::External(policy)) = mode {
-            core.set_parity_intent_location(j, IntentLocation::External, policy);
+        if let Some(SimIntentMode::External) = mode {
+            core.set_parity_intent_location(j, IntentLocation::External);
         }
     }
     Ok(core)
@@ -1123,7 +1121,7 @@ mod tests {
         let i0 = SimDev::new(intent_dev_len(pc, REGION), substream(1, "i0"));
         let i1 = SimDev::new(intent_dev_len(pc, REGION), substream(1, "i1"));
 
-        // Boot 1: all healthy, p0 uses External(DegradeIntent), p1 uses OnDisk.
+        // Boot 1: all healthy, p0 uses External, p1 uses OnDisk.
         let core = {
             let (d0, d1_raw, p0, p1, i0, i1) = (
                 d0.clone(),
@@ -1145,7 +1143,7 @@ mod tests {
                             p0,
                             i0,
                             IntentInitMode::CreateClean,
-                            SimIntentMode::External(ExternalIntentErrorPolicy::DegradeIntent),
+                            SimIntentMode::External,
                         ),
                         ParitySlotSpec::healthy(p1, i1, IntentInitMode::CreateClean),
                     ],
@@ -1189,7 +1187,7 @@ mod tests {
             });
         }
 
-        // Verify SimIntentMode::External(DegradeIntent) was wired onto parity 0:
+        // Verify SimIntentMode::External was wired onto parity 0:
         // a fatal intent write error degrades intent without failing parity 0.
         i0.push_fault(
             crate::OpKind::Write,
@@ -1207,12 +1205,12 @@ mod tests {
         }
         assert!(
             core.parity_intent_degraded(0),
-            "External(DegradeIntent) parity 0 must latch intent_degraded on fatal intent EIO"
+            "External parity 0 must latch intent_degraded on fatal intent EIO"
         );
         let h1 = core.health();
         assert!(
             h1.contains(&(DiskRef::Parity(0), DiskHealth::Healthy)),
-            "External(DegradeIntent) must keep parity 0 Healthy: {h1:?}"
+            "External must keep parity 0 Healthy: {h1:?}"
         );
         drop(core);
 
@@ -1232,7 +1230,7 @@ mod tests {
                             p0,
                             i0,
                             IntentInitMode::OpenOrRecreate,
-                            SimIntentMode::External(ExternalIntentErrorPolicy::FailClosed),
+                            SimIntentMode::External,
                         ),
                         ParitySlotSpec::failed(parity_dev_len(pc, REGION), 4096),
                     ],

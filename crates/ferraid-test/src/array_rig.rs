@@ -18,7 +18,7 @@ use ferraid_control::admin::pool_create::{self, CreateOptions, DataInitMode};
 use ferraid_core::layout::align_up;
 use ferraid_core::meta::{ConfigPlacement, DEFAULT_IO_ALIGN, Guid};
 use ferraid_datapath::coordinator::StartOptions;
-use ferraid_datapath::disk::gpt::DEFAULT_META_PARTITION_BYTES;
+use ferraid_datapath::disk::gpt::{DEFAULT_INTENT_PARTITION_BYTES, DEFAULT_META_PARTITION_BYTES};
 use ferraid_datapath::disk::probe::ScanConfig;
 use ferraid_datapath::ublk::array_target::{self, ArrayHandle};
 
@@ -30,15 +30,18 @@ pub const RIG_REGION_SIZE: u64 = 64 << 20;
 /// member disks formatted by [`ArrayRig`] (1 MiB alignment).
 pub const GPT_PAYLOAD_OFFSET: u64 = 1 << 20;
 
-/// Symmetric GPT overhead per member disk in `ConfigPlacement::OnDisk`:
-/// 1 MiB primary GPT head alignment + 1 MiB Partition 2 (`FERRAID_META_TYPE_GUID`)
-/// + 1 MiB backup GPT tail alignment = 3 MiB.
-pub const GPT_OVERHEAD_BYTES: u64 = (2 << 20) + DEFAULT_META_PARTITION_BYTES;
+/// Symmetric GPT overhead per member disk in `ConfigPlacement::OnDisk` +
+/// `IntentPlacement::OnDisk`: 1 MiB primary GPT head alignment + 1 MiB
+/// Partition 2 (`FERRAID_META_TYPE_GUID`) + 8 MiB symmetric intent tail
+/// (Partition 3 `FERRAID_INTENT_TYPE_GUID` on parity; unallocated slack on data)
+/// + 1 MiB backup GPT tail alignment = 11 MiB.
+pub const GPT_OVERHEAD_BYTES: u64 =
+    (2 << 20) + DEFAULT_META_PARTITION_BYTES + DEFAULT_INTENT_PARTITION_BYTES;
 
 /// Backing-file length for a desired USABLE (Partition 1 / vdev-visible) size
-/// under symmetric `ConfigPlacement::OnDisk`: `align_up(usable, 1 MiB) + 3 MiB`.
-/// Equal-sized data and parity disks get identical Partition 1 and Partition 2
-/// bounds.
+/// under symmetric `ConfigPlacement::OnDisk` + `IntentPlacement::OnDisk`:
+/// `align_up(usable, 1 MiB) + 11 MiB`. Equal-sized data and parity disks get
+/// identical Partition 1 and Partition 2 bounds.
 pub fn data_backing_len(usable: u64) -> u64 {
     align_up(usable.max(1 << 20), 1 << 20) + GPT_OVERHEAD_BYTES
 }

@@ -41,7 +41,7 @@ pub(crate) fn make_gpt_disk(path: &Path, len: u64, label: &str) {
         .write(true)
         .open(path)
         .unwrap();
-    let parts = plan_member_gpt(len, 512, MemberRole::Data, label, label, false)
+    let parts = plan_member_gpt(len, 512, MemberRole::Data, label, label, false, false)
         .unwrap()
         .partitions();
     write_gpt_layout(&f, len, 512, generate_gpt_uuid().unwrap(), &parts).unwrap();

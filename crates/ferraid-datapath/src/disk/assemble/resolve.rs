@@ -7,15 +7,15 @@ use ferraid_core::array::IntentLocation;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
-    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+    ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid,
+    PayloadPartUuid, PoolGuid,
 };
 
 use super::backing_store::{
     BackingStore, SliceCoord, is_kernel_ebusy, is_lock_contention, slice_uring,
 };
 use super::phase1::{
-    check_phase_drift, format_bind_errors, phase1_inspect_pool,
-    reject_standalone_meta_partition_leaf, resolve_partition_leaf_for_member,
+    check_phase_drift, format_bind_errors, phase1_inspect_pool, resolve_partition_leaf_for_member,
 };
 use super::resume::collect_resume_candidates;
 #[cfg(test)]
@@ -29,10 +29,8 @@ use crate::disk::fs_atomic::CreatedPathsGuard;
 use crate::disk::gpt::{FERRAID_INTENT_TYPE_GUID, FERRAID_META_TYPE_GUID};
 use crate::disk::host_config::{create_or_ensure_config_img, effective_intent_dir};
 use crate::disk::identity_bind::CandidateDevice;
-use crate::disk::intent_resolve::{
-    ParityDiskAnchor, resolve_from_probed_disks, verify_intent_header_owner,
-};
-use crate::disk::probe::{ProbedConfigSlice, ProbedDisk, ProbedSlice, SliceOrigin};
+use crate::disk::intent_resolve::{resolve_same_disk_intent_slice, verify_intent_header_owner};
+use crate::disk::probe::{ProbedConfigSlice, ProbedDisk, ProbedSlice};
 use crate::disk::select::PoolLocality;
 use crate::io::uring_dev::{UringDev, UringReactor};
 
@@ -61,24 +59,12 @@ struct OpenedPool {
     host_staging: CreatedPathsGuard,
 }
 
-fn anchor_for_slice(disk: &ProbedDisk, slice: &ProbedSlice) -> ParityDiskAnchor {
-    ParityDiskAnchor {
-        key: Some(disk.key),
-        dev_num: Some(disk.dev_num),
-        parent_dev_num: match slice.origin {
-            SliceOrigin::GptVirtual => Some(disk.dev_num),
-            SliceOrigin::KernelPartitionLeaf => disk.parent_dev_num,
-        },
-    }
-}
-
 type OpenedParityIntent = (Option<(SliceCoord, IntentLocation)>, Option<PathBuf>);
 
 fn open_parity_intent_opt(
     array_guid: Guid,
     m: &MemberMeta,
-    anchor: &ParityDiskAnchor,
-    disks: &[ProbedDisk],
+    parity_disk: &ProbedDisk,
     access: AccessMode,
     store: &mut BackingStore,
 ) -> Result<OpenedParityIntent> {
@@ -86,8 +72,8 @@ fn open_parity_intent_opt(
         return Ok((None, None));
     }
     Ok(
-        match open_parity_intent_part(array_guid, m, anchor, disks, access, store)? {
-            Some((coord, loc, p)) => (Some((coord, loc)), Some(p)),
+        match open_parity_intent_on_same_disk(array_guid, m, parity_disk, access, store)? {
+            Some((coord, p)) => (Some((coord, IntentLocation::OnDisk)), Some(p)),
             None => (None, None),
         },
     )
@@ -120,7 +106,7 @@ fn try_open_partition_leaf_for_member(
     if m.intent_part_uuid().is_some() {
         return Err(AssembleError::InvalidMemberBacking {
             detail: format!(
-                "member '{}' ({}) is a kernel partition leaf ({}) and cannot use a dedicated GPT intent partition; use external host intent logs",
+                "member '{}' ({}) is a kernel partition leaf ({}) and cannot use a dedicated GPT intent partition; use host intent logs",
                 m.label(),
                 m.part_uuid,
                 canon.display()
@@ -142,43 +128,55 @@ fn try_open_partition_leaf_for_member(
     }))
 }
 
-fn open_parity_intent_part(
+fn open_parity_intent_on_same_disk(
     array_guid: Guid,
     m: &MemberMeta,
-    owner: &ParityDiskAnchor,
-    disks: &[ProbedDisk],
+    parity_disk: &ProbedDisk,
     access: AccessMode,
     store: &mut BackingStore,
-) -> Result<Option<(SliceCoord, IntentLocation, PathBuf)>> {
+) -> Result<Option<(SliceCoord, PathBuf)>> {
     let Some(intent_uuid) = m.intent_part_uuid() else {
         return Ok(None);
     };
     let label = m.label();
-    let Some(resolved) = resolve_from_probed_disks(&label, intent_uuid, owner, disks)? else {
-        log::warn!(
-            "parity member '{label}' ({}) dedicated intent partition {intent_uuid} not found",
-            m.part_uuid
-        );
-        return Ok(None);
+    let Some(resolved) = resolve_same_disk_intent_slice(&label, intent_uuid, parity_disk)? else {
+        if m.state == MemberState::Failed {
+            log::warn!(
+                "failed parity member '{label}' ({}) dedicated intent partition {intent_uuid} not found on {}",
+                m.part_uuid,
+                parity_disk.path.display()
+            );
+            return Ok(None);
+        }
+        return Err(AssembleError::InvalidMemberBacking {
+            detail: format!(
+                "parity member '{label}' ({}) dedicated intent partition {intent_uuid} was not found \
+                 on parity disk {} — dedicated intent partitions must reside on the same physical disk \
+                 as the parity member",
+                m.part_uuid,
+                parity_disk.path.display()
+            ),
+        }
+        .into());
     };
 
-    let (_, dev_len) = store.open_file_dev(resolved.key, &resolved.path, access, true)?;
-    let slice_len = resolved.slice_len.unwrap_or(dev_len);
+    // Shares the parity disk's already-claimed ExclusiveBacking handle.
+    let _ = store.open_file_dev(parity_disk.key, &parity_disk.path, access, true)?;
     store.verify_claimed_slice(
-        resolved.key,
-        &resolved.path,
+        parity_disk.key,
+        &parity_disk.path,
         intent_uuid.into(),
-        resolved.slice_off,
-        slice_len,
+        resolved.off,
+        resolved.len,
         Some(FERRAID_INTENT_TYPE_GUID),
-        resolved.slice_len.is_none(),
+        false,
     )?;
-    if let Some(backing) = store.exclusive.get(&resolved.key) {
+    if let Some(backing) = store.exclusive.get(&parity_disk.key) {
         verify_intent_header_owner(
             backing.as_file(),
             u64::from(backing.logical_bs()),
-            resolved.slice_off,
-            slice_len,
+            resolved.off,
+            resolved.len,
             array_guid,
             m.part_uuid,
             &label,
@@ -187,12 +185,11 @@ fn open_parity_intent_part(
 
     Ok(Some((
         SliceCoord {
-            key: resolved.key,
-            off: resolved.slice_off,
-            len: slice_len,
+            key: parity_disk.key,
+            off: resolved.off,
+            len: resolved.len,
         },
-        resolved.location,
-        resolved.path,
+        parity_disk.path.clone(),
     )))
 }
 
@@ -271,22 +268,16 @@ fn open_pool_locked<L>(
     let mut rw_keys: BTreeSet<DeviceKey> = BTreeSet::new();
     if mode == OpenMode::Offline && !read_only {
         rw_keys.extend(active_disk_reps.iter().map(|r| r.key));
+        // Active parity members carrying same-disk GPT P3 intent share the
+        // parity disk's own DeviceKey (zero cross-disk intent pre-scanning).
         for m in p1_meta.members_of(MemberRole::Parity) {
-            let Some(intent_uuid) = m.intent_part_uuid() else {
-                continue;
-            };
-            let anchor = if let Some(binding) = bind_res.binding_for(m.part_uuid.as_guid())
-                && let Some((disk, slice)) =
+            if m.state.is_active()
+                && m.intent_part_uuid().is_some()
+                && let Some(binding) = bind_res.binding_for(m.part_uuid.as_guid())
+                && let Some((disk, _)) =
                     find_slice_for_candidate(&selected.disks, &binding.candidate)
             {
-                anchor_for_slice(disk, slice)
-            } else {
-                ParityDiskAnchor::default()
-            };
-            if let Ok(Some(resolved)) =
-                resolve_from_probed_disks(&m.label(), intent_uuid, &anchor, &selected.disks)
-            {
-                rw_keys.insert(resolved.key);
+                rw_keys.insert(disk.key);
             }
         }
         // Explicit offline RW opt-in (e.g. `remove --wipe-metadata` on `!has_config` targets).
@@ -327,7 +318,6 @@ fn open_pool_locked<L>(
         let Some(meta_uuid) = rep.part_uuid else {
             continue;
         };
-        reject_standalone_meta_partition_leaf(&selected.disks, rep)?;
         match store.slice_file_dev(
             rep.key,
             &rep.path,
@@ -478,6 +468,7 @@ fn open_pool_locked<L>(
         })
         .flatten();
 
+    let allow_leaf = include_sys_block && meta.config_placement == ConfigPlacement::Host;
     let mut present: BTreeMap<Guid, ResolvedCoords> = BTreeMap::new();
     for m in meta
         .members_of(MemberRole::Data)
@@ -514,10 +505,10 @@ fn open_pool_locked<L>(
                         slice.slice_off,
                         slice.slice_len,
                         None,
-                        slice.origin == SliceOrigin::KernelPartitionLeaf,
+                        false,
                     )?;
                 }
-                Err(e) if include_sys_block && !m.has_config() && is_kernel_ebusy(&e) => {
+                Err(e) if allow_leaf && is_kernel_ebusy(&e) => {
                     if let Some(rc) = try_open_partition_leaf_for_member(
                         m,
                         p_access,
@@ -532,15 +523,8 @@ fn open_pool_locked<L>(
                 Err(e) => return Err(e),
             }
 
-            let anchor = anchor_for_slice(disk, slice);
-            let (intent_part, intent_path) = open_parity_intent_opt(
-                array_guid,
-                m,
-                &anchor,
-                &selected.disks,
-                rep_access,
-                &mut store,
-            )?;
+            let (intent_part, intent_path) =
+                open_parity_intent_opt(array_guid, m, disk, p_access, &mut store)?;
 
             let usable = m.usable_bytes;
             if usable > slice.slice_len {
@@ -596,8 +580,7 @@ fn open_pool_locked<L>(
                     intent_path,
                 },
             );
-        } else if include_sys_block
-            && !m.has_config()
+        } else if allow_leaf
             && let Some(rc) = try_open_partition_leaf_for_member(
                 m,
                 if mode == OpenMode::Offline {
@@ -617,28 +600,12 @@ fn open_pool_locked<L>(
         } else if opts.allow_missing_payloads
             && let Some(r) = opened_rep
         {
-            let rep_parent = if r.is_whole_container() {
-                None
-            } else {
-                selected
-                    .disks
-                    .iter()
-                    .find(|d| d.key == r.key)
-                    .map(|d| d.dev_num)
-            };
-            let anchor = ParityDiskAnchor {
-                key: Some(r.key),
-                dev_num: None,
-                parent_dev_num: rep_parent,
-            };
-            let (intent_part, intent_path) = open_parity_intent_opt(
-                array_guid,
-                m,
-                &anchor,
-                &selected.disks,
-                rep_access,
-                &mut store,
-            )?;
+            let (intent_part, intent_path) =
+                if let Some(disk) = selected.disks.iter().find(|d| d.key == r.key) {
+                    open_parity_intent_opt(array_guid, m, disk, rep_access, &mut store)?
+                } else {
+                    (None, None)
+                };
             present.insert(
                 m.part_uuid.as_guid(),
                 ResolvedCoords {

@@ -76,13 +76,19 @@ fn format_pool_create_outcome(
     let _ = writeln!(human, "  array guid: {}", report.array_guid);
     let _ = writeln!(
         human,
-        "  placement:  {}",
-        config_placement_str(report.config_placement)
+        "  placement:  {} (intent: {})",
+        config_placement_str(report.config_placement),
+        report.intent_placement
     );
     for d in &report.disks {
         let role = role_str(d.role);
         let meta_desc = if d.meta_bytes == 0 {
             "0 bytes ferraid config metadata (zero-touch)".to_string()
+        } else if d.intent_bytes > 0 {
+            format!(
+                "{} reserved for config partition + {} for intent partition",
+                d.meta_bytes, d.intent_bytes
+            )
         } else {
             format!("{} reserved for config partition", d.meta_bytes)
         };
@@ -117,6 +123,7 @@ fn format_pool_create_outcome(
             "pool": pool,
             "array_guid": report.array_guid.to_hex(),
             "config_placement": config_placement_str(report.config_placement),
+            "intent_placement": report.intent_placement.as_str(),
             "parity_cover": report.parity_cover,
             "regions_to_sync": report.regions_to_sync,
             "warning": report.config_redundancy_warning,
@@ -683,8 +690,8 @@ mod tests {
         std::fs::create_dir_all(&host_dir).unwrap();
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
-        make_disk(&d0, 8 << 20);
-        make_disk(&p0, 8 << 20);
+        make_disk(&d0, 16 << 20);
+        make_disk(&p0, 16 << 20);
         pool_create::format_pool_with_options(
             "tank",
             std::slice::from_ref(&d0),
@@ -964,8 +971,8 @@ mod tests {
 
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
-        make_disk(&d0, 8 << 20);
-        make_disk(&p0, 8 << 20);
+        make_disk(&d0, 16 << 20);
+        make_disk(&p0, 16 << 20);
 
         let report = pool_create::format_pool_with_options(
             "livepool",
@@ -2885,6 +2892,7 @@ mod tests {
         let create_rep = pool_create::FormatReport {
             array_guid: guid,
             config_placement: ConfigPlacement::OnDisk,
+            intent_placement: ferraid_core::meta::IntentPlacement::OnDisk,
             disks: vec![pool_create::FormatDiskReport {
                 label: "data-0".into(),
                 guid: Guid([0x01; 16]),
@@ -2892,6 +2900,7 @@ mod tests {
                 role: MemberRole::Data,
                 usable_bytes: 16 << 20,
                 meta_bytes: 1 << 20,
+                intent_bytes: 0,
             }],
             parity_cover: 16 << 20,
             regions_to_sync: 256,
@@ -3290,7 +3299,7 @@ mod tests {
         let adopt_d = dir.path().join("adopt_d0.img");
         let adopt_p = dir.path().join("adopt_p0.img");
         make_gpt_disk(&adopt_d, 16 << 20, "adopt_d0");
-        make_disk(&adopt_p, 20 << 20);
+        make_disk(&adopt_p, 28 << 20);
         let orig_p1_uuid = find_member_gpt_layout(&adopt_d)
             .unwrap()
             .unwrap()
@@ -3434,8 +3443,8 @@ mod tests {
         let d0 = dir.path().join("d0.img");
         let p0 = dir.path().join("p0.img");
         let d_existing = dir.path().join("d_existing.img");
-        make_disk(&d0, 12 << 20);
-        make_disk(&p0, 16 << 20);
+        make_disk(&d0, 20 << 20);
+        make_disk(&p0, 24 << 20);
         make_disk(&d_existing, 12 << 20);
         make_gpt_disk(&d_existing, 12 << 20, "existing-data");
         // Stamp XFS inside GPT partition 1 (1 MiB offset).

@@ -5,7 +5,7 @@ use anyhow::Result;
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
 use ferraid_core::meta::{
-    ArrayMeta, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PoolGuid,
+    ArrayMeta, ConfigPlacement, Guid, MemberMeta, MemberRole, MemberState, MetaPartUuid, PoolGuid,
 };
 
 use super::backing_store::BackingStore;
@@ -18,6 +18,7 @@ use crate::disk::host_config::{CONFIG_IMG_FILENAME, resolve_host_config_dir};
 use crate::disk::identity_bind::{
     self, BindResult, CandidateDevice, bind_array_members, is_disallowed_gpt_type_for_role,
 };
+use crate::disk::intent_resolve::resolve_same_disk_intent_slice;
 use crate::disk::probe::{ProbedConfigSlice, ProbedDisk};
 use crate::disk::select::{
     PoolLocality, PoolSelectError, SelectPoolOptions, SelectedPool, classify_pool_locality,
@@ -32,6 +33,9 @@ pub struct InspectedPool {
     pub locality: PoolLocality,
     pub host_config_dir: PathBuf,
     pub present_members: BTreeMap<Guid, PathBuf>,
+    /// Byte length of each present parity member's same-disk GPT Partition 3
+    /// write-intent slice (keyed by payload `part_uuid`), when present.
+    pub present_intent_lens: BTreeMap<Guid, u64>,
 }
 
 pub(super) struct Phase1Snapshot {
@@ -138,9 +142,9 @@ pub(super) fn phase1_inspect_pool(opts: &OpenPoolOptions) -> Result<Phase1Snapsh
 
 /// Collect all active (`Ok`, `Clearing`, or `Syncing`) members in `meta` absent
 /// from `selected`, checking payload bindings, standard-block-device
-/// `/dev/disk/by-partuuid` fallback for `!has_config` members (when
-/// `scan.includes_sys_block()`), and — when `allow_p2_only` is true — matching
-/// on-disk Partition 2 config slices.
+/// `/dev/disk/by-partuuid` lookup strictly under [`ConfigPlacement::Host`]
+/// (when `scan.includes_sys_block()`), and — when `allow_p2_only` is true —
+/// matching on-disk Partition 2 config slices.
 pub fn find_missing_active_members_in_selected(
     selected: &SelectedPool,
     meta: &ArrayMeta,
@@ -153,7 +157,7 @@ pub fn find_missing_active_members_in_selected(
         .flat_map(ProbedDisk::to_bind_candidates)
         .collect();
     let bind_res = bind_array_members(meta, &all_cands);
-    let include_sys_block = scan.includes_sys_block();
+    let allow_leaf = scan.includes_sys_block() && meta.config_placement == ConfigPlacement::Host;
     let present_meta_uuids: BTreeSet<MetaPartUuid> = if allow_p2_only {
         selected
             .disk_config_slices
@@ -167,10 +171,7 @@ pub fn find_missing_active_members_in_selected(
     let mut present_guids = BTreeSet::new();
     for m in &meta.members {
         let bound = bind_res.binding_for(m.part_uuid.as_guid()).is_some();
-        let leaf = !bound
-            && include_sys_block
-            && !m.has_config()
-            && resolve_partition_leaf_for_member(m).is_some();
+        let leaf = !bound && allow_leaf && resolve_partition_leaf_for_member(m).is_some();
         let p2 = allow_p2_only
             && m.meta_part_uuid
                 .is_some_and(|mpu| present_meta_uuids.contains(&mpu));
@@ -183,6 +184,8 @@ pub fn find_missing_active_members_in_selected(
 
 /// Pure lockless lookup of a kernel partition leaf matching `m.part_uuid` under
 /// `/dev/disk/by-partuuid`, verifying GPT type compatibility for `m.role()`.
+///
+/// Only called for [`ConfigPlacement::Host`] pools.
 pub(crate) fn resolve_partition_leaf_for_member(
     m: &MemberMeta,
 ) -> Option<(PathBuf, DeviceKey, u64)> {
@@ -202,33 +205,14 @@ pub(crate) fn resolve_partition_leaf_for_member(
     Some((canon, key, id.len_bytes))
 }
 
-/// Reject standalone kernel metadata partition leaves for active config slices
-/// (shared between `inspect_pool_readonly` and `open_pool_locked`).
-pub(super) fn reject_standalone_meta_partition_leaf(
-    disks: &[ProbedDisk],
-    rep: &ProbedConfigSlice,
-) -> Result<()> {
-    if disks.iter().any(|d| d.key == rep.key && d.is_partition) {
-        return Err(AssembleError::InvalidMemberBacking {
-            detail: format!(
-                "standalone metadata partition leaf {} is unsupported; use whole disks or --host-only-config",
-                rep.path.display()
-            ),
-        }
-        .into());
-    }
-    Ok(())
-}
-
 /// Strictly lockless read-only pool inspection (zero `flock`, zero `O_EXCL`,
 /// zero host `config.img` creation).
 ///
-/// Mirrors `allow_foreign`, `allow_bind_errors`, standalone metadata partition
-/// rejection, standard-block-device partition-leaf lookup for `!has_config`
-/// members (when `opts.scan.includes_sys_block()`), and P2-only member presence
-/// under `allow_missing_payloads`. Member-size (`usable_bytes <= slice_len`/
-/// `dev_len`) and partition-leaf `intent_part_uuid().is_none()` checks are
-/// deferred to Phase 2.
+/// Mirrors `allow_foreign`, `allow_bind_errors`, standard-block-device
+/// partition-leaf lookup strictly under [`ConfigPlacement::Host`] (when
+/// `opts.scan.includes_sys_block()`), and P2-only member presence under
+/// `allow_missing_payloads`. Member-size (`usable_bytes <= slice_len`/
+/// `dev_len`) checks are deferred to Phase 2.
 pub fn inspect_pool_readonly(opts: &OpenPoolOptions) -> Result<InspectedPool> {
     let snap = phase1_inspect_pool(opts)?;
     finish_inspect_pool(snap, opts)
@@ -250,7 +234,6 @@ pub(super) fn finish_inspect_pool(
         if let Some(mpu) = rep.part_uuid
             && ok_member_meta_uuids.contains(&mpu)
         {
-            reject_standalone_meta_partition_leaf(&snap.selected.disks, rep)?;
             ok_reps_by_meta.insert(mpu, rep);
         }
     }
@@ -263,8 +246,10 @@ pub(super) fn finish_inspect_pool(
         .into());
     }
 
-    let include_sys_block = opts.scan.includes_sys_block();
+    let allow_leaf =
+        opts.scan.includes_sys_block() && snap.meta.config_placement == ConfigPlacement::Host;
     let mut present_members = BTreeMap::new();
+    let mut present_intent_lens = BTreeMap::new();
     for m in snap
         .meta
         .members_of(MemberRole::Data)
@@ -272,10 +257,18 @@ pub(super) fn finish_inspect_pool(
     {
         if let Some(binding) = snap.bind_res.binding_for(m.part_uuid.as_guid()) {
             present_members.insert(m.part_uuid.as_guid(), binding.candidate.path.clone());
-        } else if include_sys_block
-            && !m.has_config()
-            && let Some((canon, _, _)) = resolve_partition_leaf_for_member(m)
-        {
+            if let Some(intent_uuid) = m.intent_part_uuid()
+                && let Some(disk) = snap.selected.disks.iter().find(|d| {
+                    d.slices
+                        .iter()
+                        .any(|s| s.part_uuid == Some(m.part_uuid.as_guid()))
+                })
+                && let Ok(Some(slice)) =
+                    resolve_same_disk_intent_slice(&m.label(), intent_uuid, disk)
+            {
+                present_intent_lens.insert(m.part_uuid.as_guid(), slice.len);
+            }
+        } else if allow_leaf && let Some((canon, _, _)) = resolve_partition_leaf_for_member(m) {
             present_members.insert(m.part_uuid.as_guid(), canon);
         } else if opts.allow_missing_payloads
             && let Some(r) = m
@@ -292,6 +285,7 @@ pub(super) fn finish_inspect_pool(
         locality: snap.locality,
         host_config_dir: snap.host_dir,
         present_members,
+        present_intent_lens,
     })
 }
 

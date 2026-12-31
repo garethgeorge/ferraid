@@ -107,6 +107,16 @@ fn plan_rebind(
             member.part_uuid
         );
 
+        if backing.is_partition() {
+            ferraid_datapath::disk::planner::ensure_partition_leaf_allowed(
+                new_path,
+                &member.label(),
+                view.meta.config_placement,
+                view.meta.config_placement.has_disk_config(),
+                view.meta.intent_placement().has_disk_intent(),
+            )?;
+        }
+
         let inspected = inspect_backing(new_path, backing)?;
         let target_role = match member.role() {
             MemberRole::Data => TargetRole::DataAdd,

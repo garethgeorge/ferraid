@@ -36,8 +36,8 @@ use ferraid_core::format::config_page::{SlotInspectStatus, inspect_config_device
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::align_down;
 use ferraid_core::meta::{
-    ConfigPlacement, Guid, IntentPartUuid, MemberMeta, MemberRole, MemberRoleSpec, MemberState,
-    MetaPartUuid, PayloadPartUuid, PoolGuid,
+    ConfigPlacement, Guid, IntentPartUuid, IntentPlacement, MemberMeta, MemberRole, MemberRoleSpec,
+    MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
 };
 use ferraid_proto::status::{JobHandle, JobOutcome, JobTerminalState, LiveJobSnapshot};
 use ferraid_proto::telemetry::IoClass;
@@ -50,13 +50,10 @@ use super::jobs::{
 };
 use super::{CoordState, Dev};
 use crate::disk::checkpoints::checkpoints_path;
-use crate::disk::device::{ExclusiveBacking, ReadWrite, open_exclusive_backing};
+use crate::disk::device::{ReadWrite, open_exclusive_backing};
 use crate::disk::fs_atomic::{CreatedPathsGuard, remove_file_synced};
 use crate::disk::host_config::pool_intent_path;
-use crate::disk::intent_resolve::{
-    ResolvedIntentTarget, SpareIntentResolution, resolve_on_held_spare_or_partuuid,
-    verify_intent_header_owner,
-};
+use crate::disk::intent_resolve::{resolve_on_held_spare, verify_intent_header_owner};
 use crate::disk::member_format::{
     PreparedSpareLayout, SparePrepSpec, ensure_external_intent_file, intent_params_with_epoch,
     prepare_spare_disk,
@@ -180,6 +177,7 @@ pub(crate) struct ReplaceJob {
     target_intent_part_uuid: Option<IntentPartUuid>,
     resuming: bool,
     config_placement: ConfigPlacement,
+    intent_placement: IntentPlacement,
     array_name: String,
     required_len: u64,
     checkpoints_file: PathBuf,
@@ -230,6 +228,7 @@ impl ReplaceJob {
             target_intent_part_uuid: params.target_intent_part_uuid,
             resuming: params.resuming,
             config_placement: doc.config_placement,
+            intent_placement: doc.intent_placement(),
             array_name: doc.array_name.into_string(),
             required_len,
             checkpoints_file,
@@ -329,6 +328,7 @@ impl ReplaceJob {
         dev: &UringDev,
         member_iparams: &IntentParams,
         spare_part_uuid: PayloadPartUuid,
+        same_disk_intent: Option<(IntentPartUuid, u64, u64, bool)>,
     ) -> Result<
         (
             IntentLog<Dev>,
@@ -340,45 +340,18 @@ impl ReplaceJob {
         ),
         String,
     > {
-        let desired_uuid = if self.resuming {
-            self.target_intent_part_uuid
-        } else if self.self_replace {
-            self.old_member.intent_part_uuid()
-        } else {
-            None
-        };
-
-        if let Some(desired_uuid) = desired_uuid {
-            let spare_file = dev
-                .try_clone_file()
-                .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
-            let spare_lbs = u64::from(dev.io_align()).max(512);
-            let spare_len = dev.len_bytes();
-            let array_guid = self.state.boot.array_guid;
-            let member_label = self.disk.clone();
-            enum FoundPart {
-                SameSpareSlice {
-                    off: u64,
-                    len: u64,
-                },
-                ExternalDev {
-                    backing: ExclusiveBacking<ReadWrite>,
-                    loc: IntentLocation,
-                },
-            }
-            let probe = self
-                .state
-                .run_offload(move || -> Result<Option<FoundPart>, String> {
-                    let resolved = resolve_on_held_spare_or_partuuid(
-                        &member_label,
-                        desired_uuid,
-                        &spare_file,
-                        spare_len,
-                        spare_lbs,
-                    )
-                    .map_err(|e| format!("{e:#}"))?;
-                    match resolved {
-                        Some(SpareIntentResolution::SameSpareSlice { off, len }) => {
+        let req_intent_len = member_iparams.device_len_required();
+        let resolved_same_disk = match same_disk_intent {
+            Some((intent_uuid, off, len, check_owner)) => {
+                if check_owner {
+                    let spare_file = dev
+                        .try_clone_file()
+                        .map_err(|e| format!("clone spare fd for intent verify: {e:#}"))?;
+                    let spare_lbs = u64::from(dev.io_align()).max(512);
+                    let array_guid = self.state.boot.array_guid;
+                    let member_label = self.disk.clone();
+                    self.state
+                        .run_offload(move || {
                             verify_intent_header_owner(
                                 &spare_file,
                                 spare_lbs,
@@ -388,53 +361,93 @@ impl ReplaceJob {
                                 spare_part_uuid,
                                 &member_label,
                             )
+                            .map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .map_err(|e| format!("offload dedicated intent verify failed: {e}"))??;
+                }
+                Some((intent_uuid, off, len))
+            }
+            None => {
+                let desired_uuid = if self.resuming {
+                    self.target_intent_part_uuid
+                } else if self.self_replace {
+                    self.old_member.intent_part_uuid()
+                } else {
+                    None
+                };
+                if let Some(desired_uuid) = desired_uuid {
+                    let spare_file = dev
+                        .try_clone_file()
+                        .map_err(|e| format!("clone spare fd for intent lookup: {e:#}"))?;
+                    let spare_lbs = u64::from(dev.io_align()).max(512);
+                    let spare_len = dev.len_bytes();
+                    let array_guid = self.state.boot.array_guid;
+                    let member_label = self.disk.clone();
+                    let found = self
+                        .state
+                        .run_offload(move || -> Result<(u64, u64), String> {
+                            let slice = resolve_on_held_spare(
+                                &member_label,
+                                desired_uuid,
+                                &spare_file,
+                                spare_len,
+                                spare_lbs,
+                            )
                             .map_err(|e| format!("{e:#}"))?;
-                            Ok(Some(FoundPart::SameSpareSlice { off, len }))
-                        }
-                        Some(SpareIntentResolution::ExternalPath(target)) => {
-                            let (backing, loc) = claim_external_intent_target(
-                                &target,
+                            verify_intent_header_owner(
+                                &spare_file,
+                                spare_lbs,
+                                slice.off,
+                                slice.len,
                                 array_guid,
                                 spare_part_uuid,
                                 &member_label,
-                            )?;
-                            Ok(Some(FoundPart::ExternalDev { backing, loc }))
-                        }
-                        None => Ok(None),
-                    }
-                })
-                .await
-                .map_err(|e| format!("offload dedicated intent probe failed: {e}"))??;
+                            )
+                            .map_err(|e| format!("{e:#}"))?;
+                            Ok((slice.off, slice.len))
+                        })
+                        .await
+                        .map_err(|e| format!("offload dedicated intent probe failed: {e}"))??;
+                    Some((desired_uuid, found.0, found.1))
+                } else if self.intent_placement == IntentPlacement::OnDisk {
+                    return Err(format!(
+                        "parity member '{}' requires an on-disk dedicated intent partition on the \
+                         replacement spare disk (dedicated intent partitions must reside on the same \
+                         physical disk as the parity member)",
+                        self.disk
+                    ));
+                } else {
+                    None
+                }
+            }
+        };
 
-            if let Some(found) = probe {
-                let (idev, base, len, loc) = match found {
-                    FoundPart::SameSpareSlice { off, len } => {
-                        (dev.clone(), off, len, IntentLocation::OnDisk)
-                    }
-                    FoundPart::ExternalDev { backing, loc } => {
-                        let len = backing.len_bytes();
-                        let d = UringDev::from_exclusive(backing, self.state.reactor.clone());
-                        (d, 0, len, loc)
-                    }
-                };
-                let log = self
-                    .open_or_format_intent(
-                        idev,
-                        base,
-                        len,
-                        "parity intent partition",
-                        member_iparams,
-                    )
-                    .await?;
-                return Ok((
-                    log,
-                    Some(desired_uuid),
-                    loc,
-                    None,
-                    false,
-                    CreatedPathsGuard::new(),
+        if let Some((intent_uuid, off, len)) = resolved_same_disk {
+            if len < req_intent_len {
+                return Err(format!(
+                    "parity member '{}' dedicated intent partition ({len} bytes) is smaller than \
+                     required ({req_intent_len} bytes)",
+                    self.disk
                 ));
             }
+            let log = self
+                .open_or_format_intent(
+                    dev.clone(),
+                    off,
+                    len,
+                    "parity intent partition",
+                    member_iparams,
+                )
+                .await?;
+            return Ok((
+                log,
+                Some(intent_uuid),
+                IntentLocation::OnDisk,
+                None,
+                false,
+                CreatedPathsGuard::new(),
+            ));
         }
 
         let intent_path = pool_intent_path(
@@ -442,7 +455,6 @@ impl ReplaceJob {
             &self.state.boot.array_guid.to_hex(),
             &spare_part_uuid.to_hex(),
         );
-        let req_intent_len = member_iparams.device_len_required();
         let intent_path_bg = intent_path.clone();
 
         let (backing, intent_created, intent_guard) = self
@@ -522,24 +534,47 @@ impl ReplaceJob {
         } else {
             self.config_placement.has_disk_config()
         };
-        let (expected_payload_uuid, expected_meta_uuid) = if self.resuming {
-            (self.expected_payload_uuid, self.expected_meta_uuid)
+        let has_disk_intent = self.intent_placement.has_disk_intent();
+        let (expected_payload_uuid, expected_meta_uuid, expected_intent_uuid) = if self.resuming {
+            (
+                self.expected_payload_uuid,
+                self.expected_meta_uuid,
+                if self.role == MemberRole::Parity && has_disk_intent {
+                    self.target_intent_part_uuid
+                } else {
+                    None
+                },
+            )
         } else if self.self_replace {
             (
                 Some(self.old_member.part_uuid),
                 self.old_member.meta_part_uuid,
+                if self.role == MemberRole::Parity && has_disk_intent {
+                    self.old_member.intent_part_uuid()
+                } else {
+                    None
+                },
             )
         } else {
-            (None, None)
+            (None, None, None)
+        };
+        let required_intent_len = if self.role == MemberRole::Parity && has_disk_intent {
+            self.member_iparams(Guid::ZERO).device_len_required()
+        } else {
+            0
         };
         let spec = SparePrepSpec {
             role: self.role,
             required_len: self.required_len,
+            required_intent_len,
+            config_placement: self.config_placement,
             has_config,
+            has_disk_intent,
             self_replace: self.self_replace,
             resuming: self.resuming,
             expected_payload_uuid,
             expected_meta_uuid,
+            expected_intent_uuid,
             array_name: self.array_name.clone(),
         };
         let (target, layout) = self
@@ -553,39 +588,47 @@ impl ReplaceJob {
 
         let dev = UringDev::from_exclusive(target.into_backing(), self.state.reactor.clone());
 
-        let (part_uuid, meta_part_uuid, payload_start, payload_len, fanout_meta) = match layout {
-            PreparedSpareLayout::WholeDisk {
-                reused_existing,
-                part_uuid,
-                meta_part_uuid,
-                payload_start,
-                payload_len,
-                meta_range,
-            } => {
-                let fanout_meta = if let Some((meta_start, meta_len)) = meta_range {
-                    let meta_dev = dev
-                        .slice(meta_start, meta_len)
-                        .map_err(|e| format!("member metadata slice: {e}"))?;
-                    if reused_existing {
-                        self.check_foreign_config_on(&meta_dev).await?;
-                    }
-                    Some(meta_dev)
-                } else {
-                    None
-                };
-                (
+        let (part_uuid, meta_part_uuid, payload_start, payload_len, fanout_meta, same_disk_intent) =
+            match layout {
+                PreparedSpareLayout::WholeDisk {
+                    reused_existing,
                     part_uuid,
                     meta_part_uuid,
+                    intent_part_uuid,
                     payload_start,
                     payload_len,
-                    fanout_meta,
-                )
-            }
-            PreparedSpareLayout::PartitionNode {
-                part_uuid,
-                payload_len,
-            } => (part_uuid, None, 0, payload_len, None),
-        };
+                    meta_range,
+                    intent_range,
+                } => {
+                    let fanout_meta = if let Some((meta_start, meta_len)) = meta_range {
+                        let meta_dev = dev
+                            .slice(meta_start, meta_len)
+                            .map_err(|e| format!("member metadata slice: {e}"))?;
+                        if reused_existing {
+                            self.check_foreign_config_on(&meta_dev).await?;
+                        }
+                        Some(meta_dev)
+                    } else {
+                        None
+                    };
+                    let same_disk_intent = match (intent_part_uuid, intent_range) {
+                        (Some(iu), Some((off, len))) => Some((iu, off, len, reused_existing)),
+                        _ => None,
+                    };
+                    (
+                        part_uuid,
+                        meta_part_uuid,
+                        payload_start,
+                        payload_len,
+                        fanout_meta,
+                        same_disk_intent,
+                    )
+                }
+                PreparedSpareLayout::PartitionNode {
+                    part_uuid,
+                    payload_len,
+                } => (part_uuid, None, 0, payload_len, None, None),
+            };
         let member_dev = self.metered_payload(&dev, payload_start, self.required_len)?;
         let mut prepared = PreparedSpare {
             dev,
@@ -604,7 +647,12 @@ impl ReplaceJob {
             DiskRef::Parity(_) => {
                 let member_iparams = self.member_iparams(prepared.new_part_uuid.as_guid());
                 let (log, intent_uuid, intent_loc, intent_path, intent_created, guard) = self
-                    .prepare_parity_intent(&prepared.dev, &member_iparams, prepared.new_part_uuid)
+                    .prepare_parity_intent(
+                        &prepared.dev,
+                        &member_iparams,
+                        prepared.new_part_uuid,
+                        same_disk_intent,
+                    )
                     .await?;
                 prepared.new_intent_part_uuid = intent_uuid;
                 prepared.intent_location = intent_loc;
@@ -685,11 +733,9 @@ impl ReplaceJob {
             .remove_replica(self.old_member.part_uuid);
 
         if let DiskRef::Parity(j) = self.dref {
-            self.state.core.set_parity_intent_location(
-                j as usize,
-                prepared.intent_location,
-                self.state.boot.external_intent_policy,
-            );
+            self.state
+                .core
+                .set_parity_intent_location(j as usize, prepared.intent_location);
         }
 
         self.state
@@ -1161,36 +1207,6 @@ impl ReplaceJob {
         state.finish_job(job_slot, completed);
         state.maybe_start_next_pending_boot_job();
     }
-}
-
-pub(super) fn claim_external_intent_target(
-    target: &ResolvedIntentTarget,
-    array_guid: Guid,
-    spare_part_uuid: PayloadPartUuid,
-    member_label: &str,
-) -> Result<(ExclusiveBacking<ReadWrite>, IntentLocation), String> {
-    let backing = open_exclusive_backing::<ReadWrite>(&target.path)
-        .map_err(|e| format!("open {}: {e:#}", target.path.display()))?;
-    if backing.key() != target.key {
-        return Err(format!(
-            "intent partition {} device identity changed before claim \
-             (expected {}, opened {})",
-            target.path.display(),
-            target.key,
-            backing.key()
-        ));
-    }
-    verify_intent_header_owner(
-        backing.as_file(),
-        u64::from(backing.logical_bs()),
-        0,
-        backing.len_bytes(),
-        array_guid,
-        spare_part_uuid,
-        member_label,
-    )
-    .map_err(|e| format!("{e:#}"))?;
-    Ok((backing, target.location))
 }
 
 async fn cleanup_rebuild_artifacts(
@@ -1713,6 +1729,7 @@ mod tests {
                         lock.as_backing_ref(),
                         MemberRole::Data,
                         false,
+                        false,
                         "matpool",
                     )
                     .unwrap();
@@ -1732,6 +1749,7 @@ mod tests {
                     p_lock.as_backing_ref(),
                     MemberRole::Parity,
                     has_p_cfg,
+                    false,
                     "matpool",
                 )
                 .unwrap();
@@ -1968,6 +1986,7 @@ mod tests {
                                 lock.as_backing_ref(),
                                 MemberRole::Parity,
                                 has_p_cfg,
+                                false,
                                 "matpool",
                             )
                             .unwrap();
@@ -2351,7 +2370,7 @@ mod tests {
             let job = make_job(false);
             let dev = spare_uring.clone();
             async move {
-                job.prepare_parity_intent(&dev, &bad_iparams, fresh_pu)
+                job.prepare_parity_intent(&dev, &bad_iparams, fresh_pu, None)
                     .await
                     .map(|_| ())
             }
@@ -2387,7 +2406,7 @@ mod tests {
             let job = make_job(false);
             let dev = spare_uring.clone();
             async move {
-                job.prepare_parity_intent(&dev, &good_iparams, existing_pu)
+                job.prepare_parity_intent(&dev, &good_iparams, existing_pu, None)
                     .await
                     .map(|_| ())
             }
@@ -2414,7 +2433,7 @@ mod tests {
             let job = make_job(false);
             let dev = spare_uring.clone();
             async move {
-                job.prepare_parity_intent(&dev, &bad_existing_iparams, existing_pu)
+                job.prepare_parity_intent(&dev, &bad_existing_iparams, existing_pu, None)
                     .await
                     .map(|_| ())
             }
@@ -2590,7 +2609,7 @@ mod tests {
                 let job = make_resuming_job();
                 let dev = spare_uring.clone();
                 let ip = good_iparams.clone();
-                async move { job.prepare_parity_intent(&dev, &ip, spare_pu).await }
+                async move { job.prepare_parity_intent(&dev, &ip, spare_pu, None).await }
             })
             .unwrap();
         assert_eq!(got_uuid, Some(intent_uuid));
@@ -2615,9 +2634,10 @@ mod tests {
         smol::block_on(ferraid_core::intent::IntentLog::create(slice, foreign_ip)).unwrap();
         let foreign_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
             let job = make_resuming_job();
-            let dev = spare_uring;
+            let dev = spare_uring.clone();
+            let ip = good_iparams.clone();
             async move {
-                job.prepare_parity_intent(&dev, &good_iparams, spare_pu)
+                job.prepare_parity_intent(&dev, &ip, spare_pu, None)
                     .await
                     .map(|_| ())
             }
@@ -2626,6 +2646,66 @@ mod tests {
         assert!(
             foreign_err.contains("is owned by parity member"),
             "unexpected foreign intent owner error: {foreign_err}"
+        );
+
+        // 3. A matching FERRAID_INTENT_TYPE_GUID partition on a *different* physical disk
+        //    is rejected during replace — dedicated intent MUST reside on the spare itself.
+        let cross_disk_uuid = IntentPartUuid::try_from(generate_guid().unwrap()).unwrap();
+        let other_disk = fx._dir.path().join("other_intent_disk.img");
+        make_sparse(&other_disk, dev_len);
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&other_disk)
+                .unwrap();
+            write_gpt_layout(
+                &f,
+                dev_len,
+                lbs,
+                generate_gpt_uuid().unwrap(),
+                &[GptPartition {
+                    part_num: 1,
+                    type_guid: FERRAID_INTENT_TYPE_GUID_BYTES,
+                    part_uuid: guid_to_gpt_bytes(cross_disk_uuid.as_guid()),
+                    first_lba: (1 << 20) / lbs,
+                    last_lba: (2 << 20) / lbs - 1,
+                    attributes: 0,
+                    name: "ferraid-intent-other".into(),
+                }],
+            )
+            .unwrap();
+            f.sync_all().unwrap();
+        }
+        let cross_disk_job = ReplaceJob::new(
+            Rc::clone(&state),
+            ReplaceParams {
+                disk: "parity-0".into(),
+                resolved,
+                spare_path_buf: spare_path.clone(),
+                self_replace: false,
+                start_bytes: 0,
+                recompute_regions: Vec::new(),
+                expected_payload_uuid: Some(spare_pu),
+                expected_meta_uuid: None,
+                target_intent_part_uuid: Some(cross_disk_uuid),
+                resuming: true,
+            },
+        )
+        .unwrap();
+        let cross_err = drive_local(&exe, &reactor, &channel, &mut doorbell_buf, {
+            let dev = spare_uring;
+            async move {
+                cross_disk_job
+                    .prepare_parity_intent(&dev, &good_iparams, spare_pu, None)
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .unwrap_err();
+        assert!(
+            cross_err.contains("same physical disk"),
+            "expected same-physical-disk refusal for cross-disk intent, got: {cross_err}"
         );
 
         reactor.cancel_and_drain();
@@ -2737,6 +2817,7 @@ mod tests {
                 b.as_backing_ref(),
                 MemberRole::Parity,
                 has_c,
+                false,
                 "reppool",
             )
             .unwrap();
@@ -3570,79 +3651,6 @@ mod tests {
         );
         state.jobs.sync_parity.abort();
         reactor.cancel_and_drain();
-    }
-
-    #[test]
-    fn claim_external_intent_target_verifies_identity_and_owner() {
-        use crate::disk::device::DeviceKey;
-        use crate::disk::intent_resolve::ResolvedIntentTarget;
-
-        let dir = tempdir();
-        let intent_path = dir.path().join("ext_intent.img");
-        let array_guid = generate_guid().unwrap();
-        let spare_pu = PayloadPartUuid::try_from(generate_guid().unwrap()).unwrap();
-        let wrong_guid = generate_guid().unwrap();
-
-        let params = intent_params_with_epoch(
-            *array_guid.as_bytes(),
-            *spare_pu.as_bytes(),
-            64 << 10,
-            1 << 20,
-            0,
-        );
-        format_host_intent_file(&intent_path, &params).unwrap();
-
-        let real_key = {
-            let b = open_exclusive_backing::<ReadWrite>(&intent_path).unwrap();
-            b.key()
-        };
-
-        // 1. Happy path: matching DeviceKey and matching header owner succeeds.
-        let good_target = ResolvedIntentTarget {
-            path: intent_path.clone(),
-            key: real_key,
-            slice_off: 0,
-            slice_len: None,
-            location: IntentLocation::External,
-            is_block: false,
-            dev_num: (0, 0),
-            parent_dev_num: None,
-        };
-        let (claimed, loc) =
-            claim_external_intent_target(&good_target, array_guid, spare_pu, "parity-0").unwrap();
-        assert_eq!(loc, IntentLocation::External);
-        assert_eq!(claimed.key(), real_key);
-        drop(claimed);
-
-        // 2. Device identity drift (`backing.key() != target.key`) is refused.
-        let drifted_key = match real_key {
-            DeviceKey::File(dev, ino) => DeviceKey::File(dev.wrapping_add(1), ino.wrapping_add(1)),
-            DeviceKey::Block(maj, min) => {
-                DeviceKey::Block(maj.wrapping_add(1), min.wrapping_add(1))
-            }
-        };
-        let drifted_target = ResolvedIntentTarget {
-            key: drifted_key,
-            ..good_target.clone()
-        };
-        let drift_err =
-            claim_external_intent_target(&drifted_target, array_guid, spare_pu, "parity-0")
-                .err()
-                .expect("drifted device key must fail");
-        assert!(
-            drift_err.contains("device identity changed before claim"),
-            "unexpected drift error: {drift_err}"
-        );
-
-        // 3. Header owner mismatch is refused.
-        let owner_err =
-            claim_external_intent_target(&good_target, wrong_guid, spare_pu, "parity-0")
-                .err()
-                .expect("mismatched array_guid must fail");
-        assert!(
-            !owner_err.is_empty(),
-            "owner mismatch must return a descriptive error"
-        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::task::{Context, Waker};
 
 use arbitrary::Unstructured;
-use ferraid_core::array::{DiskHealth, ExternalIntentErrorPolicy};
+use ferraid_core::array::DiskHealth;
 use ferraid_core::blockdev::AlignedBuf;
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
 use ferraid_core::disk_ref::DiskRef;
@@ -526,7 +526,7 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                         p.clone(),
                         i.clone(),
                         init_mode,
-                        SimIntentMode::External(ExternalIntentErrorPolicy::DegradeIntent),
+                        SimIntentMode::External,
                     )
                 } else {
                     ParitySlotSpec::healthy(p.clone(), i.clone(), init_mode)

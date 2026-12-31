@@ -26,8 +26,8 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use ferraid_core::array::{
-    ArrayCore, ArrayError, ArrayStats, DiskHealth, ExternalIntentErrorPolicy, IntentLocation,
-    OpKind, ParityMemberInit, VERIFY_MISMATCH_SAMPLE_CAP,
+    ArrayCore, ArrayError, ArrayStats, DiskHealth, IntentLocation, OpKind, ParityMemberInit,
+    VERIFY_MISMATCH_SAMPLE_CAP,
 };
 use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
 use ferraid_core::checkpoints::{
@@ -37,7 +37,7 @@ use ferraid_core::checkpoints::{
 use ferraid_core::disk::{DevErrorClass, DiskMetrics, IntentMeteredDev, IoOpKind};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::PAGE_SIZE;
-use ferraid_core::intent::{IntentError, IntentLog, IntentParams, device_len_required};
+use ferraid_core::intent::{IntentLog, IntentParams, device_len_required};
 use ferraid_core::layout::ArrayLayout;
 use ferraid_core::meta::MemberRole;
 use ferraid_core::meta::MemberState;
@@ -610,27 +610,9 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
     let mut ex = SimExecutor::from_seed(seed);
     let mut rng = substream(seed, "external-telemetry");
 
-    for &(policy, fault_op, expected_op) in &[
-        (
-            ExternalIntentErrorPolicy::DegradeIntent,
-            DevOp::Write,
-            IoOpKind::IntentWrite,
-        ),
-        (
-            ExternalIntentErrorPolicy::DegradeIntent,
-            DevOp::Flush,
-            IoOpKind::IntentFlush,
-        ),
-        (
-            ExternalIntentErrorPolicy::FailClosed,
-            DevOp::Write,
-            IoOpKind::IntentWrite,
-        ),
-        (
-            ExternalIntentErrorPolicy::FailClosed,
-            DevOp::Flush,
-            IoOpKind::IntentFlush,
-        ),
+    for &(fault_op, expected_op) in &[
+        (DevOp::Write, IoOpKind::IntentWrite),
+        (DevOp::Flush, IoOpKind::IntentFlush),
     ] {
         let layout = ArrayLayout::new(REGION, 2, 1).unwrap();
         let d0 = SimDev::new(disk_len, substream(seed, "oa-d0"));
@@ -645,27 +627,14 @@ fn external_intent_eio_bumps_intent_errors_and_latches_degraded_without_failing_
             .unwrap()
         };
         let core = open_sim_core(layout, vec![d0, d1], vec![p0], vec![log]).unwrap();
-        core.set_parity_intent_location(0, IntentLocation::External, policy);
+        core.set_parity_intent_location(0, IntentLocation::External);
 
         intent_dev.set_fault_all(fault_op, FaultAction::ErrIo { transient: false });
 
         let wbuf = make_buf(4096, &mut rng);
         let c = core.clone();
-        let res = drive(&mut ex, async move { c.write(0, 0, &wbuf).await });
-        match policy {
-            ExternalIntentErrorPolicy::DegradeIntent => {
-                res.expect("DegradeIntent must keep serving guest writes");
-            }
-            ExternalIntentErrorPolicy::FailClosed => {
-                assert!(
-                    matches!(
-                        res,
-                        Err(ArrayError::Intent(IntentError::Dev(e))) if e.is_fatal()
-                    ),
-                    "FailClosed must reject clean-region write with fatal IntentError::Dev: {res:?}"
-                );
-            }
-        }
+        drive(&mut ex, async move { c.write(0, 0, &wbuf).await })
+            .expect("External intent fatal EIO must keep serving guest writes");
 
         // Parity disk MUST stay Healthy with write_errors == 0 and failed == 0,
         // while intent_errors >= 1, last_error.op == expected_op, and intent_degraded == true!

@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use ferraid_core::config_store::{ConfigMirror, DecodedConfigPage, ReplicaId, read_best};
 use ferraid_core::file_dev::FileDev;
-use ferraid_core::meta::{ArrayMeta, Guid, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid};
+use ferraid_core::meta::{
+    ArrayMeta, ConfigPlacement, Guid, MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid,
+};
 
 use super::backing_store::BackingStore;
-use super::phase1::{
-    check_pool_locality, reject_standalone_meta_partition_leaf, resolve_partition_leaf_for_member,
-};
+use super::phase1::{check_pool_locality, resolve_partition_leaf_for_member};
 use super::{AssembleError, OpenPoolOptions, collect_missing_active_members};
 use crate::disk::device::{AccessMode, DeviceKey};
 use crate::disk::fs_atomic::CreatedPathsGuard;
@@ -321,7 +321,8 @@ fn resolve_active_recovery_members(
         .flat_map(ProbedDisk::to_bind_candidates)
         .collect();
     let bind_res = bind_array_members(accepted_meta, &all_cands);
-    let include_sys_block = opts.scan.includes_sys_block();
+    let allow_leaf =
+        opts.scan.includes_sys_block() && accepted_meta.config_placement == ConfigPlacement::Host;
 
     let mut required = Vec::new();
     let mut present_guids: BTreeSet<Guid> = BTreeSet::new();
@@ -333,12 +334,11 @@ fn resolve_active_recovery_members(
             && let Some(mpu) = m.meta_part_uuid
         {
             if let Some(slice) = find_probed_slice_by_meta_uuid(selected, mpu)? {
-                reject_standalone_meta_partition_leaf(&selected.disks, slice)?;
                 required.push((mpu, slice.clone()));
                 present_guids.insert(m.part_uuid.as_guid());
             }
         } else if bind_res.binding_for(m.part_uuid.as_guid()).is_some()
-            || (include_sys_block && resolve_partition_leaf_for_member(m).is_some())
+            || (allow_leaf && resolve_partition_leaf_for_member(m).is_some())
         {
             present_guids.insert(m.part_uuid.as_guid());
         }
@@ -416,7 +416,6 @@ fn collect_recovery_replicas(
             }
             .into());
         }
-        reject_standalone_meta_partition_leaf(&selected.disks, rep)?;
         let slice = ro_store.slice_file_dev(
             rep.key,
             &rep.path,
