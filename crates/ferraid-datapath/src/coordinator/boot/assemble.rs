@@ -491,6 +491,15 @@ pub(in crate::coordinator) fn assemble_core(
     let core: Rc<Core> = ArrayCore::new(layout, io_align, data_inits, parity_inits)
         .context("array assembly failed")?;
     core.set_read_only(opts.read_only);
+    let scratch_budget = crate::io::mem_budget::coord_scratch_budget_bytes(
+        crate::io::mem_budget::effective_ram_bytes(),
+        assembly.data.len() + assembly.parity.len(),
+    );
+    core.set_scratch_max_bytes(scratch_budget);
+    log::debug!(
+        "coordinator ScratchPool budget set to {} MiB",
+        scratch_budget / (1024 * 1024)
+    );
 
     for (j, loc) in locations.into_iter().enumerate() {
         if let Some(loc) = loc {

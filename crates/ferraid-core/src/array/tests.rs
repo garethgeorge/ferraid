@@ -3101,10 +3101,10 @@ fn clear_idle_batches_per_bitmap_page_and_preserves_eligibility_on_partial_trans
 #[test]
 fn scratch_pool_scales_with_member_count() {
     let (small, _) = make_array(2, 1);
-    assert_eq!(small.scratch.borrow().max_held(), 64);
+    assert_eq!(small.scratch.borrow().max_bytes(), 3 * 32 * 1024 * 1024);
 
     let (wide, _) = make_array(20, 2);
-    assert_eq!(wide.scratch.borrow().max_held(), (20 + 2) * 4);
+    assert_eq!(wide.scratch.borrow().max_bytes(), 512 * 1024 * 1024);
 }
 
 #[test]

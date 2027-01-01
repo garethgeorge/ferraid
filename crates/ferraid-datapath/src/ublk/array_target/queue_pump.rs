@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ferraid_core::blockdev::{PooledBuf, ScratchPool};
@@ -20,6 +20,7 @@ use libublk::io::{UblkDev, UblkQueue};
 use libublk::uring_async::ublk_submit_sqe_async;
 
 use crate::coordinator::{CoordHandle, CoordMsg, IoReply, QueueBridge, VdevOp};
+use crate::io::mem_budget::{effective_ram_bytes, vdev_scratch_budget_bytes};
 use crate::io::metered_dev::AtomicIoClassHist;
 use crate::ublk::{
     PreparedUblkTarget, UblkCtrlMode, UblkIoHandler, UblkSpawnSpec, basic_ublk_params_for_io_align,
@@ -108,6 +109,10 @@ impl Future for TagReply<'_> {
     }
 }
 
+/// Cadence for trimming unused low-watermark buffers from each active vdev's
+/// `ScratchPool` while traffic is running.
+const VD_SCRATCH_TRIM_INTERVAL: Duration = Duration::from_secs(10);
+
 struct VdQueueHandler {
     vdev: usize,
     read_only: bool,
@@ -115,6 +120,7 @@ struct VdQueueHandler {
     bridge: Arc<QueueBridge>,
     router: Rc<ReplyRouter>,
     pool: Rc<RefCell<ScratchPool>>,
+    last_trim: Cell<Instant>,
     guest_telemetry: Arc<AtomicIoClassHist>,
 }
 
@@ -184,8 +190,23 @@ impl UblkIoHandler for VdQueueHandler {
             .detach();
     }
 
+    fn on_idle(&self) {
+        let freed = self.pool.borrow_mut().clear();
+        if freed > 0 {
+            log::trace!(
+                "vdev {} ScratchPool cleared {} KiB on idle",
+                self.vdev,
+                freed / 1024
+            );
+        }
+    }
+
     async fn handle_io(&self, q: &UblkQueue<'_>, tag: u16, io_buf: &mut [u8]) -> i32 {
         let t0 = Instant::now();
+        if t0.duration_since(self.last_trim.get()) >= VD_SCRATCH_TRIM_INTERVAL {
+            self.last_trim.set(t0);
+            self.pool.borrow_mut().trim_surplus();
+        }
         let (op, off, bytes) = decode_ublk_iod(q.get_iod(tag));
 
         let vop = match build_vdev_op_for_ublk(
@@ -316,13 +337,19 @@ fn vd_queue_fn(
     guest_telemetry: Arc<AtomicIoClassHist>,
 ) {
     let depth = dev.dev_info.queue_depth as usize;
+    let pool_budget = vdev_scratch_budget_bytes(
+        effective_ram_bytes(),
+        depth,
+        dev.dev_info.max_io_buf_bytes as usize,
+    );
     let handler = Rc::new(VdQueueHandler {
         vdev,
         read_only,
         coord,
         bridge,
         router: ReplyRouter::new(depth),
-        pool: Rc::new(RefCell::new(ScratchPool::new(depth))),
+        pool: Rc::new(RefCell::new(ScratchPool::with_max_bytes(pool_budget))),
+        last_trim: Cell::new(Instant::now()),
         guest_telemetry,
     });
     run_ublk_queue(qid, dev, "vd_io_task", handler);

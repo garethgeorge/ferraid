@@ -1687,7 +1687,7 @@ fn ublk_late_attach_middle_slot_withheld_numeric_sort_recovery_and_stop_race() {
 
 #[test]
 fn build_vdev_op_for_ublk_validates_ro_pump_failure_bounds_and_opcodes() {
-    let pool = Rc::new(RefCell::new(ScratchPool::new(4)));
+    let pool = Rc::new(RefCell::new(ScratchPool::with_max_bytes(64 * 1024)));
     let mut io_buf = vec![0xABu8; 4096];
     io_buf[0] = 0x12;
     io_buf[4095] = 0x34;

@@ -680,7 +680,8 @@ impl<D: BlockDev> ArrayCore<D> {
             .unwrap_or(0)
             .max(min_regions);
 
-        let scratch_cap = ((data.len() + parity.len()) * 4).max(64);
+        let default_scratch_bytes = ((data.len() + parity.len()).max(1) * 32 * 1024 * 1024)
+            .clamp(16 * 1024 * 1024, 512 * 1024 * 1024);
 
         Ok(Rc::new(Self {
             layout,
@@ -703,12 +704,29 @@ impl<D: BlockDev> ArrayCore<D> {
             retired_stats: Cell::new(ArrayStats::default()),
             health_gen,
             intent_degraded_gen,
-            // Scale retained scratch buffers with `(N + P)` (min 64) so
-            // concurrent RMW writes and wide degraded reads/writes avoid
-            // `alloc_zeroed`/`dealloc` churn; beyond that, `get()` falls back
-            // to plain allocation.
-            scratch: RefCell::new(ScratchPool::new(scratch_cap)),
+            // Default retained scratch budget scales with `(N + P)` (16..512 MiB);
+            // the Linux daemon overrides this via `set_scratch_max_bytes` using
+            // effective host/cgroup RAM.
+            scratch: RefCell::new(ScratchPool::with_max_bytes(default_scratch_bytes)),
         }))
+    }
+
+    /// Update the retained byte budget of the core's [`ScratchPool`],
+    /// immediately evicting from coldest buckets if current retention exceeds
+    /// `max_bytes`.
+    pub fn set_scratch_max_bytes(&self, max_bytes: usize) {
+        self.scratch.borrow_mut().set_max_bytes(max_bytes);
+    }
+
+    /// Decay unused low-watermark buffers in the core's [`ScratchPool`].
+    /// Returns bytes freed.
+    pub fn trim_scratch(&self) -> usize {
+        self.scratch.borrow_mut().trim_surplus()
+    }
+
+    /// Current bytes retained in the core's [`ScratchPool`].
+    pub fn scratch_retained_bytes(&self) -> usize {
+        self.scratch.borrow().retained_bytes()
     }
 
     pub fn layout(&self) -> &ArrayLayout {

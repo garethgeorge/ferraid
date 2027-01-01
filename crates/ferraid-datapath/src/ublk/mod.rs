@@ -100,6 +100,9 @@ pub(crate) trait UblkIoHandler: 'static {
     /// `exe` alongside the per-tag IO workers.
     fn spawn_aux<'dev>(&self, _exe: &smol::LocalExecutor<'dev>) {}
 
+    /// Called once when the underlying `UblkQueue` transitions into idle state.
+    fn on_idle(&self) {}
+
     /// Execute one ublk IO request and return the ublk completion status
     /// (bytes transferred or negative errno).
     async fn handle_io(&self, q: &UblkQueue<'_>, tag: u16, io_buf: &mut [u8]) -> i32;
@@ -150,7 +153,16 @@ pub(crate) fn run_ublk_queue<H: UblkIoHandler>(
     handler.spawn_aux(&exe);
 
     smol::block_on(exe_rc.run(async move {
-        let run_ops = || while exe.try_tick() {};
+        let was_idle = std::cell::Cell::new(false);
+        let run_ops = || {
+            while exe.try_tick() {}
+            let is_idle = q_rc.is_idle();
+            if is_idle && !was_idle.replace(true) {
+                handler.on_idle();
+            } else if !is_idle {
+                was_idle.set(false);
+            }
+        };
         let done = || f_vec.iter().all(|task| task.is_finished());
 
         if let Err(e) = libublk::wait_and_handle_io_events(&q_rc, Some(20), run_ops, done).await {

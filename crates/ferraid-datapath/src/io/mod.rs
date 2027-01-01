@@ -1,3 +1,4 @@
+pub(crate) mod mem_budget;
 pub mod metered_dev;
 pub mod uring_dev;
 

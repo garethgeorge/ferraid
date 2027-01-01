@@ -72,6 +72,8 @@ type Core = ArrayCore<Dev>;
 
 /// Dwell before an idle dirty region is durably cleared.
 const DWELL_MS: u64 = 10_000;
+/// Cadence for trimming unused low-watermark buffers in `ArrayCore::scratch`.
+const SCRATCH_TRIM_INTERVAL_MS: u64 = 10_000;
 /// Fixed storage-only housekeeping cadence (failure reconciliation, idle intent
 /// clearing, and [`CoreSnapshot`] refresh).
 const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(1);
@@ -298,6 +300,7 @@ pub(crate) struct CoordState {
     pending_clear_data: RefCell<Vec<boot::ClearTargetPlan>>,
     pending_sync_parity: RefCell<Vec<boot::SyncParityTargetPlan>>,
     pub(super) last_sweep: RefCell<Option<LastSweepSummary>>,
+    last_scratch_trim_ms: Cell<u64>,
 }
 
 struct CoordCommitHooks<'a>(&'a CoordState);
@@ -429,6 +432,7 @@ impl CoordState {
             pending_clear_data: RefCell::new(Vec::new()),
             pending_sync_parity: RefCell::new(Vec::new()),
             last_sweep: RefCell::new(boot.last_sweep),
+            last_scratch_trim_ms: Cell::new(0),
         });
         let plans = BootStartupPlans {
             info: boot.info,
@@ -831,6 +835,18 @@ impl CoordState {
                         state.publish_snapshot();
                     }
                 });
+            }
+        }
+
+        if now_ms.saturating_sub(self.last_scratch_trim_ms.get()) >= SCRATCH_TRIM_INTERVAL_MS {
+            self.last_scratch_trim_ms.set(now_ms);
+            let freed = self.core.trim_scratch();
+            if freed > 0 {
+                log::trace!(
+                    "coordinator ScratchPool trimmed {} KiB (retained {} KiB)",
+                    freed / 1024,
+                    self.core.scratch_retained_bytes() / 1024
+                );
             }
         }
 

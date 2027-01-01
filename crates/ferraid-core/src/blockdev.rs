@@ -227,14 +227,38 @@ impl BufPool {
     }
 }
 
-/// Free-list of VARIABLE-length [`AlignedBuf`]s for a single thread's IO
-/// path (the coordinator in production, the SimExecutor in tests). Unlike
-/// `BufPool` (uniform pages), scratch requests vary with guest IO size:
-/// internal `get(len)` reuses any pooled buffer whose capacity fits (its visible
-/// length reset to `len`), else allocates fresh, and `put` returns a buffer,
-/// dropping it when the pool is full so worst-case held memory stays
-/// bounded at `max_held` buffers of the largest sizes seen. All callers check
-/// out buffers via [`ScratchPool::take_pooled`].
+/// Minimum `ScratchPool` power-of-two bucket shift (`4 KiB == BLOCK_ALIGN`).
+const MIN_SCRATCH_BUCKET_SHIFT: u32 = 12;
+/// Maximum `ScratchPool` power-of-two bucket shift (`1 MiB`).
+const MAX_SCRATCH_BUCKET_SHIFT: u32 = 20;
+const MAX_SCRATCH_BUCKET_BYTES: usize = 1 << MAX_SCRATCH_BUCKET_SHIFT;
+const NUM_SCRATCH_BUCKETS: usize =
+    (MAX_SCRATCH_BUCKET_SHIFT - MIN_SCRATCH_BUCKET_SHIFT + 1) as usize;
+
+const _: () = assert!(BLOCK_ALIGN == 1 << MIN_SCRATCH_BUCKET_SHIFT);
+
+#[derive(Default)]
+struct ScratchBucket {
+    free: Vec<AlignedBuf>,
+    min_free: usize,
+    last_use_seq: u64,
+}
+
+/// Power-of-two size-bucketed free-list of VARIABLE-length [`AlignedBuf`]s for
+/// a single thread's IO path (the coordinator in production, the SimExecutor in
+/// tests).
+///
+/// Requests up to `1 MiB` map in O(1) to one of 9 buckets (`4 KiB ..= 1 MiB`),
+/// rounding allocated capacity up to the bucket power-of-two so larger
+/// follow-on requests in the same size class reuse existing allocations without
+/// small requests stealing large buffers. Requests above `1 MiB` (or returned
+/// buffers with non-bucket capacities) allocate/drop directly.
+///
+/// Retained memory is bounded by a byte budget (`max_bytes`): on overflow,
+/// returning a buffer evicts from the least-recently-used *other* non-empty
+/// bucket before dropping the incoming buffer. Between bursts, callers
+/// periodically invoke [`Self::trim_surplus`] to decay each bucket's unused
+/// low-watermark (`min_free`) and [`Self::clear`] on queue idle.
 ///
 /// Contents of a reused buffer are UNDEFINED (not re-zeroed): every consumer
 /// must fully overwrite it — a full `read_at`, `read_zero_extended` (which
@@ -242,35 +266,148 @@ impl BufPool {
 /// codec paths overwrite the whole output shard). Do not hand one to a
 /// partial writer.
 pub struct ScratchPool {
-    free: Vec<AlignedBuf>,
-    max_held: usize,
+    buckets: [ScratchBucket; NUM_SCRATCH_BUCKETS],
+    retained_bytes: usize,
+    max_bytes: usize,
+    use_seq: u64,
 }
 
 impl ScratchPool {
-    pub fn new(max_held: usize) -> Self {
+    /// Construct a bucketed pool retaining at most `max_bytes` across all
+    /// cached free buffers.
+    pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
-            free: Vec::new(),
-            max_held,
+            buckets: std::array::from_fn(|_| ScratchBucket::default()),
+            retained_bytes: 0,
+            max_bytes,
+            use_seq: 0,
         }
     }
 
-    /// Take a buffer with `len() == len` (contents undefined). Reuses the
-    /// first pooled buffer whose capacity fits; the pool stays small
-    /// (`max_held`), so the linear scan is cheap.
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Update the retained byte budget, immediately evicting from the
+    /// least-recently-used non-empty buckets if current retention exceeds
+    /// `max_bytes`.
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.retained_bytes > self.max_bytes {
+            if !self.evict_lru_bucket(None) {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn bucket_for_len(len: usize) -> Option<(usize, usize)> {
+        if len > MAX_SCRATCH_BUCKET_BYTES {
+            return None;
+        }
+        let cap = len.max(BLOCK_ALIGN).next_power_of_two();
+        let idx = (cap.trailing_zeros() - MIN_SCRATCH_BUCKET_SHIFT) as usize;
+        Some((idx, cap))
+    }
+
+    #[inline]
+    fn bucket_for_cap(cap: usize) -> Option<usize> {
+        if !(BLOCK_ALIGN..=MAX_SCRATCH_BUCKET_BYTES).contains(&cap) || !cap.is_power_of_two() {
+            return None;
+        }
+        Some((cap.trailing_zeros() - MIN_SCRATCH_BUCKET_SHIFT) as usize)
+    }
+
+    fn evict_lru_bucket(&mut self, exclude: Option<usize>) -> bool {
+        let victim = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| Some(*i) != exclude && !b.free.is_empty())
+            .min_by_key(|(_, b)| b.last_use_seq)
+            .map(|(i, _)| i);
+        let Some(victim_idx) = victim else {
+            return false;
+        };
+        let vb = &mut self.buckets[victim_idx];
+        let evicted = vb.free.pop().expect("victim bucket non-empty");
+        vb.min_free = vb.min_free.min(vb.free.len());
+        self.retained_bytes -= evicted.capacity();
+        true
+    }
+
+    /// Take a buffer with `len() == len` (contents undefined).
     fn get(&mut self, len: usize) -> AlignedBuf {
-        if let Some(pos) = self.free.iter().position(|b| b.capacity() >= len) {
-            let mut buf = self.free.swap_remove(pos);
+        let Some((idx, cap)) = Self::bucket_for_len(len) else {
+            return AlignedBuf::new(len);
+        };
+        self.use_seq = self.use_seq.wrapping_add(1);
+        let b = &mut self.buckets[idx];
+        b.last_use_seq = self.use_seq;
+        if let Some(mut buf) = b.free.pop() {
+            b.min_free = b.min_free.min(b.free.len());
+            self.retained_bytes -= cap;
             buf.set_len(len);
             return buf;
         }
-        AlignedBuf::new(len)
+        b.min_free = 0;
+        let mut buf = AlignedBuf::new(cap);
+        buf.set_len(len);
+        buf
     }
 
-    /// Return a buffer to the pool (dropped if the pool is full).
+    /// Return a buffer to its power-of-two bucket, evicting from the coldest
+    /// other bucket on byte-budget overflow (or dropping `buf` if none exists).
     fn put(&mut self, buf: AlignedBuf) {
-        if self.free.len() < self.max_held {
-            self.free.push(buf);
+        let cap = buf.capacity();
+        let Some(idx) = Self::bucket_for_cap(cap) else {
+            return;
+        };
+        if cap > self.max_bytes {
+            return;
         }
+        while self.retained_bytes.saturating_add(cap) > self.max_bytes {
+            if !self.evict_lru_bucket(Some(idx)) {
+                return;
+            }
+        }
+        self.buckets[idx].free.push(buf);
+        self.retained_bytes += cap;
+    }
+
+    /// Decay half (`ceil(min_free / 2)`) of each bucket's untouched
+    /// low-watermark since the last trim, then reset each watermark to the
+    /// bucket's current free count. Returns bytes freed.
+    pub fn trim_surplus(&mut self) -> usize {
+        let mut freed = 0usize;
+        for (i, b) in self.buckets.iter_mut().enumerate() {
+            if b.min_free > 0 {
+                let cap = 1usize << (MIN_SCRATCH_BUCKET_SHIFT + i as u32);
+                let evict = b.min_free.div_ceil(2).min(b.free.len());
+                let new_len = b.free.len() - evict;
+                b.free.truncate(new_len);
+                let bytes = evict * cap;
+                self.retained_bytes -= bytes;
+                freed += bytes;
+            }
+            b.min_free = b.free.len();
+        }
+        freed
+    }
+
+    /// Drop every cached buffer across all buckets. Returns bytes freed.
+    pub fn clear(&mut self) -> usize {
+        let freed = self.retained_bytes;
+        for b in &mut self.buckets {
+            b.free.clear();
+            b.min_free = 0;
+        }
+        self.retained_bytes = 0;
+        freed
     }
 
     /// Check out an RAII [`PooledBuf`] with `len() == len` (contents undefined)
@@ -283,12 +420,7 @@ impl ScratchPool {
 
     #[cfg(test)]
     pub(crate) fn free_len(&self) -> usize {
-        self.free.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn max_held(&self) -> usize {
-        self.max_held
+        self.buckets.iter().map(|b| b.free.len()).sum()
     }
 }
 
@@ -421,7 +553,7 @@ mod tests {
 
     #[test]
     fn pooled_buf_returns_on_drop_and_reuses_allocation() {
-        let pool = RefCell::new(ScratchPool::new(4));
+        let pool = RefCell::new(ScratchPool::with_max_bytes(64 * 1024));
 
         // Simulate an early `?` error exit while holding a checked-out buffer.
         let mut first_ptr = std::ptr::null();
@@ -431,68 +563,202 @@ mod tests {
             assert_eq!(buf.capacity(), 8192);
             buf.as_mut_slice()[0] = 0x5A;
             first_ptr = buf.as_ptr();
-            assert_eq!(pool.borrow().free.len(), 0);
+            assert_eq!(pool.borrow().free_len(), 0);
             Err("boom")
         };
         assert_eq!(early_err(), Err("boom"));
         assert_eq!(
-            pool.borrow().free.len(),
+            pool.borrow().free_len(),
             1,
             "buffer must return to pool on early error drop"
         );
+        assert_eq!(pool.borrow().retained_bytes(), 8192);
 
-        // Next checkout of a smaller/equal size reuses the exact same backing allocation.
+        // Next checkout in the same 8 KiB size class reuses the exact allocation.
         {
-            let reused = ScratchPool::take_pooled(&pool, 4096);
+            let reused = ScratchPool::take_pooled(&pool, 5000);
             assert_eq!(reused.as_ptr(), first_ptr);
-            assert_eq!(reused.len(), 4096);
+            assert_eq!(reused.len(), 5000);
             assert_eq!(reused.capacity(), 8192);
-            assert_eq!(pool.borrow().free.len(), 0);
+            assert_eq!(pool.borrow().free_len(), 0);
+            assert_eq!(pool.borrow().retained_bytes(), 0);
         }
-        assert_eq!(pool.borrow().free.len(), 1);
+        assert_eq!(pool.borrow().free_len(), 1);
+        assert_eq!(pool.borrow().retained_bytes(), 8192);
     }
 
     #[test]
     fn pooled_buf_into_inner_detaches_without_returning() {
-        let pool = RefCell::new(ScratchPool::new(4));
+        let pool = RefCell::new(ScratchPool::with_max_bytes(64 * 1024));
         let raw = {
             let mut pooled = ScratchPool::take_pooled(&pool, 4096);
             pooled.as_mut_slice()[7] = 0xCC;
             pooled.into_inner()
         };
-        assert_eq!(pool.borrow().free.len(), 0);
+        assert_eq!(pool.borrow().free_len(), 0);
         assert_eq!(raw.len(), 4096);
         assert_eq!(raw.as_slice()[7], 0xCC);
         drop(raw);
-        assert_eq!(pool.borrow().free.len(), 0);
+        assert_eq!(pool.borrow().free_len(), 0);
     }
 
     #[test]
     fn pooled_buf_from_buf_recycles_detached_buffer() {
-        let pool = RefCell::new(ScratchPool::new(4));
+        let pool = RefCell::new(ScratchPool::with_max_bytes(64 * 1024));
         let raw = ScratchPool::take_pooled(&pool, 8192).into_inner();
         let ptr = raw.as_ptr();
-        assert_eq!(pool.borrow().free.len(), 0);
+        assert_eq!(pool.borrow().free_len(), 0);
 
         {
             let wrapped = PooledBuf::from_buf(&pool, raw);
             assert_eq!(wrapped.as_ptr(), ptr);
             assert_eq!(wrapped.len(), 8192);
         }
-        assert_eq!(pool.borrow().free.len(), 1);
-        let reused = ScratchPool::take_pooled(&pool, 4096);
+        assert_eq!(pool.borrow().free_len(), 1);
+        let reused = ScratchPool::take_pooled(&pool, 5000);
         assert_eq!(reused.as_ptr(), ptr);
     }
 
     #[test]
-    fn pooled_buf_drop_respects_max_held_cap() {
-        let pool = RefCell::new(ScratchPool::new(1));
+    fn pooled_buf_drop_respects_max_bytes_cap() {
+        let pool = RefCell::new(ScratchPool::with_max_bytes(4096));
         {
             let _a = ScratchPool::take_pooled(&pool, 4096);
             let _b = ScratchPool::take_pooled(&pool, 4096);
-            assert_eq!(pool.borrow().free.len(), 0);
+            assert_eq!(pool.borrow().free_len(), 0);
         }
-        assert_eq!(pool.borrow().free.len(), 1);
+        assert_eq!(pool.borrow().free_len(), 1);
+        assert_eq!(pool.borrow().retained_bytes(), 4096);
+    }
+
+    #[test]
+    fn scratch_pool_size_class_isolation_and_pow2_rounding() {
+        let pool = RefCell::new(ScratchPool::with_max_bytes(4 * 1024 * 1024));
+        let big_ptr = {
+            let b = ScratchPool::take_pooled(&pool, 512 * 1024);
+            assert_eq!(b.capacity(), 512 * 1024);
+            b.as_ptr()
+        };
+        // A 4 KiB request must NOT steal the cached 512 KiB buffer.
+        {
+            let small = ScratchPool::take_pooled(&pool, 4096);
+            assert_ne!(small.as_ptr(), big_ptr);
+            assert_eq!(small.capacity(), 4096);
+        }
+        // A 12 KiB request rounds capacity up to 16 KiB and is reused by 16 KiB.
+        let rounded_ptr = {
+            let b = ScratchPool::take_pooled(&pool, 12 * 1024);
+            assert_eq!(b.len(), 12 * 1024);
+            assert_eq!(b.capacity(), 16 * 1024);
+            b.as_ptr()
+        };
+        {
+            let exact = ScratchPool::take_pooled(&pool, 16 * 1024);
+            assert_eq!(exact.as_ptr(), rounded_ptr);
+            assert_eq!(exact.len(), 16 * 1024);
+        }
+        let retained_before = pool.borrow().retained_bytes();
+        // Requests above 1 MiB and non-power-of-two external buffers bypass the pool.
+        {
+            let huge = ScratchPool::take_pooled(&pool, 2 * 1024 * 1024);
+            assert_eq!(huge.len(), 2 * 1024 * 1024);
+        }
+        {
+            let non_pow2 = AlignedBuf::new(12 * 1024);
+            assert_eq!(non_pow2.capacity(), 12 * 1024);
+            let _wrapped = PooledBuf::from_buf(&pool, non_pow2);
+        }
+        assert_eq!(pool.borrow().retained_bytes(), retained_before);
+    }
+
+    #[test]
+    fn scratch_pool_evicts_coldest_bucket_on_byte_cap() {
+        let pool = RefCell::new(ScratchPool::with_max_bytes(1024 * 1024));
+        // Fill the 512 KiB bucket to the 1 MiB cap (2 buffers).
+        {
+            let _a = ScratchPool::take_pooled(&pool, 512 * 1024);
+            let _b = ScratchPool::take_pooled(&pool, 512 * 1024);
+        }
+        assert_eq!(pool.borrow().free_len(), 2);
+        assert_eq!(pool.borrow().retained_bytes(), 1024 * 1024);
+
+        // Switching to hot 4 KiB buffers evicts one cold 512 KiB buffer instead
+        // of dropping the incoming hot 4 KiB buffer.
+        let hot_ptr = {
+            let h = ScratchPool::take_pooled(&pool, 4096);
+            h.as_ptr()
+        };
+        assert_eq!(pool.borrow().retained_bytes(), 512 * 1024 + 4096);
+        assert_eq!(pool.borrow().free_len(), 2);
+        let reused = ScratchPool::take_pooled(&pool, 4096);
+        assert_eq!(reused.as_ptr(), hot_ptr);
+    }
+
+    #[test]
+    fn scratch_pool_trim_surplus_decays_unused_buckets_and_preserves_hot_working_set() {
+        let pool = RefCell::new(ScratchPool::with_max_bytes(4 * 1024 * 1024));
+        // Burst 4 buffers in the 4 KiB bucket and 4 buffers in the 256 KiB bucket.
+        {
+            let _s: Vec<_> = (0..4)
+                .map(|_| ScratchPool::take_pooled(&pool, 4096))
+                .collect();
+            let _l: Vec<_> = (0..4)
+                .map(|_| ScratchPool::take_pooled(&pool, 256 * 1024))
+                .collect();
+        }
+        let initial_bytes = 4 * 4096 + 4 * 256 * 1024;
+        assert_eq!(pool.borrow().retained_bytes(), initial_bytes);
+
+        // First trim tick only records the watermark (min_free started at 0).
+        assert_eq!(pool.borrow_mut().trim_surplus(), 0);
+        assert_eq!(pool.borrow().retained_bytes(), initial_bytes);
+
+        // Keep 2 buffers hot in 4 KiB; leave all 4 buffers idle in 256 KiB.
+        {
+            let _hot: Vec<_> = (0..2)
+                .map(|_| ScratchPool::take_pooled(&pool, 4096))
+                .collect();
+        }
+        // Second trim evicts ceil(2/2)=1 from 4 KiB (keeps 3) and ceil(4/2)=2 from 256 KiB.
+        let freed = pool.borrow_mut().trim_surplus();
+        assert_eq!(freed, 4096 + 2 * 256 * 1024);
+        assert_eq!(pool.borrow().buckets[0].free.len(), 3);
+        assert_eq!(pool.borrow().buckets[6].free.len(), 2);
+
+        // Drive idle 256 KiB bucket all the way to 0 while keeping 2 hot 4 KiB buffers.
+        for _ in 0..4 {
+            let _hot: Vec<_> = (0..2)
+                .map(|_| ScratchPool::take_pooled(&pool, 4096))
+                .collect();
+            drop(_hot);
+            pool.borrow_mut().trim_surplus();
+        }
+        assert_eq!(pool.borrow().buckets[6].free.len(), 0);
+        assert!(pool.borrow().buckets[0].free.len() >= 2);
+
+        // `clear()` releases everything remaining.
+        let remaining_before_clear = pool.borrow().retained_bytes();
+        let cleared = pool.borrow_mut().clear();
+        assert_eq!(cleared, remaining_before_clear);
+        assert!(cleared > 0);
+        assert_eq!(pool.borrow().retained_bytes(), 0);
+        assert_eq!(pool.borrow().free_len(), 0);
+    }
+
+    #[test]
+    fn scratch_pool_set_max_bytes_evicts_excess_immediately() {
+        let pool = RefCell::new(ScratchPool::with_max_bytes(2 * 1024 * 1024));
+        {
+            let _a = ScratchPool::take_pooled(&pool, 256 * 1024);
+            let _b = ScratchPool::take_pooled(&pool, 256 * 1024);
+            let _c = ScratchPool::take_pooled(&pool, 4096);
+        }
+        assert_eq!(pool.borrow().retained_bytes(), 512 * 1024 + 4096);
+        pool.borrow_mut().set_max_bytes(256 * 1024 + 4096);
+        assert!(pool.borrow().retained_bytes() <= 256 * 1024 + 4096);
+        // The colder 256 KiB bucket should be evicted before the hotter 4 KiB bucket.
+        assert_eq!(pool.borrow().buckets[0].free.len(), 1);
+        assert_eq!(pool.borrow().buckets[6].free.len(), 1);
     }
 
     #[test]
@@ -521,7 +787,7 @@ mod tests {
         let dbg = format!("{buf:?}");
         assert!(dbg.contains("AlignedBuf") && dbg.contains("len: 8"));
 
-        let pool = RefCell::new(ScratchPool::new(2));
+        let pool = RefCell::new(ScratchPool::with_max_bytes(16 * 1024));
         let pooled = ScratchPool::take_pooled(&pool, 16);
         let pooled_dbg = format!("{pooled:?}");
         assert!(pooled_dbg.contains("PooledBuf") && pooled_dbg.contains("AlignedBuf"));

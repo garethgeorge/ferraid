@@ -3180,6 +3180,63 @@ fn housekeeping_sets_now_ticks_unconditionally_and_skips_noop_idle_clear() {
 }
 
 #[test]
+fn housekeeping_trims_scratch_pool_on_interval() {
+    let fx = create_gpt_fixture_sized("hk_scratch_trim", "hktrim", 20 << 20, 64 << 10);
+    let mut opts = StartOptions::for_pool("hktrim");
+    opts.host_config_dir = Some(fx.pools_dir.clone());
+    opts.scan = fx.scan();
+
+    let mut doorbell_buf = Box::new(0u64);
+    let reactor = UringReactor::new(64).unwrap();
+    let exe = Rc::new(smol::LocalExecutor::new());
+    let channel = Arc::new(DoorbellChannel::<CoordMsg>::new().unwrap());
+    let state = build_inprocess_coord_state(&opts, &reactor, &exe, &channel, &mut doorbell_buf);
+
+    let core = Rc::clone(&state.core);
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        core.recover().await
+    })
+    .unwrap();
+    let core = Rc::clone(&state.core);
+    drive_inprocess(&exe, &reactor, &channel, &mut doorbell_buf, async move {
+        let mut buf = AlignedBuf::new(4096);
+        buf.as_mut_slice().fill(0x33);
+        core.write(0, 0, &buf).await
+    })
+    .unwrap();
+    let initial = state.core.scratch_retained_bytes();
+    assert!(initial > 0, "write must populate ArrayCore::scratch");
+
+    // Before the first trim interval, retained bytes are untouched.
+    state.on_housekeeping_tick(SCRATCH_TRIM_INTERVAL_MS - 1);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(state.core.scratch_retained_bytes(), initial);
+
+    // First trim arms the low watermark without dropping newly burst buffers.
+    state.on_housekeeping_tick(SCRATCH_TRIM_INTERVAL_MS);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(state.core.scratch_retained_bytes(), initial);
+
+    // No trim occurs before the next full interval elapses.
+    state.on_housekeeping_tick(SCRATCH_TRIM_INTERVAL_MS + 1_000);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert_eq!(state.core.scratch_retained_bytes(), initial);
+
+    // Second trim decays unused surplus; subsequent trims drain idle pool to 0.
+    state.on_housekeeping_tick(SCRATCH_TRIM_INTERVAL_MS * 2);
+    drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    assert!(
+        state.core.scratch_retained_bytes() < initial,
+        "expected trim_scratch to reduce retained bytes below {initial}"
+    );
+    for tick in 3..=6 {
+        state.on_housekeeping_tick(SCRATCH_TRIM_INTERVAL_MS * tick);
+        drive_coord_quiescent(&state, &exe, &reactor, &channel, &mut doorbell_buf);
+    }
+    assert_eq!(state.core.scratch_retained_bytes(), 0);
+}
+
+#[test]
 fn boot_recovery_sets_now_ticks_populates_parity_cover_and_reports_byte_progress() {
     use ferraid_proto::status::LiveJobSnapshot;
 
@@ -3534,6 +3591,7 @@ fn ensure_member_failed_persisted_fails_with_replicas_and_proceeds_with_zero() {
                 pending_clear_data: RefCell::new(Vec::new()),
                 pending_sync_parity: RefCell::new(Vec::new()),
                 last_sweep: RefCell::new(None),
+                last_scratch_trim_ms: Cell::new(0),
             })
         };
 
