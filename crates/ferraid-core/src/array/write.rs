@@ -15,7 +15,7 @@ use std::ops::Range;
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
 use crate::disk::WritableParity;
 use crate::disk::data::HealthyData;
-use crate::parity::{MAX_DATA_DISKS, MAX_PARITY};
+use crate::parity::{MAX_DATA_DISKS, MAX_PARITY, Parities, UpdateRequest};
 use crate::sync::join::{join2, opt_future};
 
 use super::reconstruct::{ParityMask, ParityReadState};
@@ -256,31 +256,24 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Dev(DevError::Dead));
         }
 
-        // delta = old ⊕ new over the written range, computed IN PLACE:
-        // nothing reads old_data past this point, so it becomes the delta
-        // (one allocation and one full copy saved on every write).
-        let old = old_data.as_filled_mut().expect("data read succeeded");
-        crate::parity::xor_into(old.as_mut_slice(), data.as_slice());
-
-        // Fold the per-parity deltas directly into each leased writable
-        // parity's old parity buffer in place (`buf` becomes the new parity).
-        // `apply_delta` uses no scratch buffers and takes the SIMD XOR fast
-        // path automatically when `coeff == 1`.
-        {
-            let code = self.code.borrow();
-            let d_slot = disk.slot();
-            for (p_lease, buf) in active_parity.iter_mut().flatten() {
-                code.apply_delta(
-                    d_slot,
-                    p_lease.kind(),
-                    old.as_slice(),
-                    buf.as_filled_mut()
-                        .expect("parity read succeeded")
-                        .as_mut_slice(),
-                )?;
-            }
+        // Fold `old ^ new` directly into every leased writable parity buffer
+        // in one register-fused pass without mutating `old_data` (preserving
+        // it intact for cold rollback if a parity write fails transiently).
+        let old = old_data.as_filled().expect("data read succeeded");
+        let mut parity_targets: Parities<Option<&mut [u8]>> = Parities::default();
+        for (p_lease, buf) in active_parity.iter_mut().flatten() {
+            parity_targets[p_lease.kind()] = Some(
+                buf.as_filled_mut()
+                    .expect("parity read succeeded")
+                    .as_mut_slice(),
+            );
         }
-        let delta = old_data;
+        self.code.update(UpdateRequest {
+            slot: disk.slot(),
+            old: old.as_slice(),
+            new: data.as_slice(),
+            parity: parity_targets,
+        })?;
         // Stamp regions BEFORE issuing `data_lease.write` and again on every
         // exit path (via `_stamp_guard`, which drops BEFORE `_guard` releases
         // the stripe lock and strictly before `_write_gate`): guarantees
@@ -330,14 +323,14 @@ impl<D: BlockDev> ArrayCore<D> {
                 off,
                 data,
                 regions,
-                delta,
+                old_data,
                 active_parity,
                 batch.wrote,
                 e,
             ))
             .await;
         }
-        // `delta` and `active_parity` return to `self.scratch` automatically via `PooledBuf::drop`.
+        // `old_data` and `active_parity` return to `self.scratch` automatically via `PooledBuf::drop`.
 
         Ok(HealthyWriteOutcome::Committed)
     }
@@ -353,7 +346,7 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         data: &AlignedBuf,
         regions: Range<u64>,
-        mut orig_data: PooledBuf<'a>,
+        orig_data: PooledBuf<'a>,
         mut active_parity: [Option<(WritableParity<'a, D>, PooledBuf<'a>)>; MAX_PARITY],
         wrote: [bool; MAX_PARITY],
         err: DevError,
@@ -368,24 +361,23 @@ impl<D: BlockDev> ArrayCore<D> {
         // the held stripe lock, and pin `regions` in `parity_unsettled` so
         // `clear_idle` preserves dirty bits across crashes if rollback itself
         // hits a fault.
-        let orig = orig_data.as_filled_mut().expect("orig_data filled");
-        {
-            let code = self.code.borrow();
-            let d_slot = disk.slot();
-            for (k, slot) in active_parity.iter_mut().enumerate() {
-                if wrote[k]
-                    && let Some((p_lease, buf)) = slot
-                {
-                    let _ = code.apply_delta(
-                        d_slot,
-                        p_lease.kind(),
-                        orig.as_slice(),
-                        buf.as_filled_mut().expect("parity filled").as_mut_slice(),
-                    );
-                }
+        let orig = orig_data.as_filled().expect("orig_data filled");
+        let mut parity_targets: Parities<Option<&mut [u8]>> = Parities::default();
+        for (k, slot) in active_parity.iter_mut().enumerate() {
+            if wrote[k]
+                && let Some((p_lease, buf)) = slot
+            {
+                parity_targets[p_lease.kind()] =
+                    Some(buf.as_filled_mut().expect("parity filled").as_mut_slice());
             }
         }
-        crate::parity::xor_into(orig.as_mut_slice(), data.as_slice());
+        let res = self.code.update(UpdateRequest {
+            slot: disk.slot(),
+            old: data.as_slice(),
+            new: orig.as_slice(),
+            parity: parity_targets,
+        });
+        debug_assert_eq!(res, Ok(()));
 
         let (data_rb_res, parity_rb_res) = join2(
             opt_future(data_lease.is_valid().then(|| data_lease.write(off, orig))),
@@ -464,8 +456,8 @@ impl<D: BlockDev> ArrayCore<D> {
     ///   over `[off, off + len)` (zero parity reads), plugs `data` at `vdev`,
     ///   encodes parities, writes all writable parities.
     /// - `missing >= 2`: reads `N - missing` healthy data disks + `missing`
-    ///   healthy parities, reconstructs the old data shards via
-    ///   `reconstruct_subset`, plugs `data` at `vdev`, encodes parities,
+    ///   healthy parities, reconstructs the old data shards via `solve`, plugs
+    ///   `data` at `vdev`, encodes parities,
     ///   writes all writable parities (rolling back any written parities from
     ///   the preserved old codeword on transient partial parity write error).
     /// - Parity-first ordering for `Rebuilding` `vdev`: writes parities FIRST,

@@ -18,8 +18,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::LazyLock;
 
 use ferraid_parity::{
-    DataShard, DataSlot, ParityCode, ParityKind, ParityShard, ParityShardMut, Shard, ShardId,
-    ShardMut,
+    DataShard, DataSlot, Parities, ParityCode, ParityKind, ShardRole, SolveRequest, UpdateRequest,
+    VerifyRequest,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -193,6 +193,12 @@ fn build_isal_oracle() -> Option<PathBuf> {
     Some(bin)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum TestShardId {
+    Data(DataSlot),
+    Parity(ParityKind),
+}
+
 struct IsalOracle {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -276,37 +282,37 @@ impl IsalOracle {
         data_slots: &[DataSlot],
         parity_kinds: &[ParityKind],
         len: usize,
-        present: &[Shard<'_>],
-        missing_ids: &[ShardId],
+        present: &[(TestShardId, &[u8])],
+        missing_ids: &[TestShardId],
     ) -> Vec<Vec<u8>> {
         let mut req = Vec::with_capacity(32 + data_slots.len() + present.len() * (2 + len));
         req.push(OP_RECONSTRUCT);
         Self::write_topology(&mut req, data_slots, parity_kinds, len);
         req.push(u8::try_from(present.len()).expect("present len <= 258"));
-        for s in present {
-            match s.id {
-                ShardId::Data(slot) => {
+        for &(id, _) in present {
+            match id {
+                TestShardId::Data(slot) => {
                     req.push(TAG_DATA);
                     req.push(slot.get());
                 }
-                ShardId::Parity(kind) => {
+                TestShardId::Parity(kind) => {
                     req.push(TAG_PARITY);
                     req.push(u8::from(kind));
                 }
             }
         }
-        for s in present {
-            assert_eq!(s.bytes.len(), len);
-            req.extend_from_slice(s.bytes);
+        for &(_, bytes) in present {
+            assert_eq!(bytes.len(), len);
+            req.extend_from_slice(bytes);
         }
         req.push(u8::try_from(missing_ids.len()).expect("missing len <= 3"));
         for &id in missing_ids {
             match id {
-                ShardId::Data(slot) => {
+                TestShardId::Data(slot) => {
                     req.push(TAG_DATA);
                     req.push(slot.get());
                 }
-                ShardId::Parity(kind) => {
+                TestShardId::Parity(kind) => {
                     req.push(TAG_PARITY);
                     req.push(u8::from(kind));
                 }
@@ -401,18 +407,18 @@ fn pick_slots(n: usize, sparse: bool, rng: &mut StdRng) -> Vec<DataSlot> {
 }
 
 fn full_shard_data(
-    id: ShardId,
+    id: TestShardId,
     slots: &[DataSlot],
     data: &[Vec<u8>],
     kinds: &[ParityKind],
     parity: &[Vec<u8>],
 ) -> Vec<u8> {
     match id {
-        ShardId::Data(s) => {
+        TestShardId::Data(s) => {
             let idx = slots.iter().position(|&x| x == s).expect("slot present");
             data[idx].clone()
         }
-        ShardId::Parity(k) => {
+        TestShardId::Parity(k) => {
             let idx = kinds.iter().position(|&x| x == k).expect("kind present");
             parity[idx].clone()
         }
@@ -437,13 +443,14 @@ fn unraid_disk1_p_equals_q_and_disk2_differs() {
         let mut p1 = vec![DIRTY_BYTE; len];
         let mut q1 = vec![DIRTY_BYTE; len];
         code1
-            .encode(
-                &[DataShard::new(ds(0), &d0)],
-                &mut [
-                    ParityShardMut::new(ParityKind::P, &mut p1),
-                    ParityShardMut::new(ParityKind::Q, &mut q1),
-                ],
-            )
+            .solve(SolveRequest {
+                data: &mut [DataShard::new(ds(0), ShardRole::Input(&d0))],
+                parity: Parities {
+                    p: ShardRole::Output(&mut p1),
+                    q: ShardRole::Output(&mut q1),
+                    r: ShardRole::Absent,
+                },
+            })
             .unwrap();
         assert_eq!(p1, isal_1[0]);
         assert_eq!(q1, isal_1[1]);
@@ -459,13 +466,14 @@ fn unraid_disk1_p_equals_q_and_disk2_differs() {
         let mut p2 = vec![DIRTY_BYTE; len];
         let mut q2 = vec![DIRTY_BYTE; len];
         code2
-            .encode(
-                &[DataShard::new(ds(1), &d0)],
-                &mut [
-                    ParityShardMut::new(ParityKind::P, &mut p2),
-                    ParityShardMut::new(ParityKind::Q, &mut q2),
-                ],
-            )
+            .solve(SolveRequest {
+                data: &mut [DataShard::new(ds(1), ShardRole::Input(&d0))],
+                parity: Parities {
+                    p: ShardRole::Output(&mut p2),
+                    q: ShardRole::Output(&mut q2),
+                    r: ShardRole::Absent,
+                },
+            })
             .unwrap();
         assert_eq!(p2, isal_2[0]);
         assert_eq!(q2, isal_2[1]);
@@ -485,22 +493,22 @@ fn unraid_nonraid_28_slot_sparse_golden_check() {
         let isal_par = oracle.encode(&slots, &kinds, len, &data_refs);
 
         let code = ParityCode::with_slots(&slots, &kinds).unwrap();
-        let d_shards: Vec<DataShard<'_>> = slots
+        let mut d_shards: Vec<DataShard<ShardRole<'_>>> = slots
             .iter()
             .zip(data.iter())
-            .map(|(&s, b)| DataShard::new(s, b))
+            .map(|(&s, b)| DataShard::new(s, ShardRole::Input(b)))
             .collect();
         let mut p = vec![DIRTY_BYTE; len];
         let mut q = vec![DIRTY_BYTE; len];
         let mut r = vec![DIRTY_BYTE; len];
-        code.encode(
-            &d_shards,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p),
-                ParityShardMut::new(ParityKind::Q, &mut q),
-                ParityShardMut::new(ParityKind::R, &mut r),
-            ],
-        )
+        code.solve(SolveRequest {
+            data: &mut d_shards,
+            parity: Parities {
+                p: ShardRole::Output(&mut p),
+                q: ShardRole::Output(&mut q),
+                r: ShardRole::Output(&mut r),
+            },
+        })
         .unwrap();
 
         assert_eq!(p, isal_par[0]);
@@ -521,112 +529,232 @@ fn max_data_disks_255_matches_isal() {
 
         let isal_par = oracle.encode(&slots, &kinds, len, &data_refs);
 
-        let mut code = ParityCode::new(n, 3).unwrap();
-        let d_shards: Vec<DataShard<'_>> = slots
+        let code = ParityCode::new(n, 3).unwrap();
+        let mut d_shards: Vec<DataShard<ShardRole<'_>>> = slots
             .iter()
             .zip(data.iter())
-            .map(|(&s, b)| DataShard::new(s, b))
+            .map(|(&s, b)| DataShard::new(s, ShardRole::Input(b)))
             .collect();
         let mut p = vec![DIRTY_BYTE; len];
         let mut q = vec![DIRTY_BYTE; len];
         let mut r = vec![DIRTY_BYTE; len];
-        code.encode(
-            &d_shards,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p),
-                ParityShardMut::new(ParityKind::Q, &mut q),
-                ParityShardMut::new(ParityKind::R, &mut r),
-            ],
-        )
+        code.solve(SolveRequest {
+            data: &mut d_shards,
+            parity: Parities {
+                p: ShardRole::Output(&mut p),
+                q: ShardRole::Output(&mut q),
+                r: ShardRole::Output(&mut r),
+            },
+        })
         .unwrap();
         assert_eq!(p, isal_par[0]);
         assert_eq!(q, isal_par[1]);
         assert_eq!(r, isal_par[2]);
 
+        let v_shards: Vec<DataShard<Option<&[u8]>>> = slots
+            .iter()
+            .zip(data.iter())
+            .map(|(&s, b)| DataShard::new(s, Some(b.as_slice())))
+            .collect();
         let valid = code
-            .verify(
-                &d_shards,
-                &[
-                    ParityShard::new(ParityKind::P, &p),
-                    ParityShard::new(ParityKind::Q, &q),
-                    ParityShard::new(ParityKind::R, &r),
-                ],
-            )
+            .verify(VerifyRequest {
+                data: &v_shards,
+                parity: Parities {
+                    p: Some(&p),
+                    q: Some(&q),
+                    r: Some(&r),
+                },
+            })
             .unwrap();
         assert!(valid);
 
         // Case 1: Reconstruct {0, 127, 254}.
         let miss_1 = [
-            ShardId::Data(ds(0)),
-            ShardId::Data(ds(127)),
-            ShardId::Data(ds(254)),
+            TestShardId::Data(ds(0)),
+            TestShardId::Data(ds(127)),
+            TestShardId::Data(ds(254)),
         ];
-        let present_1: Vec<Shard<'_>> = slots
+        let present_1: Vec<(TestShardId, &[u8])> = slots
             .iter()
             .zip(data.iter())
-            .filter(|&(&s, _)| !miss_1.contains(&ShardId::Data(s)))
-            .map(|(&s, b)| Shard::data(s, b))
+            .filter(|&(&s, _)| !miss_1.contains(&TestShardId::Data(s)))
+            .map(|(&s, b)| (TestShardId::Data(s), b.as_slice()))
             .chain([
-                Shard::parity(ParityKind::P, &p),
-                Shard::parity(ParityKind::Q, &q),
-                Shard::parity(ParityKind::R, &r),
+                (TestShardId::Parity(ParityKind::P), p.as_slice()),
+                (TestShardId::Parity(ParityKind::Q), q.as_slice()),
+                (TestShardId::Parity(ParityKind::R), r.as_slice()),
             ])
             .collect();
         let isal_rec_1 = oracle.reconstruct(&slots, &kinds, len, &present_1, &miss_1);
-        let mut rec_1 = vec![vec![DIRTY_BYTE; len]; 3];
-        let (r0, rest) = rec_1.split_at_mut(1);
-        let (r1, r2) = rest.split_at_mut(1);
-        code.reconstruct(
-            &present_1,
-            &mut [
-                ShardMut::data(ds(0), &mut r0[0]),
-                ShardMut::data(ds(127), &mut r1[0]),
-                ShardMut::data(ds(254), &mut r2[0]),
-            ],
-        )
-        .unwrap();
-        assert_eq!(r0[0], data[0]);
-        assert_eq!(r1[0], data[127]);
-        assert_eq!(r2[0], data[254]);
-        assert_eq!(r0[0], isal_rec_1[0]);
-        assert_eq!(r1[0], isal_rec_1[1]);
-        assert_eq!(r2[0], isal_rec_1[2]);
+        let mut rec_d0 = vec![DIRTY_BYTE; len];
+        let mut rec_d127 = vec![DIRTY_BYTE; len];
+        let mut rec_d254 = vec![DIRTY_BYTE; len];
+        {
+            let mut r0 = Some(rec_d0.as_mut_slice());
+            let mut r127 = Some(rec_d127.as_mut_slice());
+            let mut r254 = Some(rec_d254.as_mut_slice());
+            let mut req_data: Vec<DataShard<ShardRole<'_>>> = slots
+                .iter()
+                .zip(data.iter())
+                .map(|(&s, b)| {
+                    let role = if s == ds(0) {
+                        ShardRole::Output(r0.take().unwrap())
+                    } else if s == ds(127) {
+                        ShardRole::Output(r127.take().unwrap())
+                    } else if s == ds(254) {
+                        ShardRole::Output(r254.take().unwrap())
+                    } else {
+                        ShardRole::Input(b)
+                    };
+                    DataShard::new(s, role)
+                })
+                .collect();
+            code.solve(SolveRequest {
+                data: &mut req_data,
+                parity: Parities {
+                    p: ShardRole::Input(&p),
+                    q: ShardRole::Input(&q),
+                    r: ShardRole::Input(&r),
+                },
+            })
+            .unwrap();
+        }
+        assert_eq!(rec_d0, data[0]);
+        assert_eq!(rec_d127, data[127]);
+        assert_eq!(rec_d254, data[254]);
+        assert_eq!(rec_d0, isal_rec_1[0]);
+        assert_eq!(rec_d127, isal_rec_1[1]);
+        assert_eq!(rec_d254, isal_rec_1[2]);
 
         // Case 2: Reconstruct {0, 254, Q}.
         let miss_2 = [
-            ShardId::Data(ds(0)),
-            ShardId::Data(ds(254)),
-            ShardId::Parity(ParityKind::Q),
+            TestShardId::Data(ds(0)),
+            TestShardId::Data(ds(254)),
+            TestShardId::Parity(ParityKind::Q),
         ];
-        let present_2: Vec<Shard<'_>> = slots
+        let present_2: Vec<(TestShardId, &[u8])> = slots
             .iter()
             .zip(data.iter())
             .filter(|&(&s, _)| s != ds(0) && s != ds(254))
-            .map(|(&s, b)| Shard::data(s, b))
+            .map(|(&s, b)| (TestShardId::Data(s), b.as_slice()))
             .chain([
-                Shard::parity(ParityKind::P, &p),
-                Shard::parity(ParityKind::R, &r),
+                (TestShardId::Parity(ParityKind::P), p.as_slice()),
+                (TestShardId::Parity(ParityKind::R), r.as_slice()),
             ])
             .collect();
         let isal_rec_2 = oracle.reconstruct(&slots, &kinds, len, &present_2, &miss_2);
         let mut rec_d0 = vec![DIRTY_BYTE; len];
         let mut rec_d254 = vec![DIRTY_BYTE; len];
         let mut rec_q = vec![DIRTY_BYTE; len];
-        code.reconstruct(
-            &present_2,
-            &mut [
-                ShardMut::data(ds(0), &mut rec_d0),
-                ShardMut::data(ds(254), &mut rec_d254),
-                ShardMut::parity(ParityKind::Q, &mut rec_q),
-            ],
-        )
-        .unwrap();
+        {
+            let mut r0 = Some(rec_d0.as_mut_slice());
+            let mut r254 = Some(rec_d254.as_mut_slice());
+            let mut req_data: Vec<DataShard<ShardRole<'_>>> = slots
+                .iter()
+                .zip(data.iter())
+                .map(|(&s, b)| {
+                    let role = if s == ds(0) {
+                        ShardRole::Output(r0.take().unwrap())
+                    } else if s == ds(254) {
+                        ShardRole::Output(r254.take().unwrap())
+                    } else {
+                        ShardRole::Input(b)
+                    };
+                    DataShard::new(s, role)
+                })
+                .collect();
+            code.solve(SolveRequest {
+                data: &mut req_data,
+                parity: Parities {
+                    p: ShardRole::Input(&p),
+                    q: ShardRole::Output(&mut rec_q),
+                    r: ShardRole::Input(&r),
+                },
+            })
+            .unwrap();
+        }
         assert_eq!(rec_d0, data[0]);
         assert_eq!(rec_d254, data[254]);
         assert_eq!(rec_q, q);
         assert_eq!(rec_d0, isal_rec_2[0]);
         assert_eq!(rec_d254, isal_rec_2[1]);
         assert_eq!(rec_q, isal_rec_2[2]);
+    });
+}
+
+#[test]
+fn degraded_verify_matches_isal_oracle() {
+    with_oracle(|oracle| {
+        let len = 131;
+        let offset = 3;
+        let topologies: &[&[u8]] = &[&[0, 1, 2, 3], &[0, 5, 27, 254]];
+        let cases: &[(&[ParityKind], &[usize])] = &[
+            (&[ParityKind::P, ParityKind::Q], &[0]),
+            (&[ParityKind::P, ParityKind::R], &[1]),
+            (&[ParityKind::Q, ParityKind::R], &[3]),
+            (&[ParityKind::P, ParityKind::Q, ParityKind::R], &[2]),
+            (&[ParityKind::P, ParityKind::Q, ParityKind::R], &[0, 3]),
+            (&[ParityKind::P, ParityKind::Q, ParityKind::R], &[1, 2]),
+        ];
+
+        for (t_idx, &raw_slots) in topologies.iter().enumerate() {
+            let slots: Vec<DataSlot> = raw_slots.iter().map(|&s| ds(s)).collect();
+            let data = gen_shards(slots.len(), len, 0xDE6A_0000 + t_idx as u64);
+            let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+            let data_backed = pad_with_offset(&data, offset);
+
+            for &(kinds, missing_indices) in cases {
+                let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
+                let par_backed = pad_with_offset(&isal_par, offset);
+                let code = ParityCode::with_slots(&slots, kinds).unwrap();
+
+                let v_data: Vec<DataShard<Option<&[u8]>>> = slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &s)| {
+                        let role = if missing_indices.contains(&i) {
+                            None
+                        } else {
+                            Some(&data_backed[i][offset..offset + len])
+                        };
+                        DataShard::new(s, role)
+                    })
+                    .collect();
+
+                let mut v_par: Parities<Option<&[u8]>> = Parities::default();
+                for (pi, &kind) in kinds.iter().enumerate() {
+                    v_par[kind] = Some(&par_backed[pi][offset..offset + len]);
+                }
+
+                assert!(
+                    code.verify(VerifyRequest {
+                        data: &v_data,
+                        parity: v_par,
+                    })
+                    .unwrap(),
+                    "clean degraded verify failed: slots={raw_slots:?} kinds={kinds:?} missing={missing_indices:?}"
+                );
+
+                // Flip a single bit in each present check parity shard and verify failure.
+                for (pi, &corrupt_kind) in kinds.iter().enumerate() {
+                    let mut bad_par = par_backed.clone();
+                    bad_par[pi][offset + len / 2] ^= 0x01;
+                    let mut bad_v_par: Parities<Option<&[u8]>> = Parities::default();
+                    for (pj, &kind) in kinds.iter().enumerate() {
+                        bad_v_par[kind] = Some(&bad_par[pj][offset..offset + len]);
+                    }
+                    assert!(
+                        !code
+                            .verify(VerifyRequest {
+                                data: &v_data,
+                                parity: bad_v_par,
+                            })
+                            .unwrap(),
+                        "corrupted {corrupt_kind:?} not detected: slots={raw_slots:?} kinds={kinds:?} missing={missing_indices:?}"
+                    );
+                }
+            }
+        }
     });
 }
 
@@ -648,24 +776,24 @@ fn all_subsets_recovery_deterministic_sweep() {
 
             for &kinds in ALL_PARITY_SUBSETS {
                 let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
-                let mut code = ParityCode::with_slots(&slots, kinds).unwrap();
+                let code = ParityCode::with_slots(&slots, kinds).unwrap();
 
-                let all_ids: Vec<ShardId> = slots
+                let all_ids: Vec<TestShardId> = slots
                     .iter()
-                    .map(|&s| ShardId::Data(s))
-                    .chain(kinds.iter().map(|&k| ShardId::Parity(k)))
+                    .map(|&s| TestShardId::Data(s))
+                    .chain(kinds.iter().map(|&k| TestShardId::Parity(k)))
                     .collect();
 
                 for erasures in 1..=kinds.len() {
-                    // Build all combinations of size `erasures` up to a small cap to cover
-                    // pure data, pure parity, and mixed erasures exhaustively for N <= 4.
+                    // Build all combinations of size `erasures` to cover pure data,
+                    // pure parity, and mixed erasures exhaustively for N <= 4.
                     let mut combo = Vec::new();
                     let mut all_combos = Vec::new();
                     collect_combos(&all_ids, erasures, 0, &mut combo, &mut all_combos);
 
                     for missing_ids in all_combos {
-                        let miss_set: BTreeSet<ShardId> = missing_ids.iter().copied().collect();
-                        let present_raw: Vec<(ShardId, Vec<u8>)> = all_ids
+                        let miss_set: BTreeSet<TestShardId> = missing_ids.iter().copied().collect();
+                        let present_raw: Vec<(TestShardId, Vec<u8>)> = all_ids
                             .iter()
                             .copied()
                             .filter(|id| !miss_set.contains(id))
@@ -679,13 +807,10 @@ fn all_subsets_recovery_deterministic_sweep() {
                                 v
                             })
                             .collect();
-                        let present: Vec<Shard<'_>> = present_raw
+                        let present: Vec<(TestShardId, &[u8])> = present_raw
                             .iter()
                             .zip(present_backed.iter())
-                            .map(|(&(id, _), backed)| Shard {
-                                id,
-                                bytes: &backed[offset..offset + len],
-                            })
+                            .map(|(&(id, _), backed)| (id, &backed[offset..offset + len]))
                             .collect();
 
                         let isal_rec =
@@ -694,15 +819,43 @@ fn all_subsets_recovery_deterministic_sweep() {
                         let mut out_backed: Vec<Vec<u8>> = (0..missing_ids.len())
                             .map(|_| dirty_buf(len, offset))
                             .collect();
-                        let mut missing_out: Vec<ShardMut<'_>> = missing_ids
-                            .iter()
-                            .zip(out_backed.iter_mut())
-                            .map(|(&id, backed)| ShardMut {
-                                id,
-                                bytes: &mut backed[offset..offset + len],
+                        {
+                            let mut out_slices: Vec<Option<&mut [u8]>> = out_backed
+                                .iter_mut()
+                                .map(|b| Some(&mut b[offset..offset + len]))
+                                .collect();
+                            let mut req_data: Vec<DataShard<ShardRole<'_>>> =
+                                Vec::with_capacity(slots.len());
+                            let mut req_parity: Parities<ShardRole<'_>> = Parities::default();
+
+                            for &(id, bytes) in &present {
+                                match id {
+                                    TestShardId::Data(s) => {
+                                        req_data.push(DataShard::new(s, ShardRole::Input(bytes)));
+                                    }
+                                    TestShardId::Parity(k) => {
+                                        req_parity[k] = ShardRole::Input(bytes);
+                                    }
+                                }
+                            }
+                            for (i, &id) in missing_ids.iter().enumerate() {
+                                let buf = out_slices[i].take().unwrap();
+                                match id {
+                                    TestShardId::Data(s) => {
+                                        req_data.push(DataShard::new(s, ShardRole::Output(buf)));
+                                    }
+                                    TestShardId::Parity(k) => {
+                                        req_parity[k] = ShardRole::Output(buf);
+                                    }
+                                }
+                            }
+
+                            code.solve(SolveRequest {
+                                data: &mut req_data,
+                                parity: req_parity,
                             })
-                            .collect();
-                        code.reconstruct(&present, &mut missing_out).unwrap();
+                            .unwrap();
+                        }
 
                         for (i, &id) in missing_ids.iter().enumerate() {
                             let expected = full_shard_data(id, &slots, &data, kinds, &isal_par);
@@ -726,11 +879,11 @@ fn all_subsets_recovery_deterministic_sweep() {
 }
 
 fn collect_combos(
-    ids: &[ShardId],
+    ids: &[TestShardId],
     k: usize,
     start: usize,
-    cur: &mut Vec<ShardId>,
-    out: &mut Vec<Vec<ShardId>>,
+    cur: &mut Vec<TestShardId>,
+    out: &mut Vec<Vec<TestShardId>>,
 ) {
     if cur.len() == k {
         out.push(cur.clone());
@@ -782,23 +935,29 @@ fn prop_dense_and_sparse_encode_matches_isal() {
                 parity_order.shuffle(&mut rng);
 
                 let backed_data = pad_with_offset(&data, offset);
-                let d_shards: Vec<DataShard<'_>> = data_order
+                let mut d_shards: Vec<DataShard<ShardRole<'_>>> = data_order
                     .iter()
-                    .map(|&i| DataShard::new(slots[i], &backed_data[i][offset..offset + len]))
+                    .map(|&i| {
+                        DataShard::new(
+                            slots[i],
+                            ShardRole::Input(&backed_data[i][offset..offset + len]),
+                        )
+                    })
                     .collect();
 
                 let mut out_backed: Vec<Vec<u8>> =
                     (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
-                let mut p_out: Vec<ParityShardMut<'_>> = parity_order
-                    .iter()
-                    .zip(out_backed.iter_mut())
-                    .map(|(&pi, backed)| {
-                        ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
-                    })
-                    .collect();
+                let mut p_out: Parities<ShardRole<'_>> = Parities::default();
+                for (&pi, backed) in parity_order.iter().zip(out_backed.iter_mut()) {
+                    p_out[kinds[pi]] = ShardRole::Output(&mut backed[offset..offset + len]);
+                }
 
                 let code = ParityCode::with_slots(&slots, kinds).unwrap();
-                code.encode(&d_shards, &mut p_out).unwrap();
+                code.solve(SolveRequest {
+                    data: &mut d_shards,
+                    parity: p_out,
+                })
+                .unwrap();
 
                 for (pos, &pi) in parity_order.iter().enumerate() {
                     assert_eq!(
@@ -847,27 +1006,24 @@ fn prop_all_subsets_recovery_matches_isal() {
                     let data_refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
                     let isal_par = oracle.encode(&slots, kinds, len, &data_refs);
 
-                    let mut all_ids: Vec<ShardId> = slots
+                    let mut all_ids: Vec<TestShardId> = slots
                         .iter()
-                        .map(|&s| ShardId::Data(s))
-                        .chain(kinds.iter().map(|&k| ShardId::Parity(k)))
+                        .map(|&s| TestShardId::Data(s))
+                        .chain(kinds.iter().map(|&k| TestShardId::Parity(k)))
                         .collect();
                     all_ids.shuffle(&mut rng);
-                    let missing_ids: Vec<ShardId> = all_ids[..erasures].to_vec();
-                    let present_ids: Vec<ShardId> = all_ids[erasures..].to_vec();
+                    let missing_ids: Vec<TestShardId> = all_ids[..erasures].to_vec();
+                    let present_ids: Vec<TestShardId> = all_ids[erasures..].to_vec();
 
                     let present_raw: Vec<Vec<u8>> = present_ids
                         .iter()
                         .map(|&id| full_shard_data(id, &slots, &data, kinds, &isal_par))
                         .collect();
                     let present_backed = pad_with_offset(&present_raw, offset);
-                    let present: Vec<Shard<'_>> = present_ids
+                    let present: Vec<(TestShardId, &[u8])> = present_ids
                         .iter()
                         .zip(present_backed.iter())
-                        .map(|(&id, backed)| Shard {
-                            id,
-                            bytes: &backed[offset..offset + len],
-                        })
+                        .map(|(&id, backed)| (id, &backed[offset..offset + len]))
                         .collect();
 
                     let isal_rec = oracle.reconstruct(&slots, kinds, len, &present, &missing_ids);
@@ -875,17 +1031,45 @@ fn prop_all_subsets_recovery_matches_isal() {
                     let mut out_backed: Vec<Vec<u8>> = (0..missing_ids.len())
                         .map(|_| dirty_buf(len, offset))
                         .collect();
-                    let mut missing_out: Vec<ShardMut<'_>> = missing_ids
-                        .iter()
-                        .zip(out_backed.iter_mut())
-                        .map(|(&id, backed)| ShardMut {
-                            id,
-                            bytes: &mut backed[offset..offset + len],
-                        })
-                        .collect();
+                    {
+                        let mut out_slices: Vec<Option<&mut [u8]>> = out_backed
+                            .iter_mut()
+                            .map(|b| Some(&mut b[offset..offset + len]))
+                            .collect();
+                        let mut req_data: Vec<DataShard<ShardRole<'_>>> =
+                            Vec::with_capacity(slots.len());
+                        let mut req_parity: Parities<ShardRole<'_>> = Parities::default();
 
-                    let mut code = ParityCode::with_slots(&slots, kinds).unwrap();
-                    code.reconstruct(&present, &mut missing_out).unwrap();
+                        for &(id, bytes) in &present {
+                            match id {
+                                TestShardId::Data(s) => {
+                                    req_data.push(DataShard::new(s, ShardRole::Input(bytes)));
+                                }
+                                TestShardId::Parity(k) => {
+                                    req_parity[k] = ShardRole::Input(bytes);
+                                }
+                            }
+                        }
+                        for (i, &id) in missing_ids.iter().enumerate() {
+                            let buf = out_slices[i].take().unwrap();
+                            match id {
+                                TestShardId::Data(s) => {
+                                    req_data.push(DataShard::new(s, ShardRole::Output(buf)));
+                                }
+                                TestShardId::Parity(k) => {
+                                    req_parity[k] = ShardRole::Output(buf);
+                                }
+                            }
+                        }
+                        req_data.shuffle(&mut rng);
+
+                        let code = ParityCode::with_slots(&slots, kinds).unwrap();
+                        code.solve(SolveRequest {
+                            data: &mut req_data,
+                            parity: req_parity,
+                        })
+                        .unwrap();
+                    }
 
                     for (i, &id) in missing_ids.iter().enumerate() {
                         let expected = full_shard_data(id, &slots, &data, kinds, &isal_par);
@@ -899,7 +1083,7 @@ fn prop_all_subsets_recovery_matches_isal() {
         );
 }
 
-/// Multi-step `apply_delta` updates verified bit-exact against full ISA-L re-encode.
+/// Multi-step `update` (delta RMW) verified bit-exact against full ISA-L re-encode.
 #[test]
 fn prop_apply_delta_matches_isal_encode() {
     let generator = (
@@ -939,21 +1123,26 @@ fn prop_apply_delta_matches_isal_encode() {
                         let mut new_shard = vec![0u8; len];
                         rng.fill_bytes(&mut new_shard);
 
-                        let mut delta_backed = vec![0x3Cu8; offset + len + 1];
-                        for i in 0..len {
-                            delta_backed[offset + i] = data[idx][i] ^ new_shard[i];
-                        }
-                        let delta_slice = &delta_backed[offset..offset + len];
+                        let mut old_backed = vec![0x3Cu8; offset + len + 1];
+                        old_backed[offset..offset + len].copy_from_slice(&data[idx]);
+                        let mut new_backed = vec![0x71u8; offset + len + 1];
+                        new_backed[offset..offset + len].copy_from_slice(&new_shard);
 
-                        for (pi, &kind) in kinds.iter().enumerate() {
-                            code.apply_delta(
-                                slots[idx],
-                                kind,
-                                delta_slice,
-                                &mut par_backed[pi][offset..offset + len],
-                            )
-                            .unwrap();
+                        let mut par_opt: Parities<Option<&mut [u8]>> = Parities::default();
+                        for (pi, backed) in par_backed.iter_mut().enumerate() {
+                            par_opt[kinds[pi]] = Some(&mut backed[offset..offset + len]);
                         }
+
+                        code.update(UpdateRequest {
+                            slot: slots[idx],
+                            old: &old_backed[offset..offset + len],
+                            new: &new_backed[offset..offset + len],
+                            parity: par_opt,
+                        })
+                        .unwrap();
+
+                        // `old` must never be mutated.
+                        assert_eq!(&old_backed[offset..offset + len], data[idx].as_slice());
 
                         data[idx] = new_shard;
                         let refs: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
@@ -969,9 +1158,9 @@ fn prop_apply_delta_matches_isal_encode() {
         );
 }
 
-/// `encode_delta` verified bit-exact against upstream ISA-L single-shard
-/// `encode` across all 7 parity subsets, dense/sparse slots, unaligned
-/// sub-slices, permuted parity output order, and dirty `0xA5` output buffers.
+/// `update` with `old = zero` and `new = delta` verified bit-exact against upstream
+/// ISA-L single-shard `encode` across all 7 parity subsets, dense/sparse slots,
+/// unaligned sub-slices, and permuted parity output order.
 #[test]
 fn prop_encode_delta_matches_isal() {
     let generator = (
@@ -1004,10 +1193,12 @@ fn prop_encode_delta_matches_isal() {
                 let mut new_shard = vec![0u8; len];
                 rng.fill_bytes(&mut new_shard);
 
+                let zero_backed = vec![0u8; offset + len + 1];
                 let mut delta_backed = vec![0x3Cu8; offset + len + 1];
                 for i in 0..len {
                     delta_backed[offset + i] = data[idx][i] ^ new_shard[i];
                 }
+                let zero_slice = &zero_backed[offset..offset + len];
                 let delta_slice = &delta_backed[offset..offset + len];
 
                 let isal_delta = oracle.encode(&[slots[idx]], kinds, len, &[delta_slice]);
@@ -1015,18 +1206,21 @@ fn prop_encode_delta_matches_isal() {
                 let mut parity_order: Vec<usize> = (0..kinds.len()).collect();
                 parity_order.shuffle(&mut rng);
 
-                let mut pd_backed: Vec<Vec<u8>> =
-                    (0..kinds.len()).map(|_| dirty_buf(len, offset)).collect();
-                let mut pd_out: Vec<ParityShardMut<'_>> = parity_order
-                    .iter()
-                    .zip(pd_backed.iter_mut())
-                    .map(|(&pi, backed)| {
-                        ParityShardMut::new(kinds[pi], &mut backed[offset..offset + len])
-                    })
+                let mut pd_backed: Vec<Vec<u8>> = (0..kinds.len())
+                    .map(|_| vec![0u8; offset + len + 1])
                     .collect();
+                let mut pd_opt: Parities<Option<&mut [u8]>> = Parities::default();
+                for (&pi, backed) in parity_order.iter().zip(pd_backed.iter_mut()) {
+                    pd_opt[kinds[pi]] = Some(&mut backed[offset..offset + len]);
+                }
 
-                code.encode_delta(slots[idx], delta_slice, &mut pd_out)
-                    .unwrap();
+                code.update(UpdateRequest {
+                    slot: slots[idx],
+                    old: zero_slice,
+                    new: delta_slice,
+                    parity: pd_opt,
+                })
+                .unwrap();
 
                 for (pos, &pi) in parity_order.iter().enumerate() {
                     assert_eq!(

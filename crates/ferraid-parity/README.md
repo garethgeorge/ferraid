@@ -58,11 +58,11 @@ Let $x_i = 2^{s_i}$. Since $s_i \in \{0, \dots, 254\}$ are distinct and $\mathrm
 | Upstream Symbol / File | Purpose in C | `ferraid-parity` Equivalent |
 |---|---|---|
 | `lib/raid6/int.uc`: `SHLBYTE` / `MASK(v) & NBYTES(0x1d)` | Multiply byte lanes by `0x02` mod `0x11d` | `gf256::gf_xtime` (`(x << 1) ^ if x & 0x80 != 0 { 0x1d } else { 0 }`) |
-| `lib/raid6/int.uc`: `raid6_int$#_gen_syndrome` | Horner loop `z = z0 - 1` down to `0` (`Q = xor 2^z * dptr[z]`, `P = xor dptr[z]`) | `ParityCode::encode` with `DataSlot(z)` and `[ParityKind::P, ParityKind::Q]` |
+| `lib/raid6/int.uc`: `raid6_int$#_gen_syndrome` | Horner loop `z = z0 - 1` down to `0` (`Q = xor 2^z * dptr[z]`, `P = xor dptr[z]`) | `ParityCode::solve` with `DataSlot(z)` and `[ParityKind::P, ParityKind::Q]` |
 | `lib/raid6/tables.c`: `raid6_gfexp[256]`, `raid6_gfinv[256]`, `raid6_gfmul[256][256]` | Precomputed antilog, inverse, and `GF(2^8)` multiply tables | `gf256::GF_EXP` (doubled 512-entry table), `gf_inv`, `gf_mul` |
-| `lib/raid6/recov.c`: `raid6_2data_recov` | 2-data erasure recovery using `pbmul = (1 ^ 2^{b-a})^{-1}` & `qmul = (2^a ^ 2^b)^{-1}` | `ParityCode::reconstruct` (`m_d == 2` Gauss-Jordan over `{P, Q}`) |
-| `lib/raid6/recov.c`: `raid6_datap_recov` | 1-data + `P` recovery using `qmul = 2^{-a}` & re-XOR for `P` | `ParityCode::reconstruct` (`m_d == 1` on `Q` + re-encode `P`) |
-| `lib/raid6/avx2.c`, `lib/raid6/neon.uc` | Split-nibble 4-bit LUTs (`vpshufb` / `vqtbl1q_u8`) | `gf256::{MUL_LO, MUL_HI}` + `simd::gf_mul_{into,xor_into}_kernel` via `fearless_simd::swizzle_dyn_within_blocks` |
+| `lib/raid6/recov.c`: `raid6_2data_recov` | 2-data erasure recovery using `pbmul = (1 ^ 2^{b-a})^{-1}` & `qmul = (2^a ^ 2^b)^{-1}` | `ParityCode::solve` (`m_d == 2` Gauss-Jordan over `{P, Q}`) |
+| `lib/raid6/recov.c`: `raid6_datap_recov` | 1-data + `P` recovery using `qmul = 2^{-a}` & re-XOR for `P` | `ParityCode::solve` (`m_d == 1` on `Q` + re-encode `P`) |
+| `lib/raid6/avx2.c`, `lib/raid6/neon.uc` | Split-nibble 4-bit LUTs (`vpshufb` / `vqtbl1q_u8`) | `gf256::{MUL_LO, MUL_HI}` + `simd::Dispatch::{mul_acc_or_verify, rmw_delta}` register-fused kernels via `fearless_simd::swizzle_dyn_within_blocks` |
 | Unraid / `qvr/nonraid` (`nonraid6_pq` 30-slot map) | `slot 0 = P`, `slot 1..=28 -> dptr[slot - 1]`, `slot 29 = Q`; empty slots = zero | `ParityKind::P`, `DataSlot(unraid_slot - 1)` (`0..=27`), `ParityKind::Q` (sparse slots contribute `0`) |
 
 **Unraid `disk1` invariant:** In Unraid, `disk1` is at 1-based slot `1`, which maps to `DataSlot(0)` ($e = 0 \implies 2^0 = 1$). When `disk1` is the sole active data disk in a dual-parity (`P+Q`) array, `P == Q == D_disk1` (3-way mirror). Placing that disk in `disk2` (`DataSlot(1)`) yields $Q = 2 \cdot D_{\text{disk2}} \neq P$.
@@ -74,7 +74,7 @@ Let $x_i = 2^{s_i}$. Since $s_i \in \{0, \dots, 254\}$ are distinct and $\mathrm
 | `VDEV_RAIDZ_MUL_2(x)` | Byte-lane `x * 2 mod 0x11d` (`0x1d` reduction) | `gf256::gf_xtime` |
 | `VDEV_RAIDZ_MUL_4(x)` | `VDEV_RAIDZ_MUL_2(VDEV_RAIDZ_MUL_2(x))` (`x * 4 mod 0x11d`) | `gf_coeff(ParityKind::R, slot)` ($4^{s_i} = 2^{2 s_i \bmod 255}$) |
 | `vdev_raidz_generate_pqr` | Horner loop `col = 1..N-1`: `p ^= d; q = MUL_2(q) ^ d; r = MUL_4(r) ^ d;` | Same `{1, 2^e, 4^e}` generator powers; **reversed** exponent assignment |
-| `vdev_raidz_reconstruct_pqr` | 1/2/3-column `GF(2^8)` erasure recovery over `{P, Q, R}` | `ParityCode::reconstruct` (arbitrary subset of `{P, Q, R}`, data and/or parity) |
+| `vdev_raidz_reconstruct_pqr` | 1/2/3-column `GF(2^8)` erasure recovery over `{P, Q, R}` | `ParityCode::solve` (arbitrary subset of `{P, Q, R}`, data and/or parity) |
 
 **Descending ($N - 1 - i$) vs. Ascending ($s_i$) Slot Order:**
 OpenZFS `vdev_raidz_generate_pqr` starts its Horner accumulator at `data[0]` and multiplies by `2` / `4` at each subsequent column `1..N-1`. That assigns descending exponents $e_i = N - 1 - i$ (`data[0]` gets $2^{N-1}$, `data[N-1]` gets $2^0 = 1$). Because ZFS RAIDZ vdevs are fixed-width, changing $N$ never happens in-place.
@@ -91,17 +91,18 @@ Vector inner loops use `fearless_simd` for a single portable runtime-dispatched 
 
 ## 4. Type-Safe, Order-Independent API
 
-All [`ParityCode`](src/codec.rs) operations pair every buffer explicitly with its [`DataSlot`], [`ParityKind`], or [`ShardId`], accept input/output slices in **any order**, validate exact topology membership, and perform **zero steady-state heap allocations**:
+All [`ParityCode`](src/codec.rs) operations (`solve`, `verify`, and `update`) take `&self`, pair every data buffer explicitly with its [`DataSlot`], index parity roles with [`Parities<T>`], accept data slices in **any order**, validate exact topology membership, and perform **zero steady-state heap allocations**:
 
 ```rust
 use ferraid_parity::{
-    DataShard, DataSlot, ParityCode, ParityKind, ParityShard, ParityShardMut, Shard, ShardMut,
+    DataShard, DataSlot, Parities, ParityCode, ParityKind, ShardRole, SolveRequest, UpdateRequest,
+    VerifyRequest,
 };
 
 let d0 = DataSlot::new(0)?;
 let d4 = DataSlot::new(4)?; // sparse Unraid-style slot gap (slots 1..=3 empty)
 
-let mut code = ParityCode::with_slots(&[d0, d4], &[ParityKind::P, ParityKind::Q, ParityKind::R])?;
+let code = ParityCode::with_slots(&[d0, d4], &[ParityKind::P, ParityKind::Q, ParityKind::R])?;
 
 let s0 = [0x11u8; 64];
 let s4 = [0x42u8; 64];
@@ -109,46 +110,58 @@ let mut p = [0u8; 64];
 let mut q = [0u8; 64];
 let mut r = [0u8; 64];
 
-// Encode in arbitrary shard order.
-code.encode(
-    &[DataShard::new(d4, &s4), DataShard::new(d0, &s0)],
-    &mut [
-        ParityShardMut::new(ParityKind::R, &mut r),
-        ParityShardMut::new(ParityKind::P, &mut p),
-        ParityShardMut::new(ParityKind::Q, &mut q),
+// Encode in arbitrary data shard order via `solve`.
+code.solve(SolveRequest {
+    data: &mut [
+        DataShard::new(d4, ShardRole::Input(&s4)),
+        DataShard::new(d0, ShardRole::Input(&s0)),
     ],
-)?;
+    parity: Parities {
+        p: ShardRole::Output(&mut p),
+        q: ShardRole::Output(&mut q),
+        r: ShardRole::Output(&mut r),
+    },
+})?;
 
-// Verify consistency (non-short-circuiting).
-assert!(code.verify(
-    &[DataShard::new(d0, &s0), DataShard::new(d4, &s4)],
-    &[
-        ParityShard::new(ParityKind::Q, &q),
-        ParityShard::new(ParityKind::P, &p),
-        ParityShard::new(ParityKind::R, &r),
-    ],
-)?);
+// Verify consistency (non-short-circuiting; supports healthy and degraded arrays).
+assert!(code.verify(VerifyRequest {
+    data: &[DataShard::new(d0, Some(&s0)), DataShard::new(d4, Some(&s4))],
+    parity: Parities {
+        p: Some(&p),
+        q: Some(&q),
+        r: Some(&r),
+    },
+})?);
 
-// Single-disk in-place RMW parity delta update (O(1) in data disk count).
+// Single-disk in-place RMW parity delta update (O(1) in data disk count;
+// `delta = old ^ new` is computed in registers and `old` is never mutated).
 let new_s4 = [0x99u8; 64];
-let mut delta = s4;
-ferraid_parity::xor_into(&mut delta, &new_s4);
-code.apply_delta(d4, ParityKind::P, &delta, &mut p)?;
-code.apply_delta(d4, ParityKind::Q, &delta, &mut q)?;
-code.apply_delta(d4, ParityKind::R, &delta, &mut r)?;
+code.update(UpdateRequest {
+    slot: d4,
+    old: &s4,
+    new: &new_s4,
+    parity: Parities {
+        p: Some(&mut p),
+        q: Some(&mut q),
+        r: Some(&mut r),
+    },
+})?;
 
 // Reconstruct up to P missing shards (here d0, d4, and Q simultaneously).
 let mut rec_d0 = [0u8; 64];
 let mut rec_d4 = [0u8; 64];
 let mut rec_q = [0u8; 64];
-code.reconstruct(
-    &[Shard::parity(ParityKind::P, &p), Shard::parity(ParityKind::R, &r)],
-    &mut [
-        ShardMut::parity(ParityKind::Q, &mut rec_q),
-        ShardMut::data(d4, &mut rec_d4),
-        ShardMut::data(d0, &mut rec_d0),
+code.solve(SolveRequest {
+    data: &mut [
+        DataShard::new(d4, ShardRole::Output(&mut rec_d4)),
+        DataShard::new(d0, ShardRole::Output(&mut rec_d0)),
     ],
-)?;
+    parity: Parities {
+        p: ShardRole::Input(&p),
+        q: ShardRole::Output(&mut rec_q),
+        r: ShardRole::Input(&r),
+    },
+})?;
 assert_eq!(rec_d0, s0);
 assert_eq!(rec_d4, new_s4);
 assert_eq!(rec_q, q);

@@ -11,8 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
 use crate::parity::{
-    DataShard, DataSlot, MAX_PARITY, ParityCode, ParityError, ParityKind, ParityShardMut, Shard,
-    ShardId, ShardMut,
+    DataShard, DataSlot, MAX_DATA_DISKS, Parities, ParityCode, ParityError, ShardRole, SolveRequest,
 };
 
 /// Alignment for all IO buffers. Matches the largest common logical block
@@ -539,76 +538,112 @@ impl<M> FillCursor<'_, M> {
     }
 }
 
-fn promote_present_outputs<K>(outputs: &mut [Option<(K, &mut MaybeFilled)>]) {
-    for (_, mf) in outputs.iter_mut().flatten() {
-        mf.state = FillState::Filled(());
-    }
+/// Role of a shard buffer passed to [`parity_solve_into`].
+#[derive(Default)]
+pub(crate) enum BufRole<'a, M = ()> {
+    /// Surviving shard read as input.
+    Input(&'a [u8]),
+    /// Output buffer demoted to `Unfilled` before solving and promoted to
+    /// `Filled(M)` strictly on `Ok(())`.
+    Output(&'a mut MaybeFilled<M>, M),
+    /// Shard omitted from this solve.
+    #[default]
+    Absent,
 }
 
-/// Transactional parity-encode bridge into [`MaybeFilled`] output buffers.
+/// Fast-path stack buffer capacity for common (`<= 16`-disk) arrays.
+const FAST_DATA_DISKS: usize = 16;
+
+/// Transactional parity-solve bridge into [`MaybeFilled`] output buffers.
 ///
-/// Demotes every present output buffer to `Unfilled` strictly before calling
-/// [`ParityCode::encode`] and promotes every present output buffer to
-/// `Filled(())` strictly on `Ok(())`. Zero heap allocations.
-pub(crate) fn parity_encode_into(
+/// Demotes every `Output` buffer to `Unfilled` strictly before validation or
+/// calling [`ParityCode::solve`], and promotes every `Output` buffer to
+/// `Filled(M)` strictly on `Ok(())`. Returns
+/// [`ParityError::UnsupportedShardCount`] (without panicking) if `data.len()`
+/// exceeds [`MAX_DATA_DISKS`]. Zero heap allocations.
+pub(crate) fn parity_solve_into<'d, 'p, M: Copy>(
     code: &ParityCode,
-    data_shards: &[DataShard<'_>],
-    parity_out: &mut [Option<(ParityKind, &mut MaybeFilled)>],
+    data: &mut [DataShard<BufRole<'d, M>>],
+    mut parity: Parities<BufRole<'p, M>>,
 ) -> Result<(), ParityError> {
-    assert!(
-        parity_out.len() <= MAX_PARITY,
-        "parity_out len {} exceeds MAX_PARITY {MAX_PARITY}",
-        parity_out.len()
-    );
-    let res = {
-        let mut out_shards: [ParityShardMut<'_>; MAX_PARITY] =
-            std::array::from_fn(|_| ParityShardMut::new(ParityKind::P, &mut []));
-        let mut count = 0usize;
-        for (kind, mf) in parity_out.iter_mut().flatten() {
+    // Demote ALL outputs strictly before any length check or solve call.
+    for d in data.iter_mut() {
+        if let BufRole::Output(mf, _) = &mut d.role {
             mf.state = FillState::Unfilled;
-            out_shards[count] = ParityShardMut::new(*kind, mf.buf.0.as_mut_slice());
-            count += 1;
         }
-        code.encode(data_shards, &mut out_shards[..count])
+    }
+    let mut num_parity = 0usize;
+    for (_, role) in parity.iter_mut() {
+        if !matches!(role, BufRole::Absent) {
+            num_parity += 1;
+        }
+        if let BufRole::Output(mf, _) = role {
+            mf.state = FillState::Unfilled;
+        }
+    }
+    if data.len() > MAX_DATA_DISKS {
+        return Err(ParityError::UnsupportedShardCount {
+            num_data: data.len(),
+            num_parity,
+        });
+    }
+
+    let res = if data.len() <= FAST_DATA_DISKS {
+        parity_solve_with_cap::<FAST_DATA_DISKS, M>(code, data, &mut parity)
+    } else {
+        parity_solve_wide(code, data, &mut parity)
     };
     if res.is_ok() {
-        promote_present_outputs(parity_out);
+        for d in data.iter_mut() {
+            if let BufRole::Output(mf, meta) = &mut d.role {
+                mf.state = FillState::Filled(*meta);
+            }
+        }
+        for (_, role) in parity.iter_mut() {
+            if let BufRole::Output(mf, meta) = role {
+                mf.state = FillState::Filled(*meta);
+            }
+        }
     }
     res
 }
 
-/// Transactional parity-reconstruction bridge into [`MaybeFilled`] output
-/// buffers.
-///
-/// Demotes every present output buffer to `Unfilled` strictly before calling
-/// [`ParityCode::reconstruct_subset`] and promotes every present output buffer
-/// to `Filled(())` strictly on `Ok(())`. Zero heap allocations.
-pub(crate) fn parity_reconstruct_into(
-    code: &mut ParityCode,
-    present: &[Shard<'_>],
-    missing: &mut [Option<(ShardId, &mut MaybeFilled)>],
+#[inline(never)]
+fn parity_solve_wide<M: Copy>(
+    code: &ParityCode,
+    data: &mut [DataShard<BufRole<'_, M>>],
+    parity: &mut Parities<BufRole<'_, M>>,
 ) -> Result<(), ParityError> {
-    assert!(
-        missing.len() <= MAX_PARITY,
-        "missing len {} exceeds MAX_PARITY {MAX_PARITY}",
-        missing.len()
-    );
-    let slot0 = DataSlot::new(0).expect("slot 0 is valid");
-    let res = {
-        let mut out_shards: [ShardMut<'_>; MAX_PARITY] =
-            std::array::from_fn(|_| ShardMut::data(slot0, &mut []));
-        let mut count = 0usize;
-        for (sid, mf) in missing.iter_mut().flatten() {
-            mf.state = FillState::Unfilled;
-            out_shards[count] = ShardMut::new(*sid, mf.buf.0.as_mut_slice());
-            count += 1;
+    parity_solve_with_cap::<MAX_DATA_DISKS, M>(code, data, parity)
+}
+
+#[inline(always)]
+fn parity_solve_with_cap<const CAP: usize, M: Copy>(
+    code: &ParityCode,
+    data: &mut [DataShard<BufRole<'_, M>>],
+    parity: &mut Parities<BufRole<'_, M>>,
+) -> Result<(), ParityError> {
+    fn map_role<'r, 'b, M>(role: &'r mut BufRole<'b, M>) -> ShardRole<'r> {
+        match role {
+            BufRole::Input(bytes) => ShardRole::Input(bytes),
+            BufRole::Output(mf, _) => ShardRole::Output(mf.buf.0.as_mut_slice()),
+            BufRole::Absent => ShardRole::Absent,
         }
-        code.reconstruct_subset(present, &mut out_shards[..count])
-    };
-    if res.is_ok() {
-        promote_present_outputs(missing);
     }
-    res
+    let n = data.len();
+    let mut d_roles = [const { DataShard::new(DataSlot::ZERO, ShardRole::Absent) }; CAP];
+    for (dst, src) in d_roles[..n].iter_mut().zip(data.iter_mut()) {
+        *dst = DataShard::new(src.slot, map_role(&mut src.role));
+    }
+    let p_roles = Parities {
+        p: map_role(&mut parity.p),
+        q: map_role(&mut parity.q),
+        r: map_role(&mut parity.r),
+    };
+    code.solve(SolveRequest {
+        data: &mut d_roles[..n],
+        parity: p_roles,
+    })
 }
 
 /// Free-list of uniform-capacity [`AlignedBuf`]s for a single thread's IO
@@ -1379,27 +1414,31 @@ mod tests {
 
     #[test]
     fn parity_bridges_demote_outputs_on_error() {
-        use crate::parity::{DataSlot, ParityCode, ParityKind};
+        use crate::parity::{DataSlot, Parities, ParityCode};
 
         let slot0 = DataSlot::new(0).unwrap();
         let slot1 = DataSlot::new(1).unwrap();
-        let mut code = ParityCode::new(2, 1).unwrap();
+        let code = ParityCode::new(2, 1).unwrap();
 
         let mut p_out = MaybeFilled::new_unfilled(4096);
         p_out.fill_zero(4096);
         assert!(p_out.is_filled());
 
-        // Mismatched data shard lengths cause ParityCode::encode to fail;
+        // Mismatched data shard lengths cause ParityCode::solve to fail;
         // output buffer must be demoted to Unfilled.
         let bad_d0 = [0xAAu8; 4096];
         let bad_d1 = [0xBBu8; 2048];
-        let err = parity_encode_into(
+        let err = parity_solve_into(
             &code,
-            &[
-                DataShard::new(slot0, &bad_d0),
-                DataShard::new(slot1, &bad_d1),
+            &mut [
+                DataShard::new(slot0, BufRole::Input(&bad_d0)),
+                DataShard::new(slot1, BufRole::Input(&bad_d1)),
             ],
-            &mut [Some((ParityKind::P, &mut p_out))],
+            Parities {
+                p: BufRole::Output(&mut p_out, ()),
+                q: BufRole::Absent,
+                r: BufRole::Absent,
+            },
         )
         .unwrap_err();
         let _ = err;
@@ -1407,13 +1446,17 @@ mod tests {
 
         // Successful encode promotes output to Filled.
         let ok_d1 = [0xBBu8; 4096];
-        parity_encode_into(
+        parity_solve_into(
             &code,
-            &[
-                DataShard::new(slot0, &bad_d0),
-                DataShard::new(slot1, &ok_d1),
+            &mut [
+                DataShard::new(slot0, BufRole::Input(&bad_d0)),
+                DataShard::new(slot1, BufRole::Input(&ok_d1)),
             ],
-            &mut [Some((ParityKind::P, &mut p_out))],
+            Parities {
+                p: BufRole::Output(&mut p_out, ()),
+                q: BufRole::Absent,
+                r: BufRole::Absent,
+            },
         )
         .unwrap();
         assert!(p_out.is_filled());
@@ -1423,10 +1466,13 @@ mod tests {
         rec.fill_zero(4096);
         assert!(rec.is_filled());
         assert!(
-            parity_reconstruct_into(
-                &mut code,
-                &[Shard::data(slot0, &bad_d0)],
-                &mut [Some((ShardId::Data(slot1), &mut rec))],
+            parity_solve_into(
+                &code,
+                &mut [
+                    DataShard::new(slot0, BufRole::Input(&bad_d0)),
+                    DataShard::new(slot1, BufRole::Output(&mut rec, ())),
+                ],
+                Parities::default(),
             )
             .is_err()
         );
@@ -1434,15 +1480,56 @@ mod tests {
 
         // Valid reconstruct restores exact bytes and promotes target.
         let p_bytes = p_out.as_filled().unwrap().as_slice().to_vec();
-        parity_reconstruct_into(
-            &mut code,
-            &[
-                Shard::data(slot0, &bad_d0),
-                Shard::parity(ParityKind::P, &p_bytes),
+        parity_solve_into(
+            &code,
+            &mut [
+                DataShard::new(slot0, BufRole::Input(&bad_d0)),
+                DataShard::new(slot1, BufRole::Output(&mut rec, ())),
             ],
-            &mut [Some((ShardId::Data(slot1), &mut rec))],
+            Parities {
+                p: BufRole::Input(&p_bytes),
+                q: BufRole::Absent,
+                r: BufRole::Absent,
+            },
         )
         .unwrap();
         assert_eq!(rec.as_filled().unwrap().as_slice(), &ok_d1[..]);
+    }
+
+    #[test]
+    fn parity_solve_into_rejects_oversized_data_after_demoting_outputs() {
+        use crate::parity::{DataSlot, Parities, ParityCode, ParityError};
+
+        let code = ParityCode::new(2, 1).unwrap();
+        let mut d_out = MaybeFilled::new_unfilled(4096);
+        d_out.fill_zero(4096);
+        let mut p_out = MaybeFilled::new_unfilled(4096);
+        p_out.fill_zero(4096);
+        assert!(d_out.is_filled());
+        assert!(p_out.is_filled());
+
+        let mut data: Vec<DataShard<BufRole<'_>>> = (0..=MAX_DATA_DISKS)
+            .map(|_| DataShard::new(DataSlot::ZERO, BufRole::Absent))
+            .collect();
+        data[0] = DataShard::new(DataSlot::ZERO, BufRole::Output(&mut d_out, ()));
+        let err = parity_solve_into(
+            &code,
+            &mut data,
+            Parities {
+                p: BufRole::Output(&mut p_out, ()),
+                q: BufRole::Absent,
+                r: BufRole::Absent,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ParityError::UnsupportedShardCount {
+                num_data: MAX_DATA_DISKS + 1,
+                num_parity: 1,
+            }
+        );
+        assert!(!d_out.is_filled());
+        assert!(!p_out.is_filled());
     }
 }

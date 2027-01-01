@@ -652,7 +652,12 @@ impl<D: BlockDev> ArrayCore<D> {
                             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
                         }
 
-                        let ok = self.verify_codeword_sync(&bufs.shards, &bufs.stored_parity)?;
+                        let ok = self.verify_codeword_sync(
+                            &bufs.shards,
+                            &bufs.stored_parity,
+                            None,
+                            None,
+                        )?;
                         if !ok && R::REPAIRS_PARITY {
                             log::warn!(
                                 "scrub: inconsistent stripe at offset {off} (len {span}); rewriting parity from data"
@@ -692,11 +697,11 @@ impl<D: BlockDev> ArrayCore<D> {
                             return Err(ArrayError::Geometry(R::HEALTHY_ERR));
                         }
 
-                        self.verify_degraded_codeword_sync(
-                            &mut bufs.shards,
+                        self.verify_codeword_sync(
+                            &bufs.shards,
                             &bufs.stored_parity,
-                            &read.data_present[..n],
-                            &read.parity_present[..p],
+                            Some(&read.data_present[..n]),
+                            Some(&read.parity_present[..p]),
                         )?
                     };
 

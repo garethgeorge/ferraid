@@ -1,7 +1,7 @@
 //! Pure, panic-free `&[u8]` property/invariant parity fuzz entrypoint and
 //! deterministic `ChaCha8Rng` parity fuzz driver.
 //!
-//! Exercises `ParityCode` and `xor_into` across arbitrary topologies, lengths,
+//! Exercises `ParityCode` across arbitrary topologies, lengths,
 //! unaligned sub-slice offsets, dirty outputs flanked by sentinel guard bytes,
 //! shuffled argument orders, multi-step deltas, bit-flip sensitivity, erasure
 //! reconstructions, and adversarial error paths.
@@ -17,8 +17,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use arbitrary::Unstructured;
 use ferraid_core::parity::{
-    DataShard, DataSlot, MAX_DATA_SLOT, ParityCode, ParityError, ParityKind, ParityShard,
-    ParityShardMut, Shard, ShardId, ShardMut, xor_into,
+    DataShard, DataSlot, MAX_DATA_SLOT, Parities, ParityCode, ParityError, ParityKind, ShardRole,
+    SolveRequest, UpdateRequest, VerifyRequest,
 };
 use rand::Rng;
 
@@ -27,6 +27,22 @@ use crate::parser_fuzz::{panic_payload_message, rand_bytes};
 use crate::seed::splitmix64;
 use crate::substream;
 use crate::testkit::mutate_bytes;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuzzShardId {
+    Data(DataSlot),
+    Parity(ParityKind),
+}
+
+fn parities_for_kinds<T: Default>(
+    parity_kinds: &[ParityKind],
+    mut f: impl FnMut(usize, ParityKind) -> T,
+) -> Parities<T> {
+    Parities::from_fn(|pk| match parity_kinds.iter().position(|&k| k == pk) {
+        Some(idx) => f(idx, pk),
+        None => T::default(),
+    })
+}
 
 const GUARD_LEN: usize = 16;
 const DIRTY_A: u8 = 0xA5;
@@ -213,76 +229,86 @@ fn check_constructor_adversarial(
     }
 }
 
-fn check_xor(spec: &ParityFuzzSpec) {
-    let len = spec.shard_len;
-    let d_off = spec.data_shards[0].offset;
-    let s_off = spec.delta_offset;
-    let mut dst = GuardedBuf::new(d_off, len, 0);
-    let mut src = GuardedBuf::new(s_off, len, 0);
-    spec.data_shards[0].motif.fill(dst.slice_mut());
-    spec.delta_motif.fill(src.slice_mut());
-    let expected: Vec<u8> = dst
-        .slice()
-        .iter()
-        .zip(src.slice())
-        .map(|(d, s)| d ^ s)
-        .collect();
-
-    xor_into(dst.slice_mut(), src.slice());
-    dst.assert_guards("xor_into");
-    assert_eq!(
-        dst.slice(),
-        expected.as_slice(),
-        "xor_into mismatch (len={len}, d_off={d_off}, s_off={s_off})"
-    );
-}
-
-fn check_zero_len_errors(
-    code: &mut ParityCode,
-    data_slots: &[DataSlot],
-    parity_kinds: &[ParityKind],
-) {
+fn check_zero_len_errors(code: &ParityCode, data_slots: &[DataSlot], parity_kinds: &[ParityKind]) {
     let empty: [u8; 0] = [];
-    let d_shards: Vec<DataShard<'_>> = data_slots
+    let mut d_solve: Vec<DataShard<ShardRole<'_>>> = data_slots
         .iter()
-        .map(|&s| DataShard::new(s, &empty))
-        .collect();
-    let p_shards: Vec<ParityShard<'_>> = parity_kinds
-        .iter()
-        .map(|&k| ParityShard::new(k, &empty))
+        .map(|&s| DataShard::new(s, ShardRole::Input(&empty)))
         .collect();
     let mut p_mut_vecs: Vec<Vec<u8>> = vec![Vec::new(); parity_kinds.len()];
-    let mut p_mut_s: Vec<ParityShardMut<'_>> = parity_kinds
+    let p_solve: Parities<ShardRole<'_>> = parity_kinds
         .iter()
         .zip(p_mut_vecs.iter_mut())
-        .map(|(&k, v)| ParityShardMut::new(k, v.as_mut_slice()))
+        .map(|(&k, v)| (k, ShardRole::Output(v.as_mut_slice())))
         .collect();
     assert_eq!(
-        code.encode(&d_shards, &mut p_mut_s),
-        Err(ParityError::InvalidShardLen { len: 0 })
+        code.solve(SolveRequest {
+            data: &mut d_solve,
+            parity: p_solve,
+        }),
+        Err(ParityError::EmptyShard)
     );
-    assert_eq!(
-        code.encode_delta(data_slots[0], &empty, &mut p_mut_s),
-        Err(ParityError::InvalidShardLen { len: 0 })
-    );
-    let mut empty_mut: [u8; 0] = [];
-    assert_eq!(
-        code.apply_delta(data_slots[0], parity_kinds[0], &empty, &mut empty_mut),
-        Err(ParityError::InvalidShardLen { len: 0 })
-    );
-    assert_eq!(
-        code.verify(&d_shards, &p_shards),
-        Err(ParityError::InvalidShardLen { len: 0 })
-    );
-    let present: Vec<Shard<'_>> = data_slots
+
+    let p_upd: Parities<Option<&mut [u8]>> = parity_kinds
         .iter()
-        .map(|&s| Shard::data(s, &empty))
-        .chain(parity_kinds.iter().map(|&k| Shard::parity(k, &empty)))
+        .zip(p_mut_vecs.iter_mut())
+        .map(|(&k, v)| (k, Some(v.as_mut_slice())))
         .collect();
-    let mut missing: [ShardMut<'_>; 0] = [];
     assert_eq!(
-        code.reconstruct(&present, &mut missing),
-        Err(ParityError::InvalidShardLen { len: 0 })
+        code.update(UpdateRequest {
+            slot: data_slots[0],
+            old: &empty,
+            new: &empty,
+            parity: p_upd,
+        }),
+        Err(ParityError::EmptyShard)
+    );
+
+    let mut empty_mut: [u8; 0] = [];
+    let p_single = Parities::default().with(parity_kinds[0], Some(empty_mut.as_mut_slice()));
+    assert_eq!(
+        code.update(UpdateRequest {
+            slot: data_slots[0],
+            old: &empty,
+            new: &empty,
+            parity: p_single,
+        }),
+        Err(ParityError::EmptyShard)
+    );
+
+    let d_verify: Vec<DataShard<Option<&'_ [u8]>>> = data_slots
+        .iter()
+        .map(|&s| DataShard::new(s, Some(&empty[..])))
+        .collect();
+    let p_verify = parities_for_kinds(parity_kinds, |_, _| Some(&empty[..]));
+    assert_eq!(
+        code.verify(VerifyRequest {
+            data: &d_verify,
+            parity: p_verify,
+        }),
+        Err(ParityError::EmptyShard)
+    );
+
+    let mut empty_data_out: [u8; 0] = [];
+    let mut empty_data_out_opt = Some(&mut empty_data_out[..]);
+    let mut d_recon: Vec<DataShard<ShardRole<'_>>> = data_slots
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            if i == 0 {
+                DataShard::new(s, ShardRole::Output(empty_data_out_opt.take().unwrap()))
+            } else {
+                DataShard::new(s, ShardRole::Input(&empty[..]))
+            }
+        })
+        .collect();
+    let p_recon = parities_for_kinds(parity_kinds, |_, _| ShardRole::Input(&empty[..]));
+    assert_eq!(
+        code.solve(SolveRequest {
+            data: &mut d_recon,
+            parity: p_recon,
+        }),
+        Err(ParityError::EmptyShard)
     );
 }
 
@@ -305,7 +331,7 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
     let parity_kinds = spec.parity_kinds.clone();
     let len = spec.shard_len;
 
-    let mut code = ParityCode::with_slots(&data_slots, &parity_kinds).expect("valid topology");
+    let code = ParityCode::with_slots(&data_slots, &parity_kinds).expect("valid topology");
 
     if let Some(s) = stats.as_deref_mut() {
         s.topologies += 1;
@@ -315,10 +341,8 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         }
     }
 
-    check_xor(&spec);
-
     if len == 0 {
-        check_zero_len_errors(&mut code, &data_slots, &parity_kinds);
+        check_zero_len_errors(&code, &data_slots, &parity_kinds);
         if let Some(s) = stats.as_deref_mut() {
             s.zero_len_inputs += 1;
         }
@@ -340,48 +364,53 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         .map(|&off| GuardedBuf::new(off, len, spec.dirty_fill))
         .collect();
 
-    // 1. Shuffled encode + guard check + independent scalar oracle verification.
+    // 1. Shuffled solve (encode) + guard check + independent scalar oracle verification.
     let mut d_order: Vec<usize> = (0..data_slots.len()).collect();
     shuffle_with_seed(&mut d_order, spec.shuffle_seed);
-    let mut p_order: Vec<usize> = (0..parity_kinds.len()).collect();
-    shuffle_with_seed(&mut p_order, splitmix64(spec.shuffle_seed ^ 0xA55A));
     {
-        let shuffled_data: Vec<DataShard<'_>> = d_order
+        let mut shuffled_data: Vec<DataShard<ShardRole<'_>>> = d_order
             .iter()
-            .map(|&i| DataShard::new(data_slots[i], data_bufs[i].slice()))
+            .map(|&i| DataShard::new(data_slots[i], ShardRole::Input(data_bufs[i].slice())))
             .collect();
         let mut opts: Vec<Option<&mut [u8]>> = parity_bufs
             .iter_mut()
             .map(|b| Some(b.slice_mut()))
             .collect();
-        let mut p_muts: Vec<ParityShardMut<'_>> = p_order
-            .iter()
-            .map(|&idx| ParityShardMut::new(parity_kinds[idx], opts[idx].take().unwrap()))
-            .collect();
-        code.encode(&shuffled_data, &mut p_muts)
-            .expect("encode must succeed");
+        let p_roles = parities_for_kinds(&parity_kinds, |idx, _| {
+            ShardRole::Output(opts[idx].take().unwrap())
+        });
+        code.solve(SolveRequest {
+            data: &mut shuffled_data,
+            parity: p_roles,
+        })
+        .expect("solve (encode) must succeed");
     }
     for buf in &parity_bufs {
         buf.assert_guards("encode");
     }
 
-    // Order-independence against canonical encode.
+    // Order-independence against canonical solve (encode).
     let mut canonical_par: Vec<GuardedBuf> = (0..parity_kinds.len())
         .map(|_| GuardedBuf::new(0, len, !spec.dirty_fill))
         .collect();
     {
-        let canonical_data: Vec<DataShard<'_>> = data_slots
+        let mut canonical_data: Vec<DataShard<ShardRole<'_>>> = data_slots
             .iter()
             .enumerate()
-            .map(|(i, &s)| DataShard::new(s, data_bufs[i].slice()))
+            .map(|(i, &s)| DataShard::new(s, ShardRole::Input(data_bufs[i].slice())))
             .collect();
-        let mut p_muts: Vec<ParityShardMut<'_>> = parity_kinds
-            .iter()
-            .zip(canonical_par.iter_mut())
-            .map(|(&pk, b)| ParityShardMut::new(pk, b.slice_mut()))
+        let mut opts: Vec<Option<&mut [u8]>> = canonical_par
+            .iter_mut()
+            .map(|b| Some(b.slice_mut()))
             .collect();
-        code.encode(&canonical_data, &mut p_muts)
-            .expect("canonical encode must succeed");
+        let p_roles = parities_for_kinds(&parity_kinds, |idx, _| {
+            ShardRole::Output(opts[idx].take().unwrap())
+        });
+        code.solve(SolveRequest {
+            data: &mut canonical_data,
+            parity: p_roles,
+        })
+        .expect("canonical solve (encode) must succeed");
     }
     for (j, (a, b)) in parity_bufs.iter().zip(&canonical_par).enumerate() {
         assert_eq!(
@@ -411,20 +440,45 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         s.encode_ops += 1;
     }
 
-    // 2. Verify clean + 1-bit flip sensitivity.
+    // 2. Verify clean + 1-bit flip sensitivity (and degraded verify when P >= 2).
     {
-        let d_shards: Vec<DataShard<'_>> = d_order
+        let d_shards: Vec<DataShard<Option<&'_ [u8]>>> = d_order
             .iter()
-            .map(|&i| DataShard::new(data_slots[i], data_bufs[i].slice()))
+            .map(|&i| DataShard::new(data_slots[i], Some(data_bufs[i].slice())))
             .collect();
-        let p_shards: Vec<ParityShard<'_>> = p_order
-            .iter()
-            .map(|&j| ParityShard::new(parity_kinds[j], parity_bufs[j].slice()))
-            .collect();
+        let p_shards = parities_for_kinds(&parity_kinds, |j, _| Some(parity_bufs[j].slice()));
         assert_eq!(
-            code.verify(&d_shards, &p_shards),
+            code.verify(VerifyRequest {
+                data: &d_shards,
+                parity: p_shards,
+            }),
             Ok(true),
             "clean verify failed"
+        );
+    }
+    if parity_kinds.len() >= 2 && !data_slots.is_empty() {
+        let missing_data = (parity_kinds.len() - 1).min(data_slots.len());
+        let d_shards: Vec<DataShard<Option<&'_ [u8]>>> = data_slots
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let opt = if i < missing_data {
+                    None
+                } else {
+                    Some(data_bufs[i].slice())
+                };
+                DataShard::new(s, opt)
+            })
+            .collect();
+        let p_shards = parities_for_kinds(&parity_kinds, |j, _| Some(parity_bufs[j].slice()));
+        assert_eq!(
+            code.verify(VerifyRequest {
+                data: &d_shards,
+                parity: p_shards,
+            }),
+            Ok(true),
+            "degraded verify failed (missing_data={missing_data}, P={})",
+            parity_kinds.len()
         );
     }
     if let Some(s) = stats.as_deref_mut() {
@@ -438,25 +492,23 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
             .slice_mut()
             .copy_from_slice(parity_bufs[flip_j].slice());
         flipped.slice_mut()[flip_byte] ^= spec.flip_bit_mask;
-        let d_shards: Vec<DataShard<'_>> = data_slots
+        let d_shards: Vec<DataShard<Option<&'_ [u8]>>> = data_slots
             .iter()
             .enumerate()
-            .map(|(i, &s)| DataShard::new(s, data_bufs[i].slice()))
+            .map(|(i, &s)| DataShard::new(s, Some(data_bufs[i].slice())))
             .collect();
-        let p_shards: Vec<ParityShard<'_>> = parity_kinds
-            .iter()
-            .enumerate()
-            .map(|(j, &pk)| {
-                let sl = if j == flip_j {
-                    flipped.slice()
-                } else {
-                    parity_bufs[j].slice()
-                };
-                ParityShard::new(pk, sl)
-            })
-            .collect();
+        let p_shards = parities_for_kinds(&parity_kinds, |j, _| {
+            if j == flip_j {
+                Some(flipped.slice())
+            } else {
+                Some(parity_bufs[j].slice())
+            }
+        });
         assert_eq!(
-            code.verify(&d_shards, &p_shards),
+            code.verify(VerifyRequest {
+                data: &d_shards,
+                parity: p_shards,
+            }),
             Ok(false),
             "verify missed 1-bit flip on parity {:?} byte {flip_byte}",
             parity_kinds[flip_j]
@@ -467,8 +519,8 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         s.verify_flip_ops += 1;
     }
 
-    // 3. Delta encoding (`encode_delta` + `apply_delta`) cross-checked against
-    //    both `scalar_oracle::encode_delta` and a full re-encode with updated data.
+    // 3. In-place parity update (`code.update`) cross-checked against both
+    //    `scalar_oracle::encode_delta` and `verify` with updated data.
     let target_i = spec.delta_target_idx;
     let target_slot = data_slots[target_i];
     let mut new_buf = GuardedBuf::new(spec.delta_offset, len, 0);
@@ -481,36 +533,9 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
     {
         *dst = o ^ n;
     }
-
-    let mut delta_par: Vec<GuardedBuf> = (0..parity_kinds.len())
-        .map(|j| GuardedBuf::new(spec.parity_offsets[j], len, spec.dirty_fill))
-        .collect();
-    {
-        let mut opts: Vec<Option<&mut [u8]>> =
-            delta_par.iter_mut().map(|b| Some(b.slice_mut())).collect();
-        let mut p_muts: Vec<ParityShardMut<'_>> = p_order
-            .iter()
-            .map(|&idx| ParityShardMut::new(parity_kinds[idx], opts[idx].take().unwrap()))
-            .collect();
-        code.encode_delta(target_slot, delta_buf.slice(), &mut p_muts)
-            .expect("encode_delta must succeed");
-    }
-    for buf in &delta_par {
-        buf.assert_guards("encode_delta");
-    }
     let oracle_d = scalar_oracle::encode_delta(target_slot, delta_buf.slice(), &parity_kinds);
-    for (j, (_, od)) in oracle_d.iter().enumerate() {
-        assert_eq!(
-            delta_par[j].slice(),
-            od.as_slice(),
-            "encode_delta mismatch vs scalar_oracle parity {:?} (len={len})",
-            parity_kinds[j]
-        );
-    }
-    if let Some(s) = stats.as_deref_mut() {
-        s.encode_delta_ops += 1;
-    }
 
+    // 3a. Multi-parity update (maps to `encode_delta_ops`).
     let mut updated_par: Vec<GuardedBuf> = (0..parity_kinds.len())
         .map(|j| {
             let mut b = GuardedBuf::new(spec.parity_offsets[j], len, 0);
@@ -518,50 +543,97 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
             b
         })
         .collect();
-    for (j, &pk) in parity_kinds.iter().enumerate() {
-        code.apply_delta(
-            target_slot,
-            pk,
-            delta_buf.slice(),
-            updated_par[j].slice_mut(),
-        )
-        .expect("apply_delta must succeed");
-        updated_par[j].assert_guards("apply_delta");
+    {
+        let mut opts: Vec<Option<&mut [u8]>> = updated_par
+            .iter_mut()
+            .map(|b| Some(b.slice_mut()))
+            .collect();
+        let p_upd = parities_for_kinds(&parity_kinds, |idx, _| opts[idx].take());
+        code.update(UpdateRequest {
+            slot: target_slot,
+            old: data_bufs[target_i].slice(),
+            new: new_buf.slice(),
+            parity: p_upd,
+        })
+        .expect("update (all configured parities) must succeed");
+    }
+    for (j, (_, od)) in oracle_d.iter().enumerate() {
+        updated_par[j].assert_guards("update_all");
         for (k, (&got, (&old_p, &dp))) in updated_par[j]
             .slice()
             .iter()
-            .zip(parity_bufs[j].slice().iter().zip(delta_par[j].slice()))
+            .zip(parity_bufs[j].slice().iter().zip(od.iter()))
             .enumerate()
         {
             assert_eq!(
                 got,
                 old_p ^ dp,
-                "updated_par != parity ^ delta on parity {:?} byte {k}",
+                "updated_par != parity ^ oracle_delta on parity {:?} byte {k}",
                 parity_kinds[j]
             );
         }
     }
+    data_bufs[target_i].assert_guards("update_old_immutable");
+    // Zero-parity update is a validated no-op.
+    assert_eq!(
+        code.update(UpdateRequest {
+            slot: target_slot,
+            old: data_bufs[target_i].slice(),
+            new: new_buf.slice(),
+            parity: Parities::default(),
+        }),
+        Ok(())
+    );
+    if let Some(s) = stats.as_deref_mut() {
+        s.encode_delta_ops += 1;
+    }
+
+    // 3b. Single-parity update per configured kind (maps to `apply_delta_ops`).
+    let mut single_par: Vec<GuardedBuf> = (0..parity_kinds.len())
+        .map(|j| {
+            let mut b = GuardedBuf::new(spec.parity_offsets[j], len, 0);
+            b.slice_mut().copy_from_slice(parity_bufs[j].slice());
+            b
+        })
+        .collect();
+    for (j, &pk) in parity_kinds.iter().enumerate() {
+        let p_single = Parities::default().with(pk, Some(single_par[j].slice_mut()));
+        code.update(UpdateRequest {
+            slot: target_slot,
+            old: data_bufs[target_i].slice(),
+            new: new_buf.slice(),
+            parity: p_single,
+        })
+        .expect("single-parity update must succeed");
+        single_par[j].assert_guards("update_single");
+        assert_eq!(
+            single_par[j].slice(),
+            updated_par[j].slice(),
+            "single-parity update diverged from multi-parity update on {:?}",
+            pk
+        );
+    }
     {
-        let updated_data: Vec<DataShard<'_>> = data_slots
+        let updated_data: Vec<DataShard<Option<&'_ [u8]>>> = data_slots
             .iter()
             .enumerate()
             .map(|(i, &s)| {
-                if i == target_i {
-                    DataShard::new(s, new_buf.slice())
+                let sl = if i == target_i {
+                    new_buf.slice()
                 } else {
-                    DataShard::new(s, data_bufs[i].slice())
-                }
+                    data_bufs[i].slice()
+                };
+                DataShard::new(s, Some(sl))
             })
             .collect();
-        let p_shards: Vec<ParityShard<'_>> = parity_kinds
-            .iter()
-            .enumerate()
-            .map(|(j, &pk)| ParityShard::new(pk, updated_par[j].slice()))
-            .collect();
+        let p_shards = parities_for_kinds(&parity_kinds, |j, _| Some(updated_par[j].slice()));
         assert_eq!(
-            code.verify(&updated_data, &p_shards),
+            code.verify(VerifyRequest {
+                data: &updated_data,
+                parity: p_shards,
+            }),
             Ok(true),
-            "apply_delta diverged from updated data"
+            "update diverged from updated data"
         );
     }
     if let Some(s) = stats.as_deref_mut() {
@@ -570,39 +642,55 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
 
     // 4. Erasure reconstruction (0..=P missing) verified against exact original bytes.
     if !spec.missing_indices.is_empty() {
-        let all_ids: Vec<(ShardId, &[u8])> = data_slots
+        let all_ids: Vec<(FuzzShardId, &[u8])> = data_slots
             .iter()
             .enumerate()
-            .map(|(i, &s)| (ShardId::Data(s), data_bufs[i].slice()))
+            .map(|(i, &s)| (FuzzShardId::Data(s), data_bufs[i].slice()))
             .chain(
                 parity_kinds
                     .iter()
                     .enumerate()
-                    .map(|(j, &pk)| (ShardId::Parity(pk), parity_bufs[j].slice())),
+                    .map(|(j, &pk)| (FuzzShardId::Parity(pk), parity_bufs[j].slice())),
             )
             .collect();
-        let mut present: Vec<Shard<'_>> = all_ids
-            .iter()
-            .enumerate()
-            .filter(|(idx, _)| !spec.missing_indices.contains(idx))
-            .map(|(_, &(id, sl))| Shard::new(id, sl))
-            .collect();
-        shuffle_with_seed(&mut present, splitmix64(spec.shuffle_seed ^ 0xBEEF));
-
         let mut missing_bufs: Vec<GuardedBuf> = spec
             .missing_indices
             .iter()
             .map(|_| GuardedBuf::new(spec.delta_offset, len, DIRTY_B))
             .collect();
         {
-            let mut m_muts: Vec<ShardMut<'_>> = spec
-                .missing_indices
-                .iter()
-                .zip(missing_bufs.iter_mut())
-                .map(|(&idx, b)| ShardMut::new(all_ids[idx].0, b.slice_mut()))
+            let mut m_opts: Vec<Option<&mut [u8]>> = missing_bufs
+                .iter_mut()
+                .map(|b| Some(b.slice_mut()))
                 .collect();
-            code.reconstruct(&present, &mut m_muts)
-                .expect("within-tolerance reconstruct must succeed");
+            let mut d_solve: Vec<DataShard<ShardRole<'_>>> = d_order
+                .iter()
+                .map(|&i| {
+                    let s = data_slots[i];
+                    let role = match spec.missing_indices.iter().position(|&idx| idx == i) {
+                        Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                        None => ShardRole::Input(data_bufs[i].slice()),
+                    };
+                    DataShard::new(s, role)
+                })
+                .collect();
+            let p_base = data_slots.len();
+            let p_solve = parities_for_kinds(&parity_kinds, |j, _| {
+                let global_idx = p_base + j;
+                match spec
+                    .missing_indices
+                    .iter()
+                    .position(|&idx| idx == global_idx)
+                {
+                    Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                    None => ShardRole::Input(parity_bufs[j].slice()),
+                }
+            });
+            code.solve(SolveRequest {
+                data: &mut d_solve,
+                parity: p_solve,
+            })
+            .expect("within-tolerance solve (reconstruct) must succeed");
         }
         for (slot_pos, (&idx, buf)) in spec.missing_indices.iter().zip(&missing_bufs).enumerate() {
             buf.assert_guards("reconstruct");
@@ -618,22 +706,14 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         }
     }
 
-    // 5. Over-tolerance erasure (missing_indices + extra up to P + 1) must return Err(TooManyErasures).
+    // 5. Over-tolerance erasure (missing_indices + extra up to P + 1) must return
+    //    Err(InsufficientParity { needed, present }).
     {
-        let all_ids: Vec<(ShardId, &[u8])> = data_slots
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| (ShardId::Data(s), data_bufs[i].slice()))
-            .chain(
-                parity_kinds
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &pk)| (ShardId::Parity(pk), parity_bufs[j].slice())),
-            )
-            .collect();
+        let p_base = data_slots.len();
+        let total = p_base + parity_kinds.len();
         let n_miss = parity_kinds.len() + 1;
         let mut over_missing = spec.missing_indices.clone();
-        for idx in 0..all_ids.len() {
+        for idx in 0..total {
             if over_missing.len() == n_miss {
                 break;
             }
@@ -641,23 +721,42 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
                 over_missing.push(idx);
             }
         }
-        let present: Vec<Shard<'_>> = all_ids
+        let missing_data = over_missing.iter().filter(|&&idx| idx < p_base).count();
+        let present_parity = (0..parity_kinds.len())
+            .filter(|&j| !over_missing.contains(&(p_base + j)))
+            .count();
+
+        let mut out_vecs: Vec<Vec<u8>> = vec![vec![0u8; len]; n_miss];
+        let mut m_opts: Vec<Option<&mut [u8]>> = out_vecs
+            .iter_mut()
+            .map(|v| Some(v.as_mut_slice()))
+            .collect();
+        let mut d_solve: Vec<DataShard<ShardRole<'_>>> = data_slots
             .iter()
             .enumerate()
-            .filter(|(idx, _)| !over_missing.contains(idx))
-            .map(|(_, &(id, sl))| Shard::new(id, sl))
+            .map(|(i, &s)| {
+                let role = match over_missing.iter().position(|&idx| idx == i) {
+                    Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                    None => ShardRole::Input(data_bufs[i].slice()),
+                };
+                DataShard::new(s, role)
+            })
             .collect();
-        let mut out_vecs: Vec<Vec<u8>> = vec![vec![0u8; len]; n_miss];
-        let mut m_muts: Vec<ShardMut<'_>> = over_missing
-            .iter()
-            .zip(out_vecs.iter_mut())
-            .map(|(&idx, v)| ShardMut::new(all_ids[idx].0, v.as_mut_slice()))
-            .collect();
+        let p_solve = parities_for_kinds(&parity_kinds, |j, _| {
+            let global_idx = p_base + j;
+            match over_missing.iter().position(|&idx| idx == global_idx) {
+                Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                None => ShardRole::Input(parity_bufs[j].slice()),
+            }
+        });
         assert_eq!(
-            code.reconstruct(&present, &mut m_muts),
-            Err(ParityError::TooManyErasures {
-                num_parity: parity_kinds.len(),
-                missing: n_miss,
+            code.solve(SolveRequest {
+                data: &mut d_solve,
+                parity: p_solve,
+            }),
+            Err(ParityError::InsufficientParity {
+                needed: missing_data,
+                present: present_parity,
             })
         );
         if let Some(s) = stats.as_deref_mut() {
@@ -665,21 +764,63 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         }
     }
 
-    // 6. Adversarial error checks (incomplete shard set, unknown slot).
-    if data_slots.len() > 1 {
-        let d_shards: Vec<DataShard<'_>> = data_slots[1..]
+    // 6. Adversarial error checks (NoOutputShards, IncompleteDataSet,
+    //    UnknownDataSlot, verify InsufficientParity).
+    {
+        let mut d_all_in: Vec<DataShard<ShardRole<'_>>> = data_slots
             .iter()
             .enumerate()
-            .map(|(i, &s)| DataShard::new(s, data_bufs[i + 1].slice()))
+            .map(|(i, &s)| DataShard::new(s, ShardRole::Input(data_bufs[i].slice())))
             .collect();
-        let p_shards: Vec<ParityShard<'_>> = parity_kinds
+        let p_all_in = parities_for_kinds(&parity_kinds, |j, _| {
+            ShardRole::Input(parity_bufs[j].slice())
+        });
+        assert_eq!(
+            code.solve(SolveRequest {
+                data: &mut d_all_in,
+                parity: p_all_in,
+            }),
+            Err(ParityError::NoOutputShards)
+        );
+    }
+    if data_slots.len() > 1 {
+        let d_shards: Vec<DataShard<Option<&'_ [u8]>>> = data_slots[1..]
             .iter()
             .enumerate()
-            .map(|(j, &pk)| ParityShard::new(pk, parity_bufs[j].slice()))
+            .map(|(i, &s)| DataShard::new(s, Some(data_bufs[i + 1].slice())))
+            .collect();
+        let p_shards = parities_for_kinds(&parity_kinds, |j, _| Some(parity_bufs[j].slice()));
+        assert_eq!(
+            code.verify(VerifyRequest {
+                data: &d_shards,
+                parity: p_shards,
+            }),
+            Err(ParityError::IncompleteDataSet)
+        );
+    }
+    {
+        // verify requires present_parity >= missing_data + 1 when missing_data > 0.
+        let d_shards: Vec<DataShard<Option<&'_ [u8]>>> = data_slots
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let opt = if i == 0 {
+                    None
+                } else {
+                    Some(data_bufs[i].slice())
+                };
+                DataShard::new(s, opt)
+            })
             .collect();
         assert_eq!(
-            code.verify(&d_shards, &p_shards),
-            Err(ParityError::IncompleteShardSet)
+            code.verify(VerifyRequest {
+                data: &d_shards,
+                parity: Parities::default(),
+            }),
+            Err(ParityError::InsufficientParity {
+                needed: 2,
+                present: 0,
+            })
         );
     }
     if data_slots.len() < 255 {
@@ -690,16 +831,19 @@ fn fuzz_parity_bytes_inner(data: &[u8], mut stats: Option<&mut ParityFuzzSummary
         let absent_slot =
             DataSlot::new(used.iter().position(|&b| !b).expect("unused slot") as u8).unwrap();
         let mut p_out = vec![vec![0u8; len]; parity_kinds.len()];
-        let mut p_muts: Vec<ParityShardMut<'_>> = parity_kinds
+        let p_upd: Parities<Option<&mut [u8]>> = parity_kinds
             .iter()
             .zip(p_out.iter_mut())
-            .map(|(&pk, v)| ParityShardMut::new(pk, v.as_mut_slice()))
+            .map(|(&k, v)| (k, Some(v.as_mut_slice())))
             .collect();
         assert_eq!(
-            code.encode_delta(absent_slot, data_bufs[0].slice(), &mut p_muts),
-            Err(ParityError::UnknownShard {
-                id: ShardId::Data(absent_slot)
-            })
+            code.update(UpdateRequest {
+                slot: absent_slot,
+                old: data_bufs[0].slice(),
+                new: new_buf.slice(),
+                parity: p_upd,
+            }),
+            Err(ParityError::UnknownDataSlot { slot: absent_slot })
         );
     }
     if let Some(s) = stats {
@@ -1301,17 +1445,12 @@ mod tests {
         let mut rng = substream(0xF4_0001, "oracle-vs-codec");
 
         for &kinds in PARITY_SUBSETS {
-            let mut code = ParityCode::with_slots(&slots, kinds).unwrap();
+            let code = ParityCode::with_slots(&slots, kinds).unwrap();
             for &len in &[
                 1usize, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 513, 4096,
             ] {
                 let data_vecs: Vec<Vec<u8>> = (0..slots.len())
                     .map(|_| (0..len).map(|_| rng.random()).collect())
-                    .collect();
-                let data_shards: Vec<DataShard<'_>> = slots
-                    .iter()
-                    .zip(&data_vecs)
-                    .map(|(&s, v)| DataShard::new(s, v.as_slice()))
                     .collect();
                 let oracle_data: Vec<(DataSlot, &[u8])> = slots
                     .iter()
@@ -1319,15 +1458,24 @@ mod tests {
                     .map(|(&s, v)| (s, v.as_slice()))
                     .collect();
 
-                // 1. Encode matches scalar oracle byte-for-byte.
+                // 1. Solve (encode) matches scalar oracle byte-for-byte.
                 let mut par_vecs: Vec<Vec<u8>> = kinds.iter().map(|_| vec![0xA5; len]).collect();
                 {
-                    let mut par_mut: Vec<ParityShardMut<'_>> = kinds
+                    let mut data_shards: Vec<DataShard<ShardRole<'_>>> = slots
                         .iter()
-                        .zip(&mut par_vecs)
-                        .map(|(&k, v)| ParityShardMut::new(k, v.as_mut_slice()))
+                        .zip(&data_vecs)
+                        .map(|(&s, v)| DataShard::new(s, ShardRole::Input(v.as_slice())))
                         .collect();
-                    code.encode(&data_shards, &mut par_mut).unwrap();
+                    let parity: Parities<ShardRole<'_>> = kinds
+                        .iter()
+                        .zip(par_vecs.iter_mut())
+                        .map(|(&k, v)| (k, ShardRole::Output(v.as_mut_slice())))
+                        .collect();
+                    code.solve(SolveRequest {
+                        data: &mut data_shards,
+                        parity,
+                    })
+                    .unwrap();
                 }
                 let oracle_par = scalar_oracle::encode(&oracle_data, kinds, len);
                 for (i, &k) in kinds.iter().enumerate() {
@@ -1338,35 +1486,50 @@ mod tests {
                     );
                 }
 
-                // 2. encode_delta matches scalar oracle byte-for-byte.
-                let delta_slot = slots[len % slots.len()];
-                let delta_buf: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                let mut codec_deltas: Vec<Vec<u8>> =
-                    kinds.iter().map(|_| vec![0x5A; len]).collect();
+                // 2. update matches scalar oracle delta byte-for-byte.
+                let delta_idx = len % slots.len();
+                let delta_slot = slots[delta_idx];
+                let new_buf: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                let delta_buf: Vec<u8> = data_vecs[delta_idx]
+                    .iter()
+                    .zip(&new_buf)
+                    .map(|(&o, &n)| o ^ n)
+                    .collect();
+                let mut updated_par = par_vecs.clone();
                 {
-                    let mut out_mut: Vec<ParityShardMut<'_>> = kinds
+                    let parity: Parities<Option<&mut [u8]>> = kinds
                         .iter()
-                        .zip(&mut codec_deltas)
-                        .map(|(&k, v)| ParityShardMut::new(k, v.as_mut_slice()))
+                        .zip(updated_par.iter_mut())
+                        .map(|(&k, v)| (k, Some(v.as_mut_slice())))
                         .collect();
-                    code.encode_delta(delta_slot, &delta_buf, &mut out_mut)
-                        .unwrap();
+                    code.update(UpdateRequest {
+                        slot: delta_slot,
+                        old: &data_vecs[delta_idx],
+                        new: &new_buf,
+                        parity,
+                    })
+                    .unwrap();
                 }
                 let oracle_deltas = scalar_oracle::encode_delta(delta_slot, &delta_buf, kinds);
                 for (i, &k) in kinds.iter().enumerate() {
+                    let expected: Vec<u8> = par_vecs[i]
+                        .iter()
+                        .zip(&oracle_deltas[i].1)
+                        .map(|(&p, &d)| p ^ d)
+                        .collect();
                     assert_eq!(
-                        codec_deltas[i], oracle_deltas[i].1,
-                        "encode_delta mismatch for slot={delta_slot:?} parity={k:?} len={len}"
+                        updated_par[i], expected,
+                        "update mismatch for slot={delta_slot:?} parity={k:?} len={len}"
                     );
                 }
 
                 // 3. Reconstruct 1..=P erasures (data-only, parity-only, mixed).
-                let mut all_shards: Vec<(ShardId, &[u8])> = Vec::new();
+                let mut all_shards: Vec<(FuzzShardId, &[u8])> = Vec::new();
                 for (&s, v) in slots.iter().zip(&data_vecs) {
-                    all_shards.push((ShardId::Data(s), v.as_slice()));
+                    all_shards.push((FuzzShardId::Data(s), v.as_slice()));
                 }
                 for (&k, v) in kinds.iter().zip(&par_vecs) {
-                    all_shards.push((ShardId::Parity(k), v.as_slice()));
+                    all_shards.push((FuzzShardId::Parity(k), v.as_slice()));
                 }
 
                 let erasure_sets: Vec<Vec<usize>> = match kinds.len() {
@@ -1383,24 +1546,37 @@ mod tests {
                     ],
                 };
                 for missing_idx in erasure_sets {
-                    let present_codec: Vec<Shard<'_>> = all_shards
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !missing_idx.contains(idx))
-                        .map(|(_, &(id, bytes))| Shard::new(id, bytes))
-                        .collect();
-                    let missing_ids: Vec<ShardId> =
-                        missing_idx.iter().map(|&idx| all_shards[idx].0).collect();
-
                     let mut codec_out: Vec<Vec<u8>> =
-                        missing_ids.iter().map(|_| vec![0xEE; len]).collect();
+                        missing_idx.iter().map(|_| vec![0xEE; len]).collect();
                     {
-                        let mut missing_mut: Vec<ShardMut<'_>> = missing_ids
-                            .iter()
-                            .zip(&mut codec_out)
-                            .map(|(&id, v)| ShardMut::new(id, v.as_mut_slice()))
+                        let mut m_opts: Vec<Option<&mut [u8]>> = codec_out
+                            .iter_mut()
+                            .map(|v| Some(v.as_mut_slice()))
                             .collect();
-                        code.reconstruct(&present_codec, &mut missing_mut).unwrap();
+                        let mut data_shards: Vec<DataShard<ShardRole<'_>>> = slots
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &s)| {
+                                let role = match missing_idx.iter().position(|&idx| idx == i) {
+                                    Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                                    None => ShardRole::Input(data_vecs[i].as_slice()),
+                                };
+                                DataShard::new(s, role)
+                            })
+                            .collect();
+                        let p_base = slots.len();
+                        let parity = parities_for_kinds(kinds, |j, _| {
+                            let global_idx = p_base + j;
+                            match missing_idx.iter().position(|&idx| idx == global_idx) {
+                                Some(pos) => ShardRole::Output(m_opts[pos].take().unwrap()),
+                                None => ShardRole::Input(par_vecs[j].as_slice()),
+                            }
+                        });
+                        code.solve(SolveRequest {
+                            data: &mut data_shards,
+                            parity,
+                        })
+                        .unwrap();
                     }
 
                     for (m, &orig_idx) in missing_idx.iter().enumerate() {
@@ -1469,11 +1645,11 @@ mod tests {
                         gb
                     })
                     .collect();
-                let d_shards: Vec<DataShard<'_>> = spec
+                let mut d_shards: Vec<DataShard<ShardRole<'_>>> = spec
                     .data_shards
                     .iter()
                     .zip(&data_bufs)
-                    .map(|(ds, gb)| DataShard::new(ds.slot, gb.slice()))
+                    .map(|(ds, gb)| DataShard::new(ds.slot, ShardRole::Input(gb.slice())))
                     .collect();
                 let oracle_d: Vec<(DataSlot, &[u8])> = spec
                     .data_shards
@@ -1487,13 +1663,17 @@ mod tests {
                     .map(|&off| GuardedBuf::new(off, spec.shard_len, spec.dirty_fill))
                     .collect();
                 {
-                    let mut p_mut: Vec<ParityShardMut<'_>> = spec
+                    let parity: Parities<ShardRole<'_>> = spec
                         .parity_kinds
                         .iter()
-                        .zip(&mut par_bufs)
-                        .map(|(&k, gb)| ParityShardMut::new(k, gb.slice_mut()))
+                        .zip(par_bufs.iter_mut())
+                        .map(|(&k, gb)| (k, ShardRole::Output(gb.slice_mut())))
                         .collect();
-                    code.encode(&d_shards, &mut p_mut).unwrap();
+                    code.solve(SolveRequest {
+                        data: &mut d_shards,
+                        parity,
+                    })
+                    .unwrap();
                 }
                 let oracle_p = scalar_oracle::encode(&oracle_d, &spec.parity_kinds, spec.shard_len);
                 for (i, gb) in par_bufs.iter().enumerate() {

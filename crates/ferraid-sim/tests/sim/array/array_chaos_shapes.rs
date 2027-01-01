@@ -37,7 +37,9 @@ use ferraid_core::meta::{
     ARRAY_META_FORMAT_VERSION, ArrayMeta, ConfigPlacement, DEFAULT_IO_ALIGN, Guid, MemberMeta,
     MemberState, MetaPartUuid, PayloadPartUuid, PoolGuid, PoolName,
 };
-use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
+use ferraid_core::parity::{
+    DataShard, DataSlot, Parities, ParityCode, ParityKind, ShardRole, SolveRequest,
+};
 use ferraid_core::sync::AsyncMutex;
 use ferraid_sim::testkit::{
     RigParams, SimRig, check_parity, create_intent, drive, intent_dev_len, make_buf, max_io_align,
@@ -615,20 +617,32 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
                 shards.push(vec![0u8; CHUNK as usize]);
             }
         }
-        let data_shards: Vec<DataShard<'_>> = shards
+        let mut data_shards: Vec<DataShard<ShardRole<'_>>> = shards
             .iter()
             .enumerate()
-            .map(|(i, s)| DataShard::new(DataSlot::new(i as u8).unwrap(), s.as_slice()))
+            .map(|(i, s)| {
+                DataShard::new(
+                    DataSlot::new(i as u8).unwrap(),
+                    ShardRole::Input(s.as_slice()),
+                )
+            })
             .collect();
         let mut expected_p = vec![vec![0u8; CHUNK as usize]; N_PARITY as usize];
-        let mut par_shards: Vec<ParityShardMut<'_>> = expected_p
+        let parity: Parities<ShardRole<'_>> = expected_p
             .iter_mut()
             .enumerate()
             .map(|(j, v)| {
-                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+                (
+                    ParityKind::try_from(j as u8).unwrap(),
+                    ShardRole::Output(v.as_mut_slice()),
+                )
             })
             .collect();
-        code.encode(&data_shards, &mut par_shards).unwrap();
+        code.solve(SolveRequest {
+            data: &mut data_shards,
+            parity,
+        })
+        .unwrap();
 
         for j in 0..N_PARITY as usize {
             let p = parity_devs[j].clone();

@@ -11,11 +11,10 @@
 //! - [`ParityKind::R`] (slot `2`): `xor(4^{s_i} * D_i)` (coefficient generator
 //!   matching OpenZFS `raidz3`)
 //!
-//! Every [`ParityCode`] method associates buffers explicitly with typed
-//! [`DataSlot`], [`ParityKind`], or [`ShardId`] tags ([`DataShard`],
-//! [`ParityShard`], [`ParityShardMut`], [`Shard`], [`ShardMut`]), accepting
-//! slices in any order and validating exact membership against the configured
-//! topology with zero steady-state heap allocations.
+//! [`ParityCode`] is a small `Copy` descriptor with three unified operations —
+//! [`ParityCode::solve`], [`ParityCode::verify`], and [`ParityCode::update`] —
+//! accepting data shards in any slice order and validating exact topology
+//! membership with zero heap allocations.
 //!
 //! Vector inner loops use `fearless_simd` for portable runtime SIMD dispatch
 //! (AVX-512 / AVX2 / SSE4.2 / NEON / WASM / scalar fallback) with zero
@@ -24,6 +23,7 @@
 //! scalar byte-lookup fallback.
 
 use std::fmt;
+use std::ops::{Index, IndexMut};
 
 mod codec;
 mod gf256;
@@ -34,7 +34,6 @@ mod simd;
 mod readme_doctests {}
 
 pub use codec::ParityCode;
-pub use simd::xor_into;
 
 /// Maximum number of parity shards supported (`P`, `Q`, `R`).
 pub const MAX_PARITY: usize = 3;
@@ -46,6 +45,12 @@ pub const MAX_DATA_SLOT: u8 = 254;
 /// Maximum number of data disks supported (`255`, corresponding to slots
 /// `0..=254`).
 pub const MAX_DATA_DISKS: usize = 255;
+
+/// Maximum number of surviving input shards (`MAX_DATA_DISKS + MAX_PARITY`).
+pub(crate) const MAX_INPUTS: usize = MAX_DATA_DISKS + MAX_PARITY;
+
+/// Fast-path stack table capacity for common (`<= 16`-disk) arrays.
+pub(crate) const FAST_INPUTS: usize = 16;
 
 /// Parity slot for `P` (XOR parity, coefficient `1`).
 const PARITY_SLOT_P: u8 = 0;
@@ -64,6 +69,9 @@ const PARITY_SLOT_R: u8 = 2;
 pub struct DataSlot(u8);
 
 impl DataSlot {
+    /// Slot index `0`.
+    pub const ZERO: Self = Self(0);
+
     /// Maximum valid data slot (`254`).
     pub const MAX: u8 = MAX_DATA_SLOT;
 
@@ -163,146 +171,170 @@ impl fmt::Display for ParityKind {
     }
 }
 
-/// Identifies a shard within the array by its typed data slot or parity kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ShardId {
-    /// Data shard at [`DataSlot`].
-    Data(DataSlot),
-    /// Parity shard of [`ParityKind`].
-    Parity(ParityKind),
+/// Fixed three-slot container indexed by [`ParityKind`] (`P`, `Q`, `R`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Parities<T> {
+    /// `P` parity entry (slot `0`).
+    pub p: T,
+    /// `Q` parity entry (slot `1`).
+    pub q: T,
+    /// `R` parity entry (slot `2`).
+    pub r: T,
 }
 
-impl From<DataSlot> for ShardId {
-    fn from(slot: DataSlot) -> Self {
-        Self::Data(slot)
-    }
-}
-
-impl From<ParityKind> for ShardId {
-    fn from(kind: ParityKind) -> Self {
-        Self::Parity(kind)
-    }
-}
-
-impl fmt::Display for ShardId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Data(slot) => write!(f, "{slot}"),
-            Self::Parity(kind) => write!(f, "parity[{kind}]"),
+impl<T> Parities<T> {
+    /// Construct a [`Parities`] container by invoking `f` for `P`, `Q`, and `R`.
+    #[inline]
+    pub fn from_fn(mut f: impl FnMut(ParityKind) -> T) -> Self {
+        Self {
+            p: f(ParityKind::P),
+            q: f(ParityKind::Q),
+            r: f(ParityKind::R),
         }
     }
+
+    /// Return `self` with `kind`'s entry replaced by `val`.
+    #[inline]
+    pub fn with(mut self, kind: ParityKind, val: T) -> Self {
+        *self.get_mut(kind) = val;
+        self
+    }
+
+    /// Return a shared reference to `kind`'s entry.
+    #[inline]
+    pub const fn get(&self, kind: ParityKind) -> &T {
+        match kind {
+            ParityKind::P => &self.p,
+            ParityKind::Q => &self.q,
+            ParityKind::R => &self.r,
+        }
+    }
+
+    /// Return a mutable reference to `kind`'s entry.
+    #[inline]
+    pub const fn get_mut(&mut self, kind: ParityKind) -> &mut T {
+        match kind {
+            ParityKind::P => &mut self.p,
+            ParityKind::Q => &mut self.q,
+            ParityKind::R => &mut self.r,
+        }
+    }
+
+    /// Iterate over `(kind, &entry)` in canonical `P`, `Q`, `R` order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (ParityKind, &T)> {
+        [
+            (ParityKind::P, &self.p),
+            (ParityKind::Q, &self.q),
+            (ParityKind::R, &self.r),
+        ]
+        .into_iter()
+    }
+
+    /// Iterate over `(kind, &mut entry)` in canonical `P`, `Q`, `R` order.
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (ParityKind, &mut T)> {
+        [
+            (ParityKind::P, &mut self.p),
+            (ParityKind::Q, &mut self.q),
+            (ParityKind::R, &mut self.r),
+        ]
+        .into_iter()
+    }
 }
 
-/// Immutable data shard buffer paired with its [`DataSlot`].
-#[derive(Debug, Clone, Copy)]
-pub struct DataShard<'a> {
+impl<T> Index<ParityKind> for Parities<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, kind: ParityKind) -> &Self::Output {
+        self.get(kind)
+    }
+}
+
+impl<T> IndexMut<ParityKind> for Parities<T> {
+    #[inline]
+    fn index_mut(&mut self, kind: ParityKind) -> &mut Self::Output {
+        self.get_mut(kind)
+    }
+}
+
+impl<T: Default> FromIterator<(ParityKind, T)> for Parities<T> {
+    #[inline]
+    fn from_iter<I: IntoIterator<Item = (ParityKind, T)>>(iter: I) -> Self {
+        let mut out = Self::default();
+        for (kind, val) in iter {
+            *out.get_mut(kind) = val;
+        }
+        out
+    }
+}
+
+/// Data shard descriptor pairing a [`DataSlot`] with its role or buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataShard<T> {
     /// Configured `GF(2^8)` data slot.
     pub slot: DataSlot,
-    /// Shard byte slice.
-    pub bytes: &'a [u8],
+    /// Shard role or buffer reference.
+    pub role: T,
 }
 
-impl<'a> DataShard<'a> {
-    /// Pair `slot` with `bytes`.
-    pub const fn new(slot: DataSlot, bytes: &'a [u8]) -> Self {
-        Self { slot, bytes }
+impl<T> DataShard<T> {
+    /// Pair `slot` with `role`.
+    #[inline]
+    pub const fn new(slot: DataSlot, role: T) -> Self {
+        Self { slot, role }
     }
 }
 
-/// Immutable parity shard buffer paired with its [`ParityKind`].
-#[derive(Debug, Clone, Copy)]
-pub struct ParityShard<'a> {
-    /// Parity syndrome role (`P`, `Q`, or `R`).
-    pub kind: ParityKind,
-    /// Shard byte slice.
-    pub bytes: &'a [u8],
+/// Participation role of a shard in [`ParityCode::solve`].
+#[derive(Debug, Default)]
+pub enum ShardRole<'a> {
+    /// Surviving shard read as input.
+    Input(&'a [u8]),
+    /// Missing shard reconstructed/encoded directly into this output buffer.
+    Output(&'a mut [u8]),
+    /// Shard omitted from this solve (unconfigured parity, missing data not
+    /// needed as output, or unneeded healthy parity).
+    #[default]
+    Absent,
 }
 
-impl<'a> ParityShard<'a> {
-    /// Pair `kind` with `bytes`.
-    pub const fn new(kind: ParityKind, bytes: &'a [u8]) -> Self {
-        Self { kind, bytes }
-    }
-}
-
-/// Mutable parity shard buffer paired with its [`ParityKind`].
+/// Request descriptor for [`ParityCode::solve`].
+///
+/// Separate `'d` and `'p` lifetimes prevent `&mut` invariance from requiring
+/// data and parity buffer borrows to have identical lifetimes.
 #[derive(Debug)]
-pub struct ParityShardMut<'a> {
-    /// Parity syndrome role (`P`, `Q`, or `R`).
-    pub kind: ParityKind,
-    /// Mutable shard byte slice.
-    pub bytes: &'a mut [u8],
+pub struct SolveRequest<'a, 'd, 'p> {
+    /// Exact configured data slots (in any order) with their roles.
+    pub data: &'a mut [DataShard<ShardRole<'d>>],
+    /// Parity roles indexed by [`ParityKind`] (`Absent` for unconfigured or
+    /// omitted parity disks).
+    pub parity: Parities<ShardRole<'p>>,
 }
 
-impl<'a> ParityShardMut<'a> {
-    /// Pair `kind` with mutable buffer `bytes`.
-    pub fn new(kind: ParityKind, bytes: &'a mut [u8]) -> Self {
-        Self { kind, bytes }
-    }
-}
-
-/// Immutable shard buffer (data or parity) paired with its [`ShardId`].
+/// Request descriptor for [`ParityCode::verify`].
 #[derive(Debug, Clone, Copy)]
-pub struct Shard<'a> {
-    /// Shard identifier (`Data` or `Parity`).
-    pub id: ShardId,
-    /// Shard byte slice.
-    pub bytes: &'a [u8],
+pub struct VerifyRequest<'a, 'b> {
+    /// Exact configured data slots (in any order); `None` marks a missing
+    /// data shard recovered implicitly during degraded verification.
+    pub data: &'a [DataShard<Option<&'b [u8]>>],
+    /// Available healthy parity buffers (`None` for missing or unconfigured
+    /// parity disks). At least `missing_data + 1` parity shards must be `Some`.
+    pub parity: Parities<Option<&'b [u8]>>,
 }
 
-impl<'a> Shard<'a> {
-    /// Pair `id` with `bytes`.
-    pub const fn new(id: ShardId, bytes: &'a [u8]) -> Self {
-        Self { id, bytes }
-    }
-
-    /// Construct a data shard from `slot` and `bytes`.
-    pub const fn data(slot: DataSlot, bytes: &'a [u8]) -> Self {
-        Self {
-            id: ShardId::Data(slot),
-            bytes,
-        }
-    }
-
-    /// Construct a parity shard from `kind` and `bytes`.
-    pub const fn parity(kind: ParityKind, bytes: &'a [u8]) -> Self {
-        Self {
-            id: ShardId::Parity(kind),
-            bytes,
-        }
-    }
-}
-
-/// Mutable shard buffer (data or parity) paired with its [`ShardId`].
+/// Request descriptor for [`ParityCode::update`].
 #[derive(Debug)]
-pub struct ShardMut<'a> {
-    /// Shard identifier (`Data` or `Parity`).
-    pub id: ShardId,
-    /// Mutable shard byte slice.
-    pub bytes: &'a mut [u8],
-}
-
-impl<'a> ShardMut<'a> {
-    /// Pair `id` with mutable buffer `bytes`.
-    pub fn new(id: ShardId, bytes: &'a mut [u8]) -> Self {
-        Self { id, bytes }
-    }
-
-    /// Construct a mutable data shard from `slot` and `bytes`.
-    pub fn data(slot: DataSlot, bytes: &'a mut [u8]) -> Self {
-        Self {
-            id: ShardId::Data(slot),
-            bytes,
-        }
-    }
-
-    /// Construct a mutable parity shard from `kind` and `bytes`.
-    pub fn parity(kind: ParityKind, bytes: &'a mut [u8]) -> Self {
-        Self {
-            id: ShardId::Parity(kind),
-            bytes,
-        }
-    }
+pub struct UpdateRequest<'a> {
+    /// Data slot being overwritten.
+    pub slot: DataSlot,
+    /// Previous data bytes (never mutated).
+    pub old: &'a [u8],
+    /// New data bytes.
+    pub new: &'a [u8],
+    /// Parity buffers updated in place with `gf_coeff(kind, slot) * (old ^ new)`.
+    pub parity: Parities<Option<&'a mut [u8]>>,
 }
 
 /// Why a [`ParityCode`] construction or operation failed.
@@ -340,23 +372,20 @@ pub enum ParityError {
         /// The duplicated parity kind.
         kind: ParityKind,
     },
-    /// A shard id was supplied that is not part of this [`ParityCode`] topology.
-    UnknownShard {
-        /// The unexpected shard id.
-        id: ShardId,
+    /// A data slot was supplied that is not part of this [`ParityCode`] topology.
+    UnknownDataSlot {
+        /// The unexpected data slot.
+        slot: DataSlot,
     },
-    /// The same shard appeared more than once in the call arguments.
-    DuplicateShard {
-        /// The duplicated shard id.
-        id: ShardId,
+    /// A parity kind was supplied that is not part of this [`ParityCode`] topology.
+    UnknownParityKind {
+        /// The unexpected parity kind.
+        kind: ParityKind,
     },
-    /// The supplied shards do not cover the exact configured topology.
-    IncompleteShardSet,
-    /// A shard length was zero.
-    InvalidShardLen {
-        /// The offending length.
-        len: usize,
-    },
+    /// The supplied data shards do not cover the exact configured data topology.
+    IncompleteDataSet,
+    /// A shard buffer had length zero.
+    EmptyShard,
     /// Shards of differing lengths were supplied to one call.
     MismatchedShardLen {
         /// The length inferred for the call.
@@ -364,13 +393,14 @@ pub enum ParityError {
         /// The length that did not match.
         got: usize,
     },
-    /// More than `num_parity` shards are missing — beyond erasure tolerance.
-    /// Reconstruction is refused; no data is fabricated.
-    TooManyErasures {
-        /// Configured `num_parity`.
-        num_parity: usize,
-        /// Number of shards requested for reconstruction.
-        missing: usize,
+    /// [`ParityCode::solve`] was called with zero [`ShardRole::Output`] shards.
+    NoOutputShards,
+    /// Fewer healthy input parity shards were supplied than required.
+    InsufficientParity {
+        /// Minimum input parity shards required.
+        needed: usize,
+        /// Input parity shards actually supplied.
+        present: usize,
     },
     /// An internal invariant was violated (should be unreachable). The string
     /// pinpoints the site.
@@ -397,24 +427,22 @@ impl fmt::Display for ParityError {
             }
             Self::DuplicateDataSlot { slot } => write!(f, "duplicate data slot {slot}"),
             Self::DuplicateParityKind { kind } => write!(f, "duplicate parity kind {kind}"),
-            Self::UnknownShard { id } => write!(f, "unknown shard {id}"),
-            Self::DuplicateShard { id } => write!(f, "duplicate shard {id}"),
-            Self::IncompleteShardSet => {
-                write!(f, "supplied shards do not cover configured topology")
+            Self::UnknownDataSlot { slot } => write!(f, "unknown data slot {slot}"),
+            Self::UnknownParityKind { kind } => write!(f, "unknown parity kind {kind}"),
+            Self::IncompleteDataSet => {
+                write!(f, "supplied data shards do not cover configured topology")
             }
-            Self::InvalidShardLen { len } => {
-                write!(f, "invalid shard length {len} (must be non-zero)")
-            }
+            Self::EmptyShard => write!(f, "shard length must be non-zero"),
             Self::MismatchedShardLen { expected, got } => {
                 write!(f, "mismatched shard length: expected {expected}, got {got}")
             }
-            Self::TooManyErasures {
-                num_parity,
-                missing,
-            } => write!(
-                f,
-                "too many erasures: {missing} missing exceeds tolerance {num_parity}"
-            ),
+            Self::NoOutputShards => write!(f, "solve requires at least one output shard"),
+            Self::InsufficientParity { needed, present } => {
+                write!(
+                    f,
+                    "insufficient parity shards: need {needed}, have {present}"
+                )
+            }
             Self::Internal(s) => write!(f, "internal parity error: {s}"),
         }
     }
@@ -428,6 +456,7 @@ mod tests {
 
     #[test]
     fn shard_identifier_helpers_and_conversions() {
+        assert_eq!(DataSlot::ZERO.get(), 0);
         let slot = DataSlot::new(7).unwrap();
         assert_eq!(slot.get(), 7);
         assert_eq!(DataSlot::try_from(7), Ok(slot));
@@ -459,43 +488,44 @@ mod tests {
             Err(ParityError::InvalidParitySlot { slot: 3 })
         );
 
-        let d_id = ShardId::from(slot);
-        let p_id = ShardId::from(ParityKind::Q);
-        assert_eq!(d_id, ShardId::Data(slot));
-        assert_eq!(p_id, ShardId::Parity(ParityKind::Q));
-        assert_eq!(d_id.to_string(), "data[7]");
-        assert_eq!(p_id.to_string(), "parity[Q]");
-
-        let mut buf = [0u8; 4];
-        let ds = DataShard::new(slot, &buf);
-        let ps = ParityShard::new(ParityKind::P, &buf);
-        let sd = Shard::data(slot, &buf);
-        let sp = Shard::parity(ParityKind::R, &buf);
-        let sn = Shard::new(d_id, &buf);
+        let mut p = Parities::from_fn(|k| k.name()).with(ParityKind::Q, "q2");
+        assert_eq!(p[ParityKind::P], "P");
+        assert_eq!(p[ParityKind::Q], "q2");
+        assert_eq!(p[ParityKind::R], "R");
+        p[ParityKind::R] = "r2";
+        assert_eq!(*p.get(ParityKind::R), "r2");
+        let collected: Vec<_> = p.iter().map(|(k, &v)| (k, v)).collect();
         assert_eq!(
-            (ds.slot, ps.kind, sd.id, sp.id, sn.id),
-            (
-                slot,
-                ParityKind::P,
-                d_id,
-                ShardId::Parity(ParityKind::R),
-                d_id
-            )
+            collected,
+            vec![
+                (ParityKind::P, "P"),
+                (ParityKind::Q, "q2"),
+                (ParityKind::R, "r2")
+            ]
         );
-        let psm = ParityShardMut::new(ParityKind::Q, &mut buf);
-        assert_eq!(psm.kind, ParityKind::Q);
-        let sm_d = ShardMut::data(slot, &mut buf);
-        assert_eq!(sm_d.id, d_id);
-        let sm_p = ShardMut::parity(ParityKind::R, &mut buf);
-        assert_eq!(sm_p.id, ShardId::Parity(ParityKind::R));
-        let sm_n = ShardMut::new(p_id, &mut buf);
-        assert_eq!(sm_n.id, p_id);
+        for (k, v) in p.iter_mut() {
+            if k == ParityKind::P {
+                *v = "p2";
+            }
+        }
+        assert_eq!(p.p, "p2");
+
+        let collected_par: Parities<&str> = [(ParityKind::Q, "q_only"), (ParityKind::R, "r_only")]
+            .into_iter()
+            .collect();
+        assert_eq!(collected_par.p, "");
+        assert_eq!(collected_par.q, "q_only");
+        assert_eq!(collected_par.r, "r_only");
+
+        let ds = DataShard::new(slot, ShardRole::Absent);
+        assert_eq!(ds.slot, slot);
+        assert!(matches!(ds.role, ShardRole::Absent));
+        assert!(matches!(ShardRole::default(), ShardRole::Absent));
     }
 
     #[test]
     fn parity_error_display_covers_all_variants() {
         let slot = DataSlot::new(2).unwrap();
-        let id = ShardId::Data(slot);
         let cases = [
             (
                 ParityError::NoDataDisks,
@@ -530,19 +560,21 @@ mod tests {
                 },
                 "duplicate parity kind Q",
             ),
-            (ParityError::UnknownShard { id }, "unknown shard data[2]"),
             (
-                ParityError::DuplicateShard { id },
-                "duplicate shard data[2]",
+                ParityError::UnknownDataSlot { slot },
+                "unknown data slot data[2]",
             ),
             (
-                ParityError::IncompleteShardSet,
-                "supplied shards do not cover configured topology",
+                ParityError::UnknownParityKind {
+                    kind: ParityKind::R,
+                },
+                "unknown parity kind R",
             ),
             (
-                ParityError::InvalidShardLen { len: 0 },
-                "invalid shard length 0 (must be non-zero)",
+                ParityError::IncompleteDataSet,
+                "supplied data shards do not cover configured topology",
             ),
+            (ParityError::EmptyShard, "shard length must be non-zero"),
             (
                 ParityError::MismatchedShardLen {
                     expected: 16,
@@ -551,11 +583,15 @@ mod tests {
                 "mismatched shard length: expected 16, got 8",
             ),
             (
-                ParityError::TooManyErasures {
-                    num_parity: 2,
-                    missing: 3,
+                ParityError::NoOutputShards,
+                "solve requires at least one output shard",
+            ),
+            (
+                ParityError::InsufficientParity {
+                    needed: 2,
+                    present: 1,
                 },
-                "too many erasures: 3 missing exceeds tolerance 2",
+                "insufficient parity shards: need 2, have 1",
             ),
             (ParityError::Internal("boom"), "internal parity error: boom"),
         ];

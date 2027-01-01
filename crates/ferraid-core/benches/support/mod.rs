@@ -19,7 +19,9 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
 use ferraid_core::meta::DEFAULT_IO_ALIGN;
-use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
+use ferraid_core::parity::{
+    DataShard, DataSlot, Parities, ParityCode, ParityKind, ShardRole, SolveRequest,
+};
 
 // ---- geometry the benches share --------------------------------------------
 
@@ -124,15 +126,22 @@ fn fill_pattern(len: usize, seed: u64) -> Vec<u8> {
 fn compute_parity(data: &[Vec<u8>], num_parity: usize, cover: usize) -> Vec<Vec<u8>> {
     let code = ParityCode::new(data.len(), num_parity).unwrap();
     // All data disks are `cover` bytes here (no zero-extension needed).
-    let data_shards: Vec<DataShard<'_>> = data
+    let mut data_shards: Vec<DataShard<ShardRole<'_>>> = data
         .iter()
         .enumerate()
-        .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+        .map(|(i, v)| {
+            DataShard::new(
+                DataSlot::new(i as u8).unwrap(),
+                ShardRole::Input(v.as_slice()),
+            )
+        })
         .collect();
     let mut parity: Vec<Vec<u8>> = (0..num_parity).map(|_| vec![0u8; cover]).collect();
-    with_parity_mut(&mut parity, |par| {
-        code.encode(&data_shards, par).unwrap();
-    });
+    code.solve(SolveRequest {
+        data: &mut data_shards,
+        parity: parity_roles_out(&mut parity),
+    })
+    .unwrap();
     parity
 }
 
@@ -226,30 +235,74 @@ pub fn parity_fixture(
     (code, data, parity)
 }
 
-/// Pair up to 3 mutable parity buffers with `[P, Q, R]` on the stack (zero
-/// heap allocations) for the hot-path & alloc-accounting benchmarks.
+/// Map up to 3 mutable parity buffers to `Parities<ShardRole<'_>>` as outputs
+/// on the stack (zero heap allocations).
 #[inline(always)]
-pub fn with_parity_mut(parity: &mut [Vec<u8>], f: impl FnOnce(&mut [ParityShardMut<'_>])) {
+pub fn parity_roles_out<'a>(parity: &'a mut [Vec<u8>]) -> Parities<ShardRole<'a>> {
     match parity {
-        [p0] => {
-            let mut out = [ParityShardMut::new(ParityKind::P, p0.as_mut_slice())];
-            f(&mut out);
-        }
-        [p0, p1] => {
-            let mut out = [
-                ParityShardMut::new(ParityKind::P, p0.as_mut_slice()),
-                ParityShardMut::new(ParityKind::Q, p1.as_mut_slice()),
-            ];
-            f(&mut out);
-        }
-        [p0, p1, p2] => {
-            let mut out = [
-                ParityShardMut::new(ParityKind::P, p0.as_mut_slice()),
-                ParityShardMut::new(ParityKind::Q, p1.as_mut_slice()),
-                ParityShardMut::new(ParityKind::R, p2.as_mut_slice()),
-            ];
-            f(&mut out);
-        }
+        [p0] => Parities {
+            p: ShardRole::Output(p0.as_mut_slice()),
+            q: ShardRole::Absent,
+            r: ShardRole::Absent,
+        },
+        [p0, p1] => Parities {
+            p: ShardRole::Output(p0.as_mut_slice()),
+            q: ShardRole::Output(p1.as_mut_slice()),
+            r: ShardRole::Absent,
+        },
+        [p0, p1, p2] => Parities {
+            p: ShardRole::Output(p0.as_mut_slice()),
+            q: ShardRole::Output(p1.as_mut_slice()),
+            r: ShardRole::Output(p2.as_mut_slice()),
+        },
+        _ => panic!("unsupported parity count {}", parity.len()),
+    }
+}
+
+/// Map up to 3 mutable parity buffers to `Parities<Option<&mut [u8]>>` on the
+/// stack (zero heap allocations).
+#[inline(always)]
+pub fn parity_opts_mut(parity: &mut [Vec<u8>]) -> Parities<Option<&mut [u8]>> {
+    match parity {
+        [p0] => Parities {
+            p: Some(p0.as_mut_slice()),
+            q: None,
+            r: None,
+        },
+        [p0, p1] => Parities {
+            p: Some(p0.as_mut_slice()),
+            q: Some(p1.as_mut_slice()),
+            r: None,
+        },
+        [p0, p1, p2] => Parities {
+            p: Some(p0.as_mut_slice()),
+            q: Some(p1.as_mut_slice()),
+            r: Some(p2.as_mut_slice()),
+        },
+        _ => panic!("unsupported parity count {}", parity.len()),
+    }
+}
+
+/// Map up to 3 parity buffers to `Parities<Option<&[u8]>>` on the stack (zero
+/// heap allocations).
+#[inline(always)]
+pub fn parity_opts(parity: &[Vec<u8>]) -> Parities<Option<&[u8]>> {
+    match parity {
+        [p0] => Parities {
+            p: Some(p0.as_slice()),
+            q: None,
+            r: None,
+        },
+        [p0, p1] => Parities {
+            p: Some(p0.as_slice()),
+            q: Some(p1.as_slice()),
+            r: None,
+        },
+        [p0, p1, p2] => Parities {
+            p: Some(p0.as_slice()),
+            q: Some(p1.as_slice()),
+            r: Some(p2.as_slice()),
+        },
         _ => panic!("unsupported parity count {}", parity.len()),
     }
 }

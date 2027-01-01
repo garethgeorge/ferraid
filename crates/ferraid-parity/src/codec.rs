@@ -1,32 +1,29 @@
-//! Order-independent, topology-checked [`ParityCode`] encoder, delta updater,
-//! verifier, and erasure decoder.
+//! Topology-checked, zero-allocation [`ParityCode`] solver, verifier, and
+//! in-place RMW delta updater.
 
 use std::fmt;
 
-use crate::gf256::{gf_coeff, gf_inv, invert_gf_matrix};
-use crate::simd::{Dispatch, KernelOps, dispatch_run};
+use crate::gf256::{gf_coeff, gf_mul, invert_gf_matrix};
+use crate::simd::Dispatch;
 use crate::{
-    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityError, ParityKind, ParityShard,
-    ParityShardMut, Shard, ShardId, ShardMut,
+    DataSlot, FAST_INPUTS, MAX_DATA_DISKS, MAX_INPUTS, MAX_PARITY, ParityError, ParityKind,
+    ShardRole, SolveRequest, UpdateRequest, VerifyRequest,
 };
 
-/// Unified `GF(2^8)` `P`/`Q`/`R` parity coder for `N` data + `P <= 3` parity
-/// shards.
+/// Unified `GF(2^8)` `P`/`Q`/`R` parity coder descriptor for `N` data +
+/// `P <= 3` parity shards.
 ///
 /// Construct with [`ParityCode::new`] (dense slots `0..N`, `[P, Q, R][..P]`) or
 /// [`ParityCode::with_slots`] (explicit non-empty subsets of [`DataSlot`]s and
-/// [`ParityKind`]s). Construction performs zero heap allocations. All
-/// operations accept shards in any slice order and validate exact topology
-/// membership with zero steady-state heap allocations.
+/// [`ParityKind`]s). `ParityCode` is `Copy`, holds zero heap buffers, and
+/// performs zero heap allocations on every operation.
+#[derive(Clone, Copy)]
 pub struct ParityCode {
     data_mask: [u64; 4],
     parity_mask: u8,
     parity_kinds: [ParityKind; MAX_PARITY],
     num_parity: usize,
     dispatch: Dispatch,
-    /// Reusable scratch buffers for [`ParityCode::verify`] and syndrome
-    /// accumulation in [`ParityCode::reconstruct`].
-    scratch: [Vec<u8>; MAX_PARITY],
 }
 
 struct DebugDataSlots([u64; 4]);
@@ -96,7 +93,6 @@ impl ParityCode {
             parity_kinds,
             num_parity,
             dispatch: Dispatch::new(),
-            scratch: [Vec::new(), Vec::new(), Vec::new()],
         })
     }
 
@@ -151,7 +147,6 @@ impl ParityCode {
             parity_kinds: canonical_parity,
             num_parity,
             dispatch: Dispatch::new(),
-            scratch: [Vec::new(), Vec::new(), Vec::new()],
         })
     }
 
@@ -160,427 +155,478 @@ impl ParityCode {
         &self.parity_kinds[..self.num_parity]
     }
 
-    /// Whether `id` belongs to this coder's configured topology.
-    fn contains(&self, id: ShardId) -> bool {
-        match id {
-            ShardId::Data(slot) => {
-                let s = slot.get();
-                (self.data_mask[(s / 64) as usize] & (1u64 << (s % 64))) != 0
-            }
-            ShardId::Parity(kind) => (self.parity_mask & (1u8 << kind.as_u8())) != 0,
+    /// Whether `slot` belongs to this coder's configured data topology.
+    #[inline]
+    fn contains_data(&self, slot: DataSlot) -> bool {
+        let s = slot.get();
+        (self.data_mask[(s / 64) as usize] & (1u64 << (s % 64))) != 0
+    }
+
+    /// Whether `kind` belongs to this coder's configured parity topology.
+    #[inline]
+    fn contains_parity(&self, kind: ParityKind) -> bool {
+        (self.parity_mask & (1u8 << kind.as_u8())) != 0
+    }
+
+    /// Record and validate `slot` in `seen` for `solve`/`verify`.
+    #[inline]
+    fn record_data_slot(&self, seen: &mut [u64; 4], slot: DataSlot) -> Result<(), ParityError> {
+        if !self.contains_data(slot) {
+            return Err(ParityError::UnknownDataSlot { slot });
+        }
+        if !mark_data_slot(seen, slot) {
+            return Err(ParityError::DuplicateDataSlot { slot });
+        }
+        Ok(())
+    }
+
+    /// Ensure every configured data slot was seen in `solve`/`verify`.
+    #[inline]
+    fn ensure_complete_data(&self, seen: [u64; 4]) -> Result<(), ParityError> {
+        if seen != self.data_mask {
+            Err(ParityError::IncompleteDataSet)
+        } else {
+            Ok(())
         }
     }
 
     /// Whether this coder is strictly single-parity XOR (`[ParityKind::P]`).
-    ///
-    /// Returns `false` for `Q`-only, `R`-only, and multi-parity configurations.
     fn is_xor(&self) -> bool {
         self.parity_mask == (1u8 << ParityKind::P.as_u8())
     }
 
-    /// Compute all configured parity shards from the configured data shards.
+    /// Solve all [`ShardRole::Output`] shards (data and/or parity) directly
+    /// from the [`ShardRole::Input`] shards in one register-fused pass with
+    /// zero scratch buffers and zero heap allocations.
     ///
-    /// `data` and `parity_out` may appear in any order, must cover the exact
-    /// configured topology with no unknowns or duplicates, and must share one
-    /// non-zero byte length. Performs zero heap allocations.
-    pub fn encode(
-        &self,
-        data: &[DataShard<'_>],
-        parity_out: &mut [ParityShardMut<'_>],
-    ) -> Result<(), ParityError> {
-        self.validate_data_shards(data)?;
-        self.validate_parity_kinds(parity_out.iter().map(|p| p.kind))?;
-        validate_shard_lengths(
-            data[0].bytes.len(),
-            data.iter()
-                .map(|d| d.bytes.len())
-                .chain(parity_out.iter().map(|p| p.bytes.len())),
-        )?;
-
-        dispatch_run!(self.dispatch, <'a, 'd, 'p>, {
-            data: &'a [DataShard<'d>],
-            parity_out: &'a mut [ParityShardMut<'p>],
-        }, |ops| {
-            encode_fused(ops, data, parity_out);
-        });
-        Ok(())
+    /// Returns [`ParityError::NoOutputShards`] when zero outputs are requested.
+    /// When more `Input` parities are supplied than missing data shards,
+    /// selects strictly the first `missing_data` in canonical `P -> Q -> R`
+    /// order and ignores surplus parities. Missing data marked
+    /// [`ShardRole::Absent`] are solved implicitly without emitting an output
+    /// row.
+    pub fn solve(&self, req: SolveRequest<'_, '_, '_>) -> Result<(), ParityError> {
+        if req.data.len() <= FAST_INPUTS {
+            self.solve_with_cap::<FAST_INPUTS>(req)
+        } else {
+            self.solve_wide(req)
+        }
     }
 
-    /// Compute the per-parity deltas for a single-data-shard change.
-    ///
-    /// `delta = old_data XOR new_data` for data shard `slot`. On return,
-    /// `new_parity == old_parity XOR parity_delta_out`. No reads of the other
-    /// data shards are required. `parity_delta_out` may appear in any order,
-    /// must cover the full configured parity set with no unknowns or
-    /// duplicates, and every output buffer must share `delta`'s non-zero byte
-    /// length. Performs zero heap allocations.
-    pub fn encode_delta(
-        &self,
-        slot: DataSlot,
-        delta: &[u8],
-        parity_delta_out: &mut [ParityShardMut<'_>],
-    ) -> Result<(), ParityError> {
-        if !self.contains(ShardId::Data(slot)) {
-            return Err(ParityError::UnknownShard {
-                id: ShardId::Data(slot),
-            });
-        }
-        self.validate_parity_kinds(parity_delta_out.iter().map(|p| p.kind))?;
-        validate_shard_lengths(delta.len(), parity_delta_out.iter().map(|p| p.bytes.len()))?;
+    #[inline(never)]
+    fn solve_wide(&self, req: SolveRequest<'_, '_, '_>) -> Result<(), ParityError> {
+        self.solve_with_cap::<MAX_INPUTS>(req)
+    }
 
-        dispatch_run!(self.dispatch, <'a, 'b>, {
-            slot: DataSlot,
-            delta: &'a [u8],
-            parity_delta_out: &'a mut [ParityShardMut<'b>],
-        }, |ops| {
-            for out in parity_delta_out.iter_mut() {
-                let coeff = gf_coeff(out.kind, slot);
-                ops.gf_mul_into(coeff, out.bytes, delta);
+    #[inline(always)]
+    fn solve_with_cap<const CAP: usize>(
+        &self,
+        mut req: SolveRequest<'_, '_, '_>,
+    ) -> Result<(), ParityError> {
+        let mut seen_data = [0u64; 4];
+        let mut expected_len: Option<usize> = None;
+
+        let mut inputs: [&[u8]; CAP] = [&[]; CAP];
+        let mut in_slots: [DataSlot; CAP] = [DataSlot::ZERO; CAP];
+        let mut in_d = 0usize;
+
+        let mut missing_slots: [DataSlot; MAX_PARITY] = [DataSlot::ZERO; MAX_PARITY];
+        let mut missing_out_idx: [Option<usize>; MAX_PARITY] = [None; MAX_PARITY];
+        let mut m_d = 0usize;
+
+        let mut out_bufs: [&mut [u8]; MAX_PARITY] = [&mut [], &mut [], &mut []];
+        let mut out_cnt = 0usize;
+
+        for d in req.data.iter_mut() {
+            self.record_data_slot(&mut seen_data, d.slot)?;
+            match &mut d.role {
+                ShardRole::Input(bytes) => {
+                    check_shard_len(&mut expected_len, bytes.len())?;
+                    inputs[in_d] = bytes;
+                    in_slots[in_d] = d.slot;
+                    in_d += 1;
+                }
+                ShardRole::Output(bytes) => {
+                    check_shard_len(&mut expected_len, bytes.len())?;
+                    if m_d < MAX_PARITY {
+                        missing_slots[m_d] = d.slot;
+                        missing_out_idx[m_d] = Some(out_cnt);
+                        out_bufs[out_cnt] = &mut **bytes;
+                    }
+                    out_cnt += 1;
+                    m_d += 1;
+                }
+                ShardRole::Absent => {
+                    if m_d < MAX_PARITY {
+                        missing_slots[m_d] = d.slot;
+                        missing_out_idx[m_d] = None;
+                    }
+                    m_d += 1;
+                }
             }
-        });
-        Ok(())
-    }
-
-    /// Fold a single-data-shard `delta = old_data XOR new_data` directly into
-    /// `parity_in_out` for `(slot, kind)` in place (`O(1)` in `N` and `P`).
-    ///
-    /// Performs `parity_in_out ^= gf_coeff(kind, slot) * delta` with zero
-    /// scratch buffers and zero heap allocations.
-    pub fn apply_delta(
-        &self,
-        slot: DataSlot,
-        kind: ParityKind,
-        delta: &[u8],
-        parity_in_out: &mut [u8],
-    ) -> Result<(), ParityError> {
-        if !self.contains(ShardId::Data(slot)) {
-            return Err(ParityError::UnknownShard {
-                id: ShardId::Data(slot),
-            });
         }
-        if !self.contains(ShardId::Parity(kind)) {
-            return Err(ParityError::UnknownShard {
-                id: ShardId::Parity(kind),
-            });
-        }
-        validate_shard_lengths(delta.len(), std::iter::once(parity_in_out.len()))?;
+        self.ensure_complete_data(seen_data)?;
 
-        dispatch_run!(self.dispatch, <'a>, {
-            coeff: u8 = gf_coeff(kind, slot),
-            delta: &'a [u8],
-            parity_in_out: &'a mut [u8],
-        }, |ops| {
-            ops.gf_mul_xor_into(coeff, parity_in_out, delta);
-        });
-        Ok(())
-    }
+        let mut solve_parities: [ParityKind; MAX_PARITY] = [ParityKind::P; MAX_PARITY];
+        let mut in_p = 0usize;
+        let mut out_parity_kinds: [ParityKind; MAX_PARITY] = [ParityKind::P; MAX_PARITY];
+        let mut out_parity_idx: [usize; MAX_PARITY] = [0; MAX_PARITY];
+        let mut out_p = 0usize;
 
-    /// Re-encode `data` and compare against `parity`, returning `true` when they
-    /// are consistent. Used by scrub.
-    ///
-    /// Both `data` and `parity` may appear in any order. Accumulates all byte
-    /// differences without short-circuiting. Performs zero heap allocations in
-    /// steady state (reuses `self.scratch[..parity.len()]`).
-    pub fn verify(
-        &mut self,
-        data: &[DataShard<'_>],
-        parity: &[ParityShard<'_>],
-    ) -> Result<bool, ParityError> {
-        self.verify_impl(data, parity, true)
-    }
-
-    /// Re-encode `data` and compare against a non-empty subset of configured
-    /// `parity` shards, returning `true` when every supplied parity shard is
-    /// consistent. Used by degraded read-only `verify` sweeps (`healthy_parity >=
-    /// missing_data + 1`).
-    ///
-    /// Both `data` and `parity` may appear in any order. Every configured data
-    /// shard must be present; `parity` must be non-empty with no duplicates or
-    /// unconfigured kinds. Performs zero heap allocations in steady state
-    /// (reuses `self.scratch[..parity.len()]`).
-    pub fn verify_subset(
-        &mut self,
-        data: &[DataShard<'_>],
-        parity: &[ParityShard<'_>],
-    ) -> Result<bool, ParityError> {
-        self.verify_impl(data, parity, false)
-    }
-
-    fn verify_impl(
-        &mut self,
-        data: &[DataShard<'_>],
-        parity: &[ParityShard<'_>],
-        require_full_parity: bool,
-    ) -> Result<bool, ParityError> {
-        self.validate_data_shards(data)?;
-        self.validate_parity_kinds_impl(parity.iter().map(|p| p.kind), require_full_parity)?;
-        let shard_bytes = validate_shard_lengths(
-            data[0].bytes.len(),
-            data.iter()
-                .map(|d| d.bytes.len())
-                .chain(parity.iter().map(|p| p.bytes.len())),
-        )?;
-
-        let chunk_cap = shard_bytes.min(FUSE_CHUNK_BYTES);
-        let scratch_guard = ScratchTrimGuard(&mut self.scratch);
-        let mut recomp_shards: [ParityShardMut<'_>; MAX_PARITY] =
-            std::array::from_fn(|_| ParityShardMut::new(ParityKind::P, &mut []));
-        for ((dst, buf), given) in recomp_shards
-            .iter_mut()
-            .zip(scratch_guard.0.iter_mut())
-            .zip(parity.iter())
-        {
-            *dst = ParityShardMut::new(given.kind, ensure_scratch(buf, chunk_cap));
-        }
-        let recomp = &mut recomp_shards[..parity.len()];
-
-        let ok = dispatch_run!(self.dispatch, <'a, 'd, 'p, 'r>, {
-            data: &'a [DataShard<'d>],
-            parity: &'a [ParityShard<'p>],
-            recomp: &'a mut [ParityShardMut<'r>],
-        } -> bool, |ops| {
-            verify_fused(ops, data, parity, recomp)
-        });
-        drop(scratch_guard);
-        Ok(ok)
-    }
-
-    /// Erasure-recover the shards named in `missing_out` from the surviving
-    /// shards in `present`.
-    ///
-    /// `present` and `missing_out` may appear in any order and must partition
-    /// the exact configured topology with no unknowns or duplicates. Shard
-    /// length is inferred from the first shard in `present`/`missing_out` and
-    /// checked non-zero and uniform across all shards. At most the number of
-    /// configured parity shards may be missing. Zero heap allocations in steady
-    /// state (reuses `self.scratch`).
-    pub fn reconstruct(
-        &mut self,
-        present: &[Shard<'_>],
-        missing_out: &mut [ShardMut<'_>],
-    ) -> Result<(), ParityError> {
-        self.reconstruct_impl(present, missing_out, true)
-    }
-
-    /// Minimal-parity erasure recovery: recover only the shards named in
-    /// `missing_out` using `present`, allowing unneeded configured parity
-    /// shards to be omitted from both slices (neither read nor re-encoded).
-    ///
-    /// Every configured data shard must appear exactly once across `present`
-    /// and `missing_out` with no unknowns or duplicates. Configured parity
-    /// shards may appear in `present` (used for syndrome solving), in
-    /// `missing_out` (re-encoded from all data shards), or in neither. At least
-    /// as many parity shards must be supplied in `present` as data shards
-    /// requested in `missing_out`. Zero heap allocations in steady state
-    /// (reuses `self.scratch`).
-    pub fn reconstruct_subset(
-        &mut self,
-        present: &[Shard<'_>],
-        missing_out: &mut [ShardMut<'_>],
-    ) -> Result<(), ParityError> {
-        self.reconstruct_impl(present, missing_out, false)
-    }
-
-    fn reconstruct_impl(
-        &mut self,
-        present: &[Shard<'_>],
-        missing_out: &mut [ShardMut<'_>],
-        require_full_parity: bool,
-    ) -> Result<(), ParityError> {
-        let (present_parity_count, missing_data_count) =
-            self.validate_reconstruct_shards(present, missing_out, require_full_parity)?;
-        let first_len = present
-            .first()
-            .map(|s| s.bytes.len())
-            .or_else(|| missing_out.first().map(|m| m.bytes.len()))
-            .ok_or(ParityError::IncompleteShardSet)?;
-        let shard_len = validate_shard_lengths(
-            first_len,
-            present
-                .iter()
-                .map(|s| s.bytes.len())
-                .chain(missing_out.iter().map(|m| m.bytes.len())),
-        )?;
-        if require_full_parity {
-            if missing_out.len() > self.num_parity {
-                return Err(ParityError::TooManyErasures {
-                    num_parity: self.num_parity,
-                    missing: missing_out.len(),
-                });
+        for (kind, role) in req.parity.iter_mut() {
+            if !matches!(role, ShardRole::Absent) && !self.contains_parity(kind) {
+                return Err(ParityError::UnknownParityKind { kind });
             }
-        } else if missing_data_count > present_parity_count {
-            return Err(ParityError::TooManyErasures {
-                num_parity: self.num_parity,
-                missing: missing_data_count + (self.num_parity - present_parity_count),
+            match role {
+                ShardRole::Input(bytes) => {
+                    check_shard_len(&mut expected_len, bytes.len())?;
+                    if in_p < m_d && in_p < MAX_PARITY {
+                        solve_parities[in_p] = kind;
+                        inputs[in_d + in_p] = bytes;
+                    }
+                    in_p += 1;
+                }
+                ShardRole::Output(bytes) => {
+                    check_shard_len(&mut expected_len, bytes.len())?;
+                    if out_cnt < MAX_PARITY {
+                        out_parity_kinds[out_p] = kind;
+                        out_parity_idx[out_p] = out_cnt;
+                        out_bufs[out_cnt] = &mut **bytes;
+                        out_p += 1;
+                    }
+                    out_cnt += 1;
+                }
+                ShardRole::Absent => {}
+            }
+        }
+
+        if out_cnt == 0 {
+            return Err(ParityError::NoOutputShards);
+        }
+        if in_p < m_d {
+            return Err(ParityError::InsufficientParity {
+                needed: m_d,
+                present: in_p,
             });
         }
-        if missing_out.is_empty() {
+        debug_assert!(m_d <= self.num_parity);
+        debug_assert!(out_cnt <= MAX_PARITY);
+
+        let n_inputs = in_d + m_d;
+        let mut coeffs = [[0u8; CAP]; MAX_PARITY];
+        let mut is_all_ones = [false; MAX_PARITY];
+
+        build_recovery_rows(
+            &in_slots[..in_d],
+            &missing_slots[..m_d],
+            &solve_parities[..m_d],
+            &missing_out_idx[..m_d],
+            &out_parity_kinds[..out_p],
+            &out_parity_idx[..out_p],
+            &mut coeffs,
+            &mut is_all_ones,
+        )?;
+
+        let row0_xor = hoist_xor_row(&mut coeffs, &is_all_ones, &mut out_bufs[..out_cnt]);
+
+        let coeff_slices: [&[u8]; MAX_PARITY] = [
+            &coeffs[0][..n_inputs],
+            &coeffs[1][..n_inputs],
+            &coeffs[2][..n_inputs],
+        ];
+        self.dispatch.mul_acc_or_verify(
+            &inputs[..n_inputs],
+            &coeff_slices[..out_cnt],
+            row0_xor,
+            &mut out_bufs[..out_cnt],
+            None,
+        );
+        Ok(())
+    }
+
+    /// Verify parity consistency in read-only mode (supports both healthy and
+    /// degraded verification with `missing_data + 1` or more present parity
+    /// shards).
+    ///
+    /// Returns `Ok(true)` iff every check parity matches the surviving data
+    /// (and implicitly reconstructed missing data, if any). Accumulates all
+    /// byte differences without short-circuiting, using zero scratch bytes and
+    /// zero heap allocations.
+    pub fn verify(&self, req: VerifyRequest<'_, '_>) -> Result<bool, ParityError> {
+        if req.data.len() <= FAST_INPUTS {
+            self.verify_with_cap::<FAST_INPUTS>(req)
+        } else {
+            self.verify_wide(req)
+        }
+    }
+
+    #[inline(never)]
+    fn verify_wide(&self, req: VerifyRequest<'_, '_>) -> Result<bool, ParityError> {
+        self.verify_with_cap::<MAX_INPUTS>(req)
+    }
+
+    #[inline(always)]
+    fn verify_with_cap<const CAP: usize>(
+        &self,
+        req: VerifyRequest<'_, '_>,
+    ) -> Result<bool, ParityError> {
+        let mut seen_data = [0u64; 4];
+        let mut expected_len: Option<usize> = None;
+
+        let mut inputs: [&[u8]; CAP] = [&[]; CAP];
+        let mut in_slots: [DataSlot; CAP] = [DataSlot::ZERO; CAP];
+        let mut in_d = 0usize;
+
+        let mut missing_slots: [DataSlot; MAX_PARITY] = [DataSlot::ZERO; MAX_PARITY];
+        let mut m_d = 0usize;
+
+        for d in req.data {
+            self.record_data_slot(&mut seen_data, d.slot)?;
+            match d.role {
+                Some(bytes) => {
+                    check_shard_len(&mut expected_len, bytes.len())?;
+                    inputs[in_d] = bytes;
+                    in_slots[in_d] = d.slot;
+                    in_d += 1;
+                }
+                None => {
+                    if m_d < MAX_PARITY {
+                        missing_slots[m_d] = d.slot;
+                    }
+                    m_d += 1;
+                }
+            }
+        }
+        self.ensure_complete_data(seen_data)?;
+
+        let mut solve_parities: [ParityKind; MAX_PARITY] = [ParityKind::P; MAX_PARITY];
+        let mut check_kinds: [ParityKind; MAX_PARITY] = [ParityKind::P; MAX_PARITY];
+        let mut check_idx: [usize; MAX_PARITY] = [0; MAX_PARITY];
+        let mut check_slices: [&[u8]; MAX_PARITY] = [&[]; MAX_PARITY];
+        let mut in_p = 0usize;
+        let mut check_cnt = 0usize;
+
+        for (kind, opt) in req.parity.iter() {
+            if let Some(bytes) = *opt {
+                if !self.contains_parity(kind) {
+                    return Err(ParityError::UnknownParityKind { kind });
+                }
+                check_shard_len(&mut expected_len, bytes.len())?;
+                if in_p < m_d && in_p < MAX_PARITY {
+                    solve_parities[in_p] = kind;
+                    inputs[in_d + in_p] = bytes;
+                } else if check_cnt < MAX_PARITY {
+                    check_kinds[check_cnt] = kind;
+                    check_idx[check_cnt] = check_cnt;
+                    check_slices[check_cnt] = bytes;
+                    check_cnt += 1;
+                }
+                in_p += 1;
+            }
+        }
+
+        if in_p <= m_d {
+            return Err(ParityError::InsufficientParity {
+                needed: m_d + 1,
+                present: in_p,
+            });
+        }
+        debug_assert!(m_d < self.num_parity);
+        debug_assert!((1..=MAX_PARITY).contains(&check_cnt));
+
+        let n_inputs = in_d + m_d;
+        let mut coeffs = [[0u8; CAP]; MAX_PARITY];
+        let mut is_all_ones = [false; MAX_PARITY];
+
+        build_recovery_rows(
+            &in_slots[..in_d],
+            &missing_slots[..m_d],
+            &solve_parities[..m_d],
+            &[None; MAX_PARITY][..m_d],
+            &check_kinds[..check_cnt],
+            &check_idx[..check_cnt],
+            &mut coeffs,
+            &mut is_all_ones,
+        )?;
+
+        let row0_xor = hoist_xor_row(&mut coeffs, &is_all_ones, &mut check_slices[..check_cnt]);
+
+        let coeff_slices: [&[u8]; MAX_PARITY] = [
+            &coeffs[0][..n_inputs],
+            &coeffs[1][..n_inputs],
+            &coeffs[2][..n_inputs],
+        ];
+        let diff = self.dispatch.mul_acc_or_verify(
+            &inputs[..n_inputs],
+            &coeff_slices[..check_cnt],
+            row0_xor,
+            &mut [],
+            Some(&check_slices[..check_cnt]),
+        );
+        Ok(diff == 0)
+    }
+
+    /// Fold a single-data-disk overwrite (`old` -> `new` at `req.slot`)
+    /// directly into every `Some` parity buffer in `req.parity` in one fused
+    /// pass without mutating `req.old`.
+    ///
+    /// Supplying zero `Some` parities is a validated no-op (`Ok(())`).
+    pub fn update(&self, mut req: UpdateRequest<'_>) -> Result<(), ParityError> {
+        if !self.contains_data(req.slot) {
+            return Err(ParityError::UnknownDataSlot { slot: req.slot });
+        }
+        let mut expected_len: Option<usize> = None;
+        check_shard_len(&mut expected_len, req.old.len())?;
+        check_shard_len(&mut expected_len, req.new.len())?;
+
+        let mut coeffs = [0u8; MAX_PARITY];
+        let mut targets: [&mut [u8]; MAX_PARITY] = [&mut [], &mut [], &mut []];
+        let mut count = 0usize;
+
+        for (kind, opt) in req.parity.iter_mut() {
+            if let Some(bytes) = opt {
+                if !self.contains_parity(kind) {
+                    return Err(ParityError::UnknownParityKind { kind });
+                }
+                check_shard_len(&mut expected_len, bytes.len())?;
+                coeffs[count] = gf_coeff(kind, req.slot);
+                targets[count] = bytes;
+                count += 1;
+            }
+        }
+
+        if count == 0 {
             return Ok(());
         }
-
-        let mut present_parity: [Option<&[u8]>; MAX_PARITY] = [None; MAX_PARITY];
-        for s in present {
-            if let ShardId::Parity(kind) = s.id {
-                present_parity[kind.as_u8() as usize] = Some(s.bytes);
-            }
-        }
-
-        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
-        let mut guard = RestoreMissing {
-            missing_out,
-            bufs: MissingBufs {
-                data_slots: [slot0; MAX_PARITY],
-                data_idx: [0; MAX_PARITY],
-                data_bufs: [None, None, None],
-                m_d: 0,
-                parity_kinds: [ParityKind::P; MAX_PARITY],
-                parity_idx: [0; MAX_PARITY],
-                parity_bufs: [None, None, None],
-                m_p: 0,
-            },
-        };
-
-        for (k, shard) in guard.missing_out.iter_mut().enumerate() {
-            let slice = std::mem::take(&mut shard.bytes);
-            match shard.id {
-                ShardId::Data(slot) => {
-                    let idx = guard.bufs.m_d;
-                    guard.bufs.data_slots[idx] = slot;
-                    guard.bufs.data_idx[idx] = k;
-                    guard.bufs.data_bufs[idx] = Some(slice);
-                    guard.bufs.m_d += 1;
-                }
-                ShardId::Parity(kind) => {
-                    let idx = guard.bufs.m_p;
-                    guard.bufs.parity_kinds[idx] = kind;
-                    guard.bufs.parity_idx[idx] = k;
-                    guard.bufs.parity_bufs[idx] = Some(slice);
-                    guard.bufs.m_p += 1;
-                }
-            }
-        }
-
-        let parity_kinds = &self.parity_kinds[..self.num_parity];
-        let scratch_guard = ScratchTrimGuard(&mut self.scratch);
-
-        let res = dispatch_run!(self.dispatch, <'a, 'b, 'c>, {
-            shard_len: usize,
-            parity_kinds: &'a [ParityKind],
-            present: &'a [Shard<'b>],
-            present_parity: &'a [Option<&'b [u8]>; MAX_PARITY] = &present_parity,
-            missing: &'a mut MissingBufs<'c> = &mut guard.bufs,
-            scratch: &'a mut [Vec<u8>; MAX_PARITY] = &mut *scratch_guard.0,
-        } -> Result<(), ParityError>, |ops| {
-            reconstruct_with_ops(
-                ops,
-                shard_len,
-                parity_kinds,
-                present,
-                present_parity,
-                missing,
-                scratch,
-            )
-        });
-        drop(guard);
-        drop(scratch_guard);
-        res
-    }
-
-    fn validate_data_shards(&self, data: &[DataShard<'_>]) -> Result<(), ParityError> {
-        let mut seen = [0u64; 4];
-        for d in data {
-            let id = ShardId::Data(d.slot);
-            if !self.contains(id) {
-                return Err(ParityError::UnknownShard { id });
-            }
-            if !mark_data_slot(&mut seen, d.slot) {
-                return Err(ParityError::DuplicateShard { id });
-            }
-        }
-        if seen != self.data_mask {
-            return Err(ParityError::IncompleteShardSet);
-        }
+        self.dispatch
+            .rmw_delta(req.old, req.new, &coeffs[..count], &mut targets[..count]);
         Ok(())
     }
+}
 
-    fn validate_parity_kinds(
-        &self,
-        kinds: impl Iterator<Item = ParityKind>,
-    ) -> Result<(), ParityError> {
-        self.validate_parity_kinds_impl(kinds, true)
+/// Build the combined `(out_d + out_p) x (in_d + m_d)` GF(2^8) linear map from
+/// surviving data (`in_slots`) and the first `m_d` solve parities
+/// (`solve_parities`) directly to each requested data output row and each
+/// requested parity output/check row.
+#[allow(clippy::too_many_arguments)]
+fn build_recovery_rows<const CAP: usize>(
+    in_slots: &[DataSlot],
+    missing_slots: &[DataSlot],
+    solve_parities: &[ParityKind],
+    missing_out_idx: &[Option<usize>],
+    parity_kinds: &[ParityKind],
+    parity_out_idx: &[usize],
+    coeffs: &mut [[u8; CAP]; MAX_PARITY],
+    is_all_ones: &mut [bool; MAX_PARITY],
+) -> Result<(), ParityError> {
+    let in_d = in_slots.len();
+    let m_d = missing_slots.len();
+    let n_inputs = in_d + m_d;
+
+    if m_d == 0 {
+        for (&kind, &row) in parity_kinds.iter().zip(parity_out_idx.iter()) {
+            let mut all_ones = true;
+            for (j, &slot) in in_slots.iter().enumerate() {
+                let c = gf_coeff(kind, slot);
+                coeffs[row][j] = c;
+                all_ones &= c == 1;
+            }
+            is_all_ones[row] = all_ones;
+        }
+        return Ok(());
     }
 
-    fn validate_parity_kinds_impl(
-        &self,
-        kinds: impl Iterator<Item = ParityKind>,
-        require_full_parity: bool,
-    ) -> Result<(), ParityError> {
-        let mut seen = 0u8;
-        for kind in kinds {
-            let id = ShardId::Parity(kind);
-            if !self.contains(id) {
-                return Err(ParityError::UnknownShard { id });
-            }
-            if !mark_parity_kind(&mut seen, kind) {
-                return Err(ParityError::DuplicateShard { id });
-            }
+    let mut mat = [[0u8; MAX_PARITY]; MAX_PARITY];
+    for (r, &p_kind) in solve_parities.iter().enumerate() {
+        for (c, &d_slot) in missing_slots.iter().enumerate() {
+            mat[r][c] = gf_coeff(p_kind, d_slot);
         }
-        let valid = if require_full_parity {
-            seen == self.parity_mask
+    }
+    let inv = invert_gf_matrix(&mut mat, m_d)?;
+
+    // Precompute full `u_c` recovery rows when any output/check parity needs them.
+    let need_all_missing = !parity_kinds.is_empty();
+    let mut missing_rows = [[0u8; CAP]; MAX_PARITY];
+
+    for c in 0..m_d {
+        let emit_row = missing_out_idx[c];
+        if emit_row.is_none() && !need_all_missing {
+            continue;
+        }
+        let target_row = if let Some(r) = emit_row {
+            &mut coeffs[r]
         } else {
-            seen != 0
-        };
-        if !valid {
-            return Err(ParityError::IncompleteShardSet);
-        }
-        Ok(())
-    }
-
-    fn validate_reconstruct_shards(
-        &self,
-        present: &[Shard<'_>],
-        missing_out: &[ShardMut<'_>],
-        require_full_parity: bool,
-    ) -> Result<(usize, usize), ParityError> {
-        let mut seen_data = [0u64; 4];
-        let mut seen_parity = 0u8;
-        let mut present_parity_count = 0usize;
-        let mut missing_data_count = 0usize;
-
-        let mut mark = |id: ShardId| -> Result<(), ParityError> {
-            if !self.contains(id) {
-                return Err(ParityError::UnknownShard { id });
-            }
-            let newly_marked = match id {
-                ShardId::Data(slot) => mark_data_slot(&mut seen_data, slot),
-                ShardId::Parity(kind) => mark_parity_kind(&mut seen_parity, kind),
-            };
-            if !newly_marked {
-                return Err(ParityError::DuplicateShard { id });
-            }
-            Ok(())
+            &mut missing_rows[c]
         };
 
-        for s in present {
-            mark(s.id)?;
-            if matches!(s.id, ShardId::Parity(_)) {
-                present_parity_count += 1;
+        let mut all_ones = true;
+        for (j, &d_slot) in in_slots.iter().enumerate() {
+            let mut w = 0u8;
+            for (r, &p_kind) in solve_parities.iter().enumerate() {
+                w ^= gf_mul(inv[c][r], gf_coeff(p_kind, d_slot));
             }
+            target_row[j] = w;
+            all_ones &= w == 1;
         }
-        for m in missing_out {
-            mark(m.id)?;
-            if matches!(m.id, ShardId::Data(_)) {
-                missing_data_count += 1;
-            }
+        for r in 0..m_d {
+            let w = inv[c][r];
+            target_row[in_d + r] = w;
+            all_ones &= w == 1;
         }
 
-        if seen_data == self.data_mask && (!require_full_parity || seen_parity == self.parity_mask)
-        {
-            Ok((present_parity_count, missing_data_count))
-        } else {
-            Err(ParityError::IncompleteShardSet)
+        if let Some(r) = emit_row {
+            is_all_ones[r] = all_ones;
+            if need_all_missing {
+                missing_rows[c][..n_inputs].copy_from_slice(&coeffs[r][..n_inputs]);
+            }
         }
     }
+
+    for (&p_kind, &row) in parity_kinds.iter().zip(parity_out_idx.iter()) {
+        let mut p_miss = [0u8; MAX_PARITY];
+        for (c, &d_slot) in missing_slots.iter().enumerate() {
+            p_miss[c] = gf_coeff(p_kind, d_slot);
+        }
+        let mut all_ones = true;
+        for (j, &d_slot) in in_slots.iter().enumerate() {
+            let mut w = gf_coeff(p_kind, d_slot);
+            for c in 0..m_d {
+                w ^= gf_mul(p_miss[c], missing_rows[c][j]);
+            }
+            coeffs[row][j] = w;
+            all_ones &= w == 1;
+        }
+        for r in 0..m_d {
+            let mut w = 0u8;
+            for c in 0..m_d {
+                w ^= gf_mul(p_miss[c], inv[c][r]);
+            }
+            coeffs[row][in_d + r] = w;
+            all_ones &= w == 1;
+        }
+        is_all_ones[row] = all_ones;
+    }
+
+    Ok(())
+}
+
+/// If any row in `0..rows.len()` has all `1` coefficients, swap it into row `0`
+/// along with its matching output/expected buffer and return `true`.
+#[inline]
+fn hoist_xor_row<T, const CAP: usize>(
+    coeffs: &mut [[u8; CAP]; MAX_PARITY],
+    is_all_ones: &[bool; MAX_PARITY],
+    rows: &mut [T],
+) -> bool {
+    if is_all_ones[0] {
+        return true;
+    }
+    if let Some(xor_row) = (1..rows.len()).find(|&r| is_all_ones[r]) {
+        coeffs.swap(0, xor_row);
+        rows.swap(0, xor_row);
+        return true;
+    }
+    false
 }
 
 /// Mark `slot`'s bit in `mask`; returns `false` if already set.
@@ -607,322 +653,52 @@ fn mark_parity_kind(mask: &mut u8, kind: ParityKind) -> bool {
     true
 }
 
-struct MissingBufs<'b> {
-    data_slots: [DataSlot; MAX_PARITY],
-    data_idx: [usize; MAX_PARITY],
-    data_bufs: [Option<&'b mut [u8]>; MAX_PARITY],
-    m_d: usize,
-    parity_kinds: [ParityKind; MAX_PARITY],
-    parity_idx: [usize; MAX_PARITY],
-    parity_bufs: [Option<&'b mut [u8]>; MAX_PARITY],
-    m_p: usize,
-}
-
-/// Restores caller `&mut [u8]` slices into `missing_out` even on unwind.
-struct RestoreMissing<'a, 'b> {
-    missing_out: &'a mut [ShardMut<'b>],
-    bufs: MissingBufs<'b>,
-}
-
-impl Drop for RestoreMissing<'_, '_> {
-    fn drop(&mut self) {
-        for d in 0..self.bufs.m_d {
-            if let Some(buf) = self.bufs.data_bufs[d].take() {
-                self.missing_out[self.bufs.data_idx[d]].bytes = buf;
-            }
-        }
-        for p in 0..self.bufs.m_p {
-            if let Some(buf) = self.bufs.parity_bufs[p].take() {
-                self.missing_out[self.bufs.parity_idx[p]].bytes = buf;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn reconstruct_with_ops<O: KernelOps>(
-    ops: O,
-    shard_len: usize,
-    parity_kinds: &[ParityKind],
-    present: &[Shard<'_>],
-    present_parity: &[Option<&[u8]>; MAX_PARITY],
-    missing: &mut MissingBufs<'_>,
-    scratch: &mut [Vec<u8>; MAX_PARITY],
-) -> Result<(), ParityError> {
-    let m_d = missing.m_d;
-    if m_d > 0 {
-        let mut chosen_parities = [ParityKind::P; MAX_PARITY];
-        let mut found = 0usize;
-        for &kind in parity_kinds {
-            if present_parity[kind.as_u8() as usize].is_some() {
-                chosen_parities[found] = kind;
-                found += 1;
-                if found == m_d {
-                    break;
-                }
-            }
-        }
-        if found < m_d {
-            return Err(ParityError::Internal(
-                "fewer present parity shards than missing data shards",
-            ));
-        }
-
-        if m_d == 1 {
-            let p_kind = chosen_parities[0];
-            let p_slice = present_parity[p_kind.as_u8() as usize]
-                .ok_or(ParityError::Internal("missing chosen present parity shard"))?;
-            let d_slot = missing.data_slots[0];
-            let c_missing = gf_coeff(p_kind, d_slot);
-            let dst = missing.data_bufs[0]
-                .as_deref_mut()
-                .ok_or(ParityError::Internal("missing data buffer"))?;
-
-            if c_missing == 1 {
-                accumulate_syndrome(ops, p_kind, present, p_slice, dst);
-            } else {
-                let syn = ensure_scratch(&mut scratch[0], shard_len);
-                accumulate_syndrome(ops, p_kind, present, p_slice, syn);
-                ops.gf_mul_into(gf_inv(c_missing), dst, syn);
-            }
-        } else {
-            let mut mat = [[0u8; MAX_PARITY]; MAX_PARITY];
-            for (r, &p_kind) in chosen_parities.iter().enumerate().take(m_d) {
-                let p_slice = present_parity[p_kind.as_u8() as usize]
-                    .ok_or(ParityError::Internal("missing chosen present parity shard"))?;
-
-                let syn = ensure_scratch(&mut scratch[r], shard_len);
-                accumulate_syndrome(ops, p_kind, present, p_slice, syn);
-
-                for (c, &d_slot) in missing.data_slots[..m_d].iter().enumerate() {
-                    mat[r][c] = gf_coeff(p_kind, d_slot);
-                }
-            }
-
-            let inv = invert_gf_matrix(&mut mat, m_d)?;
-            for c in 0..m_d {
-                let out = missing.data_bufs[c]
-                    .as_deref_mut()
-                    .ok_or(ParityError::Internal("missing data buffer"))?;
-                ops.gf_mul_into(inv[c][0], out, &scratch[0][..shard_len]);
-                for r in 1..m_d {
-                    ops.gf_mul_xor_into(inv[c][r], out, &scratch[r][..shard_len]);
-                }
-            }
-        }
-    }
-
-    let m_p = missing.m_p;
-    for p in 0..m_p {
-        let p_kind = missing.parity_kinds[p];
-        let out = missing.parity_bufs[p]
-            .as_deref_mut()
-            .ok_or(ParityError::Internal("missing parity buffer"))?;
-        let mut first = true;
-        for s in present {
-            if let ShardId::Data(d_slot) = s.id {
-                accumulate_shard(ops, p_kind, d_slot, s.bytes, out, &mut first);
-            }
-        }
-        for d in 0..m_d {
-            let d_slot = missing.data_slots[d];
-            let buf = missing.data_bufs[d]
-                .as_deref()
-                .ok_or(ParityError::Internal("missing reconstructed data buffer"))?;
-            accumulate_shard(ops, p_kind, d_slot, buf, out, &mut first);
-        }
-        if first {
-            return Err(ParityError::Internal("no data shards to re-encode parity"));
-        }
-    }
-
-    Ok(())
-}
-
-/// Maximum per-lane scratch capacity retained across calls so a one-off huge
-/// `verify` or `reconstruct` does not pin memory indefinitely.
-const MAX_RETAINED_SCRATCH_BYTES: usize = 1024 * 1024;
-
 #[inline]
-fn ensure_scratch(buf: &mut Vec<u8>, len: usize) -> &mut [u8] {
-    if len <= MAX_RETAINED_SCRATCH_BYTES && buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
-        *buf = Vec::new();
+fn check_shard_len(expected: &mut Option<usize>, got: usize) -> Result<(), ParityError> {
+    if got == 0 {
+        return Err(ParityError::EmptyShard);
     }
-    if buf.len() < len {
-        buf.resize(len, 0);
-    }
-    &mut buf[..len]
-}
-
-#[inline]
-fn trim_scratch(buf: &mut Vec<u8>) {
-    if buf.capacity() > MAX_RETAINED_SCRATCH_BYTES {
-        *buf = Vec::new();
-    }
-}
-
-struct ScratchTrimGuard<'a>(&'a mut [Vec<u8>; MAX_PARITY]);
-
-impl Drop for ScratchTrimGuard<'_> {
-    fn drop(&mut self) {
-        for buf in self.0.iter_mut() {
-            trim_scratch(buf);
+    if let Some(exp) = *expected {
+        if got != exp {
+            return Err(ParityError::MismatchedShardLen { expected: exp, got });
         }
-    }
-}
-
-#[inline(always)]
-fn accumulate_shard<O: KernelOps>(
-    ops: O,
-    kind: ParityKind,
-    slot: DataSlot,
-    bytes: &[u8],
-    out: &mut [u8],
-    first: &mut bool,
-) {
-    let coeff = gf_coeff(kind, slot);
-    if *first {
-        ops.gf_mul_into(coeff, out, bytes);
-        *first = false;
     } else {
-        ops.gf_mul_xor_into(coeff, out, bytes);
+        *expected = Some(got);
     }
-}
-
-/// L1-resident chunk size for fused multi-parity [`ParityCode::encode`] and
-/// [`ParityCode::verify`] loops.
-///
-/// At 4 KiB, up to `MAX_PARITY` (3) parity accumulator slices (`12 KiB`) plus
-/// one active data shard chunk (`4 KiB`) occupy `16 KiB` — comfortably inside
-/// a 32 KiB 8-way L1d cache without page-aligned set-conflict thrashing — so
-/// each data shard chunk is read once and folded into all requested parities
-/// (`P`/`Q`/`R`) while hot in L1.
-const FUSE_CHUNK_BYTES: usize = 4096;
-
-#[inline(always)]
-fn encode_chunk<O: KernelOps>(
-    ops: O,
-    data: &[DataShard<'_>],
-    off: usize,
-    end: usize,
-    parity_out: &mut [ParityShardMut<'_>],
-    out_off: usize,
-) {
-    let chunk_len = end - off;
-    let mut first = true;
-    for d in data {
-        let src = &d.bytes[off..end];
-        for out in parity_out.iter_mut() {
-            let coeff = gf_coeff(out.kind, d.slot);
-            let dst = &mut out.bytes[out_off..out_off + chunk_len];
-            if first {
-                ops.gf_mul_into(coeff, dst, src);
-            } else {
-                ops.gf_mul_xor_into(coeff, dst, src);
-            }
-        }
-        first = false;
-    }
-}
-
-#[inline(always)]
-fn encode_fused<O: KernelOps>(
-    ops: O,
-    data: &[DataShard<'_>],
-    parity_out: &mut [ParityShardMut<'_>],
-) {
-    let shard_len = data[0].bytes.len();
-    let mut off = 0;
-    while off < shard_len {
-        let end = (off + FUSE_CHUNK_BYTES).min(shard_len);
-        encode_chunk(ops, data, off, end, parity_out, off);
-        off = end;
-    }
-}
-
-#[inline(always)]
-fn verify_fused<O: KernelOps>(
-    ops: O,
-    data: &[DataShard<'_>],
-    parity: &[ParityShard<'_>],
-    recomp: &mut [ParityShardMut<'_>],
-) -> bool {
-    let shard_len = data[0].bytes.len();
-    let mut acc = 0u8;
-    let mut off = 0;
-    while off < shard_len {
-        let end = (off + FUSE_CHUNK_BYTES).min(shard_len);
-        let chunk_len = end - off;
-        encode_chunk(ops, data, off, end, recomp, 0);
-        for (out, given) in recomp.iter().zip(parity.iter()) {
-            acc |= ops.xor_or_reduce(&out.bytes[..chunk_len], &given.bytes[off..end]);
-        }
-        off = end;
-    }
-    acc == 0
-}
-
-#[inline(always)]
-fn accumulate_syndrome<O: KernelOps>(
-    ops: O,
-    kind: ParityKind,
-    present: &[Shard<'_>],
-    p_slice: &[u8],
-    syn_out: &mut [u8],
-) {
-    syn_out.copy_from_slice(p_slice);
-    for s in present {
-        if let ShardId::Data(slot) = s.id {
-            let coeff = gf_coeff(kind, slot);
-            ops.gf_mul_xor_into(coeff, syn_out, s.bytes);
-        }
-    }
-}
-
-fn validate_shard_lengths(
-    first_len: usize,
-    lens: impl Iterator<Item = usize>,
-) -> Result<usize, ParityError> {
-    if first_len == 0 {
-        return Err(ParityError::InvalidShardLen { len: 0 });
-    }
-    for got in lens {
-        if got != first_len {
-            return Err(ParityError::MismatchedShardLen {
-                expected: first_len,
-                got,
-            });
-        }
-    }
-    Ok(first_len)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MAX_DATA_SLOT, PARITY_SLOT_P, PARITY_SLOT_Q, PARITY_SLOT_R};
+    use crate::{DataShard, MAX_DATA_SLOT, PARITY_SLOT_P, PARITY_SLOT_Q, PARITY_SLOT_R, Parities};
 
     fn ds(slot: u8) -> DataSlot {
         DataSlot::new(slot).unwrap()
     }
 
     #[test]
-    fn internal_topology_canonicalization_and_debug() {
+    fn internal_topology_canonicalization_copy_and_debug() {
+        fn assert_traits<T: Copy + Clone + Send + Sync>() {}
+        assert_traits::<ParityCode>();
+        assert!(std::mem::size_of::<ParityCode>() <= 64);
+
         let pc = ParityCode::with_slots(
             &[ds(254), ds(64), ds(63), ds(42), ds(0), ds(128)],
             &[ParityKind::R, ParityKind::P],
         )
         .unwrap();
-        assert_eq!(pc.parity_kinds(), &[ParityKind::P, ParityKind::R]);
+        let pc_copy = pc;
+        assert_eq!(pc_copy.parity_kinds(), &[ParityKind::P, ParityKind::R]);
         assert_eq!(pc.data_mask.iter().map(|w| w.count_ones()).sum::<u32>(), 6);
-        assert!(pc.contains(ShardId::Data(ds(0))));
-        assert!(pc.contains(ShardId::Data(ds(63))));
-        assert!(pc.contains(ShardId::Data(ds(64))));
-        assert!(pc.contains(ShardId::Data(ds(128))));
-        assert!(pc.contains(ShardId::Data(ds(254))));
-        assert!(!pc.contains(ShardId::Data(ds(1))));
-        assert!(pc.contains(ShardId::Parity(ParityKind::R)));
-        assert!(!pc.contains(ShardId::Parity(ParityKind::Q)));
+        assert!(pc.contains_data(ds(0)));
+        assert!(pc.contains_data(ds(63)));
+        assert!(pc.contains_data(ds(64)));
+        assert!(pc.contains_data(ds(128)));
+        assert!(pc.contains_data(ds(254)));
+        assert!(!pc.contains_data(ds(1)));
+        assert!(pc.contains_parity(ParityKind::R));
+        assert!(!pc.contains_parity(ParityKind::Q));
         assert!(!pc.is_xor());
 
         let dbg = format!("{pc:?}");
@@ -940,96 +716,10 @@ mod tests {
     }
 
     #[test]
-    fn scratch_retention_is_bounded_after_oversized_calls() {
-        let mut buf = Vec::new();
-        let huge = MAX_RETAINED_SCRATCH_BYTES + 4096;
-        assert_eq!(ensure_scratch(&mut buf, huge).len(), huge);
-        assert!(buf.capacity() >= huge);
-        // Shrinking back to a normal size releases the oversized allocation.
-        assert_eq!(ensure_scratch(&mut buf, 4096).len(), 4096);
-        assert!(buf.capacity() <= MAX_RETAINED_SCRATCH_BYTES);
-
-        // Full ParityCode verify/reconstruct trim oversized scratch immediately on return.
-        let mut pc = ParityCode::new(2, 2).unwrap();
-        let d0 = vec![0x33u8; huge];
-        let d1 = vec![0x77u8; huge];
-        let mut p = vec![0u8; huge];
-        let mut q = vec![0u8; huge];
-        pc.encode(
-            &[DataShard::new(ds(0), &d0), DataShard::new(ds(1), &d1)],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p),
-                ParityShardMut::new(ParityKind::Q, &mut q),
-            ],
-        )
-        .unwrap();
-
-        assert!(
-            pc.verify(
-                &[DataShard::new(ds(0), &d0), DataShard::new(ds(1), &d1)],
-                &[
-                    ParityShard::new(ParityKind::P, &p),
-                    ParityShard::new(ParityKind::Q, &q),
-                ],
-            )
-            .unwrap()
-        );
-        for s in &pc.scratch {
-            assert!(
-                s.capacity() <= MAX_RETAINED_SCRATCH_BYTES,
-                "verify retained oversized scratch capacity {}",
-                s.capacity()
-            );
-        }
-
-        let mut rec0 = vec![0u8; huge];
-        let mut rec1 = vec![0u8; huge];
-        pc.reconstruct(
-            &[
-                Shard::new(ShardId::Parity(ParityKind::P), &p),
-                Shard::new(ShardId::Parity(ParityKind::Q), &q),
-            ],
-            &mut [
-                ShardMut::new(ShardId::Data(ds(0)), &mut rec0),
-                ShardMut::new(ShardId::Data(ds(1)), &mut rec1),
-            ],
-        )
-        .unwrap();
-        assert_eq!(rec0, d0);
-        assert_eq!(rec1, d1);
-        for s in &pc.scratch {
-            assert!(
-                s.capacity() <= MAX_RETAINED_SCRATCH_BYTES,
-                "reconstruct retained oversized scratch capacity {}",
-                s.capacity()
-            );
-        }
-
-        // Subsequent normal call works and retains bounded capacity.
-        assert!(
-            pc.verify(
-                &[
-                    DataShard::new(ds(0), &d0[..4096]),
-                    DataShard::new(ds(1), &d1[..4096]),
-                ],
-                &[
-                    ParityShard::new(ParityKind::P, &p[..4096]),
-                    ParityShard::new(ParityKind::Q, &q[..4096]),
-                ],
-            )
-            .unwrap()
-        );
-        assert!(pc.scratch[0].capacity() >= 4096);
-        assert!(pc.scratch[0].capacity() <= MAX_RETAINED_SCRATCH_BYTES);
-    }
-
-    #[test]
-    fn reconstruct_subset_minimal_parity_and_error_cases() {
-        let len = 512;
-        let d_slots = [ds(0), ds(2), ds(5), ds(9)];
-        let p_kinds = [ParityKind::P, ParityKind::Q, ParityKind::R];
-        let mut pc = ParityCode::with_slots(&d_slots, &p_kinds).unwrap();
-
+    fn solve_absent_data_and_surplus_parity_semantics() {
+        let len = 513;
+        let slots = [ds(0), ds(2), ds(5), ds(9)];
+        let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
         let data: Vec<Vec<u8>> = (0..4)
             .map(|i| {
                 (0..len)
@@ -1037,318 +727,86 @@ mod tests {
                     .collect()
             })
             .collect();
-        let mut par = vec![vec![0u8; len]; 3];
+        let mut p = vec![0xAA; len];
+        let mut q = vec![0xAA; len];
+        let mut r = vec![0xAA; len];
+        let mut d_in = [
+            DataShard::new(slots[0], ShardRole::Input(&data[0])),
+            DataShard::new(slots[1], ShardRole::Input(&data[1])),
+            DataShard::new(slots[2], ShardRole::Input(&data[2])),
+            DataShard::new(slots[3], ShardRole::Input(&data[3])),
+        ];
+        pc.solve(SolveRequest {
+            data: &mut d_in,
+            parity: Parities {
+                p: ShardRole::Output(&mut p),
+                q: ShardRole::Output(&mut q),
+                r: ShardRole::Output(&mut r),
+            },
+        })
+        .unwrap();
+
+        // Two missing data (slots[0] Output, slots[3] Absent), P+Q Input, R Input (surplus):
+        // corrupting R must NOT affect reconstruction because only the first 2 (P, Q) are used!
+        let mut r_bad = r.clone();
+        r_bad[0] ^= 0xFF;
+        let mut out0 = vec![0xCC; len];
+        let mut d_req = [
+            DataShard::new(slots[0], ShardRole::Output(&mut out0)),
+            DataShard::new(slots[1], ShardRole::Input(&data[1])),
+            DataShard::new(slots[2], ShardRole::Input(&data[2])),
+            DataShard::new(slots[3], ShardRole::Absent),
+        ];
+        pc.solve(SolveRequest {
+            data: &mut d_req,
+            parity: Parities {
+                p: ShardRole::Input(&p),
+                q: ShardRole::Input(&q),
+                r: ShardRole::Input(&r_bad),
+            },
+        })
+        .unwrap();
+        assert_eq!(out0, data[0]);
+
+        // Zero outputs -> NoOutputShards.
+        let mut d_all_in = [
+            DataShard::new(slots[0], ShardRole::Input(&data[0])),
+            DataShard::new(slots[1], ShardRole::Input(&data[1])),
+            DataShard::new(slots[2], ShardRole::Input(&data[2])),
+            DataShard::new(slots[3], ShardRole::Input(&data[3])),
+        ];
+        assert_eq!(
+            pc.solve(SolveRequest {
+                data: &mut d_all_in,
+                parity: Parities {
+                    p: ShardRole::Input(&p),
+                    q: ShardRole::Absent,
+                    r: ShardRole::Absent,
+                },
+            }),
+            Err(ParityError::NoOutputShards)
+        );
+    }
+
+    #[test]
+    fn separate_data_and_parity_lifetimes_compile_for_solve() {
+        let len = 64;
+        let pc = ParityCode::new(2, 1).unwrap();
+        let d0 = vec![0x11u8; len];
+        let d1 = vec![0x22u8; len];
+        let mut d_req = [
+            DataShard::new(ds(0), ShardRole::Input(&d0)),
+            DataShard::new(ds(1), ShardRole::Input(&d1)),
+        ];
         {
-            let ds_in: Vec<_> = d_slots
-                .iter()
-                .zip(&data)
-                .map(|(&s, b)| DataShard::new(s, b))
-                .collect();
-            let mut ps_out: Vec<_> = p_kinds
-                .iter()
-                .zip(&mut par)
-                .map(|(&k, b)| ParityShardMut::new(k, b))
-                .collect();
-            pc.encode(&ds_in, &mut ps_out).unwrap();
-        }
-
-        // 1. Rebuilding a single parity (Q) with all data healthy: 0 parity reads!
-        let mut out_q = vec![0xEEu8; len];
-        pc.reconstruct_subset(
-            &[
-                Shard::data(ds(0), &data[0]),
-                Shard::data(ds(2), &data[1]),
-                Shard::data(ds(5), &data[2]),
-                Shard::data(ds(9), &data[3]),
-            ],
-            &mut [ShardMut::parity(ParityKind::Q, &mut out_q)],
-        )
-        .unwrap();
-        assert_eq!(out_q, par[1]);
-
-        // 2. Single missing data recovered using ONLY P, ONLY Q, or ONLY R (others omitted).
-        for (p_idx, &kind) in p_kinds.iter().enumerate() {
-            let mut out_d = vec![0xAAu8; len];
-            pc.reconstruct_subset(
-                &[
-                    Shard::data(ds(0), &data[0]),
-                    Shard::data(ds(5), &data[2]),
-                    Shard::data(ds(9), &data[3]),
-                    Shard::parity(kind, &par[p_idx]),
-                ],
-                &mut [ShardMut::data(ds(2), &mut out_d)],
-            )
+            // Parity buffer has a strictly shorter lifetime than data buffers.
+            let mut p = vec![0u8; len];
+            pc.solve(SolveRequest {
+                data: &mut d_req,
+                parity: Parities::default().with(ParityKind::P, ShardRole::Output(&mut p)),
+            })
             .unwrap();
-            assert_eq!(out_d, data[1], "failed single-data decode via {kind}");
+            assert!(p.iter().all(|&b| b == 0x33));
         }
-
-        // 3. Two missing data recovered using ONLY Q+R (P omitted).
-        let mut out_d0 = vec![0u8; len];
-        let mut out_d3 = vec![0u8; len];
-        pc.reconstruct_subset(
-            &[
-                Shard::data(ds(2), &data[1]),
-                Shard::data(ds(5), &data[2]),
-                Shard::parity(ParityKind::Q, &par[1]),
-                Shard::parity(ParityKind::R, &par[2]),
-            ],
-            &mut [
-                ShardMut::data(ds(0), &mut out_d0),
-                ShardMut::data(ds(9), &mut out_d3),
-            ],
-        )
-        .unwrap();
-        assert_eq!(out_d0, data[0]);
-        assert_eq!(out_d3, data[3]);
-
-        // 4. Rebuilding parity Q while Data(0) is also missing using ONLY P (R omitted).
-        let mut out_d0 = vec![0u8; len];
-        let mut out_q = vec![0u8; len];
-        pc.reconstruct_subset(
-            &[
-                Shard::data(ds(2), &data[1]),
-                Shard::data(ds(5), &data[2]),
-                Shard::data(ds(9), &data[3]),
-                Shard::parity(ParityKind::P, &par[0]),
-            ],
-            &mut [
-                ShardMut::data(ds(0), &mut out_d0),
-                ShardMut::parity(ParityKind::Q, &mut out_q),
-            ],
-        )
-        .unwrap();
-        assert_eq!(out_d0, data[0]);
-        assert_eq!(out_q, par[1]);
-
-        // 5. Missing a configured data shard from both slices -> IncompleteShardSet.
-        assert_eq!(
-            pc.reconstruct_subset(
-                &[
-                    Shard::data(ds(0), &data[0]),
-                    Shard::data(ds(2), &data[1]),
-                    Shard::parity(ParityKind::P, &par[0]),
-                ],
-                &mut [ShardMut::data(ds(5), &mut out_d0)],
-            ),
-            Err(ParityError::IncompleteShardSet)
-        );
-
-        // 6. Fewer present parities than missing data -> TooManyErasures.
-        assert_eq!(
-            pc.reconstruct_subset(
-                &[
-                    Shard::data(ds(2), &data[1]),
-                    Shard::data(ds(5), &data[2]),
-                    Shard::parity(ParityKind::P, &par[0]),
-                ],
-                &mut [
-                    ShardMut::data(ds(0), &mut out_d0),
-                    ShardMut::data(ds(9), &mut out_d3),
-                ],
-            ),
-            Err(ParityError::TooManyErasures {
-                num_parity: 3,
-                missing: 4,
-            })
-        );
-
-        // 7. Full `reconstruct` still rejects omitted parity shards as IncompleteShardSet.
-        assert_eq!(
-            pc.reconstruct(
-                &[
-                    Shard::data(ds(0), &data[0]),
-                    Shard::data(ds(5), &data[2]),
-                    Shard::data(ds(9), &data[3]),
-                    Shard::parity(ParityKind::P, &par[0]),
-                ],
-                &mut [ShardMut::data(ds(2), &mut out_d0)],
-            ),
-            Err(ParityError::IncompleteShardSet)
-        );
-    }
-
-    #[test]
-    fn fused_encode_and_verify_match_single_parity_across_chunk_boundaries() {
-        let d_slots = [ds(0), ds(3), ds(17), ds(64), ds(254)];
-        let subsets: &[&[ParityKind]] = &[
-            &[ParityKind::P],
-            &[ParityKind::Q],
-            &[ParityKind::R],
-            &[ParityKind::Q, ParityKind::P],
-            &[ParityKind::R, ParityKind::P],
-            &[ParityKind::R, ParityKind::Q],
-            &[ParityKind::R, ParityKind::P, ParityKind::Q],
-        ];
-        let lens = [
-            1usize,
-            17,
-            FUSE_CHUNK_BYTES - 1,
-            FUSE_CHUNK_BYTES,
-            FUSE_CHUNK_BYTES + 1,
-            FUSE_CHUNK_BYTES * 2,
-            FUSE_CHUNK_BYTES * 3 + 13,
-            65_536,
-        ];
-
-        for &len in &lens {
-            let data: Vec<Vec<u8>> = (0..d_slots.len())
-                .map(|i| {
-                    (0..len)
-                        .map(|b| ((b.wrapping_mul(41) ^ (i * 97 + 19)) & 0xFF) as u8)
-                        .collect()
-                })
-                .collect();
-            let ds_in: Vec<_> = d_slots
-                .iter()
-                .zip(&data)
-                .map(|(&s, b)| DataShard::new(s, b))
-                .collect();
-
-            // Reference single-parity outputs computed independently via single-kind ParityCodes.
-            let mut expected = [vec![0u8; len], vec![0u8; len], vec![0u8; len]];
-            for kind in ParityKind::ALL {
-                let single = ParityCode::with_slots(&d_slots, &[kind]).unwrap();
-                single
-                    .encode(
-                        &ds_in,
-                        &mut [ParityShardMut::new(
-                            kind,
-                            &mut expected[kind.as_u8() as usize],
-                        )],
-                    )
-                    .unwrap();
-            }
-
-            for &kinds in subsets {
-                let mut pc = ParityCode::with_slots(&d_slots, kinds).unwrap();
-                let mut par_bufs: Vec<Vec<u8>> =
-                    (0..kinds.len()).map(|_| vec![0xAA; len]).collect();
-                {
-                    let mut ps_out: Vec<_> = kinds
-                        .iter()
-                        .zip(&mut par_bufs)
-                        .map(|(&k, b)| ParityShardMut::new(k, b))
-                        .collect();
-                    pc.encode(&ds_in, &mut ps_out).unwrap();
-                }
-
-                for (&k, got) in kinds.iter().zip(&par_bufs) {
-                    assert_eq!(
-                        got.as_slice(),
-                        expected[k.as_u8() as usize].as_slice(),
-                        "fused encode mismatch for {kinds:?} kind={k} len={len}"
-                    );
-                }
-
-                // Verify matches on valid parity and bounds verify scratch to FUSE_CHUNK_BYTES.
-                {
-                    let ps_in: Vec<_> = kinds
-                        .iter()
-                        .zip(&par_bufs)
-                        .map(|(&k, b)| ParityShard::new(k, b))
-                        .collect();
-                    assert!(pc.verify(&ds_in, &ps_in).unwrap());
-                }
-                for s in &pc.scratch[..kinds.len()] {
-                    assert!(s.capacity() <= FUSE_CHUNK_BYTES.max(64));
-                }
-
-                // Flip a single bit at key chunk boundary offsets on the last parity
-                // shard and verify non-short-circuiting detection catches every offset.
-                let last_idx = kinds.len() - 1;
-                let probe_offsets = [
-                    0,
-                    len.saturating_sub(1),
-                    (FUSE_CHUNK_BYTES - 1).min(len - 1),
-                    FUSE_CHUNK_BYTES.min(len - 1),
-                    (FUSE_CHUNK_BYTES + 1).min(len - 1),
-                ];
-                for off in probe_offsets {
-                    par_bufs[last_idx][off] ^= 0x01;
-                    let ps_in: Vec<_> = kinds
-                        .iter()
-                        .zip(&par_bufs)
-                        .map(|(&k, b)| ParityShard::new(k, b))
-                        .collect();
-                    assert!(
-                        !pc.verify(&ds_in, &ps_in).unwrap(),
-                        "fused verify missed bit flip at off={off} len={len} kinds={kinds:?}"
-                    );
-                    par_bufs[last_idx][off] ^= 0x01;
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn verify_subset_checks_non_empty_parity_subsets_and_rejects_invalid() {
-        let d_slots = [DataSlot::new(0).unwrap(), DataSlot::new(3).unwrap()];
-        let mut pc = ParityCode::with_slots(&d_slots, &[ParityKind::P, ParityKind::Q]).unwrap();
-        let len = FUSE_CHUNK_BYTES + 128;
-        let d0: Vec<u8> = (0..len)
-            .map(|i| (i.wrapping_mul(17) ^ 0x5A) as u8)
-            .collect();
-        let d1: Vec<u8> = (0..len)
-            .map(|i| (i.wrapping_mul(29) ^ 0xA3) as u8)
-            .collect();
-        let ds = [
-            DataShard::new(d_slots[0], &d0),
-            DataShard::new(d_slots[1], &d1),
-        ];
-        let mut p_buf = vec![0u8; len];
-        let mut q_buf = vec![0u8; len];
-        pc.encode(
-            &ds,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p_buf),
-                ParityShardMut::new(ParityKind::Q, &mut q_buf),
-            ],
-        )
-        .unwrap();
-
-        // Single-parity subsets match cleanly even if the other parity is omitted.
-        assert!(
-            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::P, &p_buf)])
-                .unwrap()
-        );
-        assert!(
-            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::Q, &q_buf)])
-                .unwrap()
-        );
-
-        // Flip a bit in Q: subset [Q] catches it while subset [P] still passes.
-        q_buf[len - 1] ^= 0x04;
-        assert!(
-            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::P, &p_buf)])
-                .unwrap()
-        );
-        assert!(
-            !pc.verify_subset(&ds, &[ParityShard::new(ParityKind::Q, &q_buf)])
-                .unwrap()
-        );
-
-        // Empty, duplicate, and unconfigured parity subsets are rejected cleanly.
-        assert_eq!(
-            pc.verify_subset(&ds, &[]),
-            Err(ParityError::IncompleteShardSet)
-        );
-        assert_eq!(
-            pc.verify_subset(
-                &ds,
-                &[
-                    ParityShard::new(ParityKind::P, &p_buf),
-                    ParityShard::new(ParityKind::P, &p_buf),
-                ]
-            ),
-            Err(ParityError::DuplicateShard {
-                id: ShardId::Parity(ParityKind::P)
-            })
-        );
-        assert_eq!(
-            pc.verify_subset(&ds, &[ParityShard::new(ParityKind::R, &q_buf)]),
-            Err(ParityError::UnknownShard {
-                id: ShardId::Parity(ParityKind::R)
-            })
-        );
     }
 }

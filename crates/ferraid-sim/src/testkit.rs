@@ -36,7 +36,9 @@ use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
 use ferraid_core::layout::{ArrayLayout, SWEEP_CHUNK_BYTES};
 use ferraid_core::meta::{Guid, IntentPartUuid, MetaPartUuid, PayloadPartUuid, PoolGuid};
-use ferraid_core::parity::{DataShard, DataSlot, ParityCode, ParityKind, ParityShardMut};
+use ferraid_core::parity::{
+    DataShard, DataSlot, Parities, ParityCode, ParityKind, ShardRole, SolveRequest,
+};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -942,20 +944,32 @@ fn check_parity_against_images_with_cover(
                 v
             })
             .collect();
-        let data_shards: Vec<DataShard<'_>> = shards
+        let mut data_shards: Vec<DataShard<ShardRole<'_>>> = shards
             .iter()
             .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .map(|(i, v)| {
+                DataShard::new(
+                    DataSlot::new(i as u8).unwrap(),
+                    ShardRole::Input(v.as_slice()),
+                )
+            })
             .collect();
         let mut pout: Vec<Vec<u8>> = (0..n_parity).map(|_| vec![0u8; span]).collect();
-        let mut par_shards: Vec<ParityShardMut<'_>> = pout
+        let parity: Parities<ShardRole<'_>> = pout
             .iter_mut()
             .enumerate()
             .map(|(j, v)| {
-                ParityShardMut::new(ParityKind::try_from(j as u8).unwrap(), v.as_mut_slice())
+                (
+                    ParityKind::try_from(j as u8).unwrap(),
+                    ShardRole::Output(v.as_mut_slice()),
+                )
             })
             .collect();
-        code.encode(&data_shards, &mut par_shards).unwrap();
+        code.solve(SolveRequest {
+            data: &mut data_shards,
+            parity,
+        })
+        .unwrap();
         for &j in indices {
             let psnap = psnaps[j].as_ref().expect("live parity snapshot present");
             if pout[j].as_slice() != &psnap[off..off + span] {

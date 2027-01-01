@@ -582,7 +582,7 @@ fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
 
     let core = ArrayCore::new(layout, DEFAULT_IO_ALIGN, data_inits, parity_inits).unwrap();
 
-    // Write across all 3 data disks using in-place `apply_delta`.
+    // Write across all 3 data disks using fused `ParityCode::update`.
     for v in 0..3 {
         let mut w = AlignedBuf::new(4096);
         w.as_mut_slice().fill((v as u8 + 1) * 0x11);

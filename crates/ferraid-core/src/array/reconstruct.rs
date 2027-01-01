@@ -2,13 +2,12 @@
 //! and erasure reconstruction for [`ArrayCore`].
 
 use crate::blockdev::{
-    AlignedBuf, BlockDev, DevError, MaybeFilled, PooledBuf, ScratchPool, parity_encode_into,
-    parity_reconstruct_into,
+    AlignedBuf, BlockDev, BufRole, DevError, MaybeFilled, PooledBuf, ScratchPool, parity_solve_into,
 };
 use crate::disk::HealthyParity;
 use crate::layout::SWEEP_CHUNK_BYTES;
 use crate::parity::{
-    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityKind, ParityShard, Shard, ShardId,
+    DataShard, DataSlot, MAX_DATA_DISKS, MAX_PARITY, Parities, ParityKind, VerifyRequest,
 };
 use crate::sync::join::{join_opt_array, join2};
 
@@ -65,6 +64,9 @@ pub(super) enum ParityReadState {
     Unavailable,
 }
 
+/// Fast-path stack buffer capacity for common (`<= 16`-disk) arrays.
+const FAST_DATA_DISKS: usize = 16;
+
 impl<D: BlockDev> ArrayCore<D> {
     /// Encode the parity half of a codeword from the filled data `shards` into
     /// `parity_out` (one buffer per parity member), with zero heap allocations.
@@ -85,10 +87,33 @@ impl<D: BlockDev> ArrayCore<D> {
         parity_out: &mut [B],
     ) -> Result<(), ArrayError> {
         assert_eq!(parity_out.len(), self.parity.len());
-        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        if self.data.len() <= FAST_DATA_DISKS {
+            self.encode_parity_with_cap::<FAST_DATA_DISKS, B>(shards, override_slot, parity_out)
+        } else {
+            self.encode_parity_wide(shards, override_slot, parity_out)
+        }
+    }
+
+    #[inline(never)]
+    fn encode_parity_wide<B: AsRef<MaybeFilled> + AsMut<MaybeFilled>>(
+        &self,
+        shards: &[B],
+        override_slot: Option<(usize, &[u8])>,
+        parity_out: &mut [B],
+    ) -> Result<(), ArrayError> {
+        self.encode_parity_with_cap::<MAX_DATA_DISKS, B>(shards, override_slot, parity_out)
+    }
+
+    #[inline(always)]
+    fn encode_parity_with_cap<const CAP: usize, B: AsRef<MaybeFilled> + AsMut<MaybeFilled>>(
+        &self,
+        shards: &[B],
+        override_slot: Option<(usize, &[u8])>,
+        parity_out: &mut [B],
+    ) -> Result<(), ArrayError> {
         let n = self.data.len();
-        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
-        for (i, ((dst, d), b)) in data_shards[..n]
+        let mut data_roles = [const { DataShard::new(DataSlot::ZERO, BufRole::Absent) }; CAP];
+        for (i, ((dst, d), b)) in data_roles[..n]
             .iter_mut()
             .zip(self.data.iter())
             .zip(shards.iter())
@@ -102,165 +127,120 @@ impl<D: BlockDev> ArrayCore<D> {
                     .expect("data shard must be filled before parity encode")
                     .as_slice(),
             };
-            *dst = DataShard::new(d.slot(), slice);
+            *dst = DataShard::new(d.slot(), BufRole::Input(slice));
         }
-        let code = self.code.borrow();
-        let mut out: [Option<(ParityKind, &mut MaybeFilled)>; MAX_PARITY] =
-            [const { None }; MAX_PARITY];
-        for ((dst, p), b) in out
-            .iter_mut()
-            .zip(self.parity.iter())
-            .zip(parity_out.iter_mut())
-        {
-            *dst = Some((p.kind(), b.as_mut()));
+        let mut parity_roles: Parities<BufRole<'_>> = Parities::default();
+        for (p, b) in self.parity.iter().zip(parity_out.iter_mut()) {
+            parity_roles[p.kind()] = BufRole::Output(b.as_mut(), ());
         }
-        parity_encode_into(&code, &data_shards[..n], &mut out[..self.parity.len()])?;
+        parity_solve_into(&self.code, &mut data_roles[..n], parity_roles)?;
         Ok(())
     }
 
-    /// Verify a full codeword (`shards` vs `stored_parity`) synchronously on
-    /// the call stack with zero heap allocations (kept out of async state
+    /// Verify a healthy or degraded codeword synchronously on the call stack
+    /// with zero scratch and zero heap allocations (kept out of async state
     /// machines).
+    ///
+    /// When `data_present` / `parity_present` are `None`, every configured data
+    /// and parity shard must be filled. Otherwise, requires at least
+    /// `missing_data + 1` present parity shards.
     pub(super) fn verify_codeword_sync(
         &self,
         shards: &[MaybeFilled],
         stored_parity: &[MaybeFilled],
+        data_present: Option<&[bool]>,
+        parity_present: Option<&[bool]>,
     ) -> Result<bool, ArrayError> {
-        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
-        let n = self.data.len();
-        let p_len = self.parity.len();
-        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
-        for ((dst, d), b) in data_shards[..n]
-            .iter_mut()
-            .zip(self.data.iter())
-            .zip(shards.iter())
-        {
-            *dst = DataShard::new(
-                d.slot(),
-                b.as_filled()
-                    .expect("data shard must be filled for verify")
-                    .as_slice(),
-            );
+        if self.data.len() <= FAST_DATA_DISKS {
+            self.verify_codeword_with_cap::<FAST_DATA_DISKS>(
+                shards,
+                stored_parity,
+                data_present,
+                parity_present,
+            )
+        } else {
+            self.verify_codeword_wide(shards, stored_parity, data_present, parity_present)
         }
-        let mut parity_shards = [ParityShard::new(ParityKind::P, &[]); MAX_PARITY];
-        for ((dst, p), b) in parity_shards[..p_len]
-            .iter_mut()
-            .zip(self.parity.iter())
-            .zip(stored_parity.iter())
-        {
-            *dst = ParityShard::new(
-                p.kind(),
-                b.as_filled()
-                    .expect("parity shard must be filled for verify")
-                    .as_slice(),
-            );
-        }
-        let mut code = self.code.borrow_mut();
-        Ok(code.verify(&data_shards[..n], &parity_shards[..p_len])?)
     }
 
-    /// Reconstruct any missing data shards from surviving data + `missing_data`
-    /// healthy parities and verify the remaining healthy parity syndromes
-    /// (`>= 1`) synchronously on the call stack with zero heap allocations.
-    pub(super) fn verify_degraded_codeword_sync(
+    #[inline(never)]
+    fn verify_codeword_wide(
         &self,
-        shards: &mut [MaybeFilled],
+        shards: &[MaybeFilled],
         stored_parity: &[MaybeFilled],
-        data_present: &[bool],
-        parity_present: &[bool],
+        data_present: Option<&[bool]>,
+        parity_present: Option<&[bool]>,
     ) -> Result<bool, ArrayError> {
-        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
+        self.verify_codeword_with_cap::<MAX_DATA_DISKS>(
+            shards,
+            stored_parity,
+            data_present,
+            parity_present,
+        )
+    }
+
+    #[inline(always)]
+    fn verify_codeword_with_cap<const CAP: usize>(
+        &self,
+        shards: &[MaybeFilled],
+        stored_parity: &[MaybeFilled],
+        data_present: Option<&[bool]>,
+        parity_present: Option<&[bool]>,
+    ) -> Result<bool, ArrayError> {
         let n = self.data.len();
         let p_len = self.parity.len();
-        let missing_data = data_present[..n].iter().filter(|&&ok| !ok).count();
-        let present_parity = parity_present[..p_len].iter().filter(|&&ok| ok).count();
+        let missing_data = data_present.map_or(0, |dp| dp[..n].iter().filter(|&&ok| !ok).count());
+        let present_parity =
+            parity_present.map_or(p_len, |pp| pp[..p_len].iter().filter(|&&ok| ok).count());
         if present_parity <= missing_data {
             return Err(ArrayError::Geometry(
                 "verify requires at least missing_data + 1 healthy parity disks",
             ));
         }
 
-        let mut code = self.code.borrow_mut();
-        let mut check_parities = [ParityShard::new(ParityKind::P, &[]); MAX_PARITY];
-        let mut check_cnt = 0usize;
-
-        if missing_data > 0 {
-            let mut present = [Shard::data(slot0, &[]); MAX_DATA_DISKS + MAX_PARITY];
-            let mut missing: [Option<(ShardId, &mut MaybeFilled)>; MAX_PARITY] =
-                [const { None }; MAX_PARITY];
-            let mut p_cnt = 0usize;
-            let mut m_cnt = 0usize;
-            for (i, buf) in shards[..n].iter_mut().enumerate() {
-                let sid = ShardId::Data(self.data[i].slot());
-                if data_present[i] {
-                    let slice = buf
-                        .as_filled()
-                        .expect("present data shard must be filled")
-                        .as_slice();
-                    present[p_cnt] = Shard::new(sid, slice);
-                    p_cnt += 1;
-                } else {
-                    missing[m_cnt] = Some((sid, buf));
-                    m_cnt += 1;
-                }
-            }
-            let mut solve_used = 0usize;
-            for j in 0..p_len {
-                if !parity_present[j] {
-                    continue;
-                }
-                let kind = self.parity[j].kind();
-                let slice = stored_parity[j]
-                    .as_filled()
-                    .expect("present parity shard must be filled")
-                    .as_slice();
-                if solve_used < missing_data {
-                    present[p_cnt] = Shard::new(ShardId::Parity(kind), slice);
-                    p_cnt += 1;
-                    solve_used += 1;
-                } else {
-                    check_parities[check_cnt] = ParityShard::new(kind, slice);
-                    check_cnt += 1;
-                }
-            }
-            debug_assert_eq!(solve_used, missing_data);
-            debug_assert!(check_cnt >= 1);
-            parity_reconstruct_into(&mut code, &present[..p_cnt], &mut missing[..m_cnt])?;
-        } else {
-            for j in 0..p_len {
-                if parity_present[j] {
-                    check_parities[check_cnt] = ParityShard::new(
-                        self.parity[j].kind(),
-                        stored_parity[j]
-                            .as_filled()
-                            .expect("present parity shard must be filled")
-                            .as_slice(),
-                    );
-                    check_cnt += 1;
-                }
-            }
-        }
-
-        let mut data_shards = [DataShard::new(slot0, &[]); MAX_DATA_DISKS];
-        for ((dst, d), b) in data_shards[..n]
+        let mut data_shards = [DataShard::new(DataSlot::ZERO, None); CAP];
+        for (i, ((dst, d), b)) in data_shards[..n]
             .iter_mut()
             .zip(self.data.iter())
             .zip(shards[..n].iter())
+            .enumerate()
         {
-            *dst = DataShard::new(
-                d.slot(),
-                b.as_filled()
-                    .expect("all data shards must be filled before verify_subset")
-                    .as_slice(),
-            );
+            let slice = if data_present.is_none_or(|dp| dp[i]) {
+                Some(
+                    b.as_filled()
+                        .expect("present data shard must be filled for verify")
+                        .as_slice(),
+                )
+            } else {
+                None
+            };
+            *dst = DataShard::new(d.slot(), slice);
         }
-        Ok(code.verify_subset(&data_shards[..n], &check_parities[..check_cnt])?)
+        let mut parity = Parities::default();
+        for (j, (p, b)) in self
+            .parity
+            .iter()
+            .zip(stored_parity[..p_len].iter())
+            .enumerate()
+        {
+            if parity_present.is_none_or(|pp| pp[j]) {
+                parity[p.kind()] = Some(
+                    b.as_filled()
+                        .expect("present parity shard must be filled for verify")
+                        .as_slice(),
+                );
+            }
+        }
+        Ok(self.code.verify(VerifyRequest {
+            data: &data_shards[..n],
+            parity,
+        })?)
     }
 
     /// Reconstruct only the needed missing shards in `member_bufs`
     /// synchronously on the call stack with zero heap allocations (kept out of
     /// async state machines), omitting unneeded parity shards via
-    /// [`crate::blockdev::parity_reconstruct_into`].
+    /// [`crate::blockdev::parity_solve_into`].
     pub(super) fn reconstruct_codeword_sync<B: AsRef<MaybeFilled> + AsMut<MaybeFilled>>(
         &self,
         member_bufs: &mut [B],
@@ -268,46 +248,94 @@ impl<D: BlockDev> ArrayCore<D> {
         parity_state: &[ParityReadState],
         reconstructed: &[bool],
     ) -> Result<(), ArrayError> {
-        let n = self.data.len();
-        let slot0 = DataSlot::new(0).expect("slot 0 is valid");
-        let mut present = [Shard::data(slot0, &[]); MAX_DATA_DISKS + MAX_PARITY];
-        let mut missing: [Option<(ShardId, &mut MaybeFilled)>; MAX_PARITY] =
-            [const { None }; MAX_PARITY];
-        let mut p_len = 0usize;
-        let mut m_len = 0usize;
-        for (idx, buf) in member_bufs.iter_mut().enumerate() {
-            let (sid, is_present, is_missing) = if idx < n {
-                (
-                    ShardId::Data(self.data[idx].slot()),
-                    data_present[idx],
-                    reconstructed[idx],
-                )
-            } else {
-                let j = idx - n;
-                (
-                    ShardId::Parity(self.parity[j].kind()),
-                    parity_state[j] == ParityReadState::Present,
-                    reconstructed[idx],
-                )
-            };
-            if is_present {
-                // `as_mut` consumes `buf: &'a mut B` so the returned borrow
-                // keeps lifetime `'a` (unlike `as_ref(&buf)` which borrows the
-                // local binding).
-                let mf: &MaybeFilled = buf.as_mut();
-                let slice = mf
-                    .as_filled()
-                    .expect("present shard must be filled")
-                    .as_slice();
-                present[p_len] = Shard::new(sid, slice);
-                p_len += 1;
-            } else if is_missing {
-                missing[m_len] = Some((sid, buf.as_mut()));
-                m_len += 1;
-            }
+        if self.data.len() <= FAST_DATA_DISKS {
+            self.reconstruct_codeword_with_cap::<FAST_DATA_DISKS, B>(
+                member_bufs,
+                data_present,
+                parity_state,
+                reconstructed,
+            )
+        } else {
+            self.reconstruct_codeword_wide(member_bufs, data_present, parity_state, reconstructed)
         }
-        let mut code = self.code.borrow_mut();
-        parity_reconstruct_into(&mut code, &present[..p_len], &mut missing[..m_len])?;
+    }
+
+    #[inline(never)]
+    fn reconstruct_codeword_wide<B: AsRef<MaybeFilled> + AsMut<MaybeFilled>>(
+        &self,
+        member_bufs: &mut [B],
+        data_present: &[bool],
+        parity_state: &[ParityReadState],
+        reconstructed: &[bool],
+    ) -> Result<(), ArrayError> {
+        self.reconstruct_codeword_with_cap::<MAX_DATA_DISKS, B>(
+            member_bufs,
+            data_present,
+            parity_state,
+            reconstructed,
+        )
+    }
+
+    #[inline(always)]
+    fn reconstruct_codeword_with_cap<
+        const CAP: usize,
+        B: AsRef<MaybeFilled> + AsMut<MaybeFilled>,
+    >(
+        &self,
+        member_bufs: &mut [B],
+        data_present: &[bool],
+        parity_state: &[ParityReadState],
+        reconstructed: &[bool],
+    ) -> Result<(), ArrayError> {
+        let n = self.data.len();
+        let (data_bufs, parity_bufs) = member_bufs.split_at_mut(n);
+        let mut data_roles = [const { DataShard::new(DataSlot::ZERO, BufRole::Absent) }; CAP];
+        let mut out_count = 0usize;
+
+        for (i, ((dst, d), buf)) in data_roles[..n]
+            .iter_mut()
+            .zip(self.data.iter())
+            .zip(data_bufs.iter_mut())
+            .enumerate()
+        {
+            let role = if data_present[i] {
+                let mf: &MaybeFilled = buf.as_mut();
+                BufRole::Input(
+                    mf.as_filled()
+                        .expect("present data shard must be filled")
+                        .as_slice(),
+                )
+            } else if reconstructed[i] {
+                out_count += 1;
+                BufRole::Output(buf.as_mut(), ())
+            } else {
+                BufRole::Absent
+            };
+            *dst = DataShard::new(d.slot(), role);
+        }
+
+        let mut parity_roles: Parities<BufRole<'_>> = Parities::default();
+        for (j, (p, buf)) in self.parity.iter().zip(parity_bufs.iter_mut()).enumerate() {
+            let role = if parity_state[j] == ParityReadState::Present {
+                let mf: &MaybeFilled = buf.as_mut();
+                BufRole::Input(
+                    mf.as_filled()
+                        .expect("present parity shard must be filled")
+                        .as_slice(),
+                )
+            } else if reconstructed[n + j] {
+                out_count += 1;
+                BufRole::Output(buf.as_mut(), ())
+            } else {
+                BufRole::Absent
+            };
+            parity_roles[p.kind()] = role;
+        }
+
+        if out_count == 0 {
+            return Ok(());
+        }
+        parity_solve_into(&self.code, &mut data_roles[..n], parity_roles)?;
         Ok(())
     }
 
@@ -355,7 +383,7 @@ impl<D: BlockDev> ArrayCore<D> {
     ///
     /// - When `overwrite_vdev` is `Some(v)` (degraded reconstruct-write), `v`
     ///   is excluded from old-data reads; if ONLY `v` is missing (`missing <= 1`),
-    ///   **0** parities are read and `reconstruct_subset` is skipped
+    ///   **0** parities are read and `solve` is skipped
     ///   (`Ok(ReconstructOutcome::Ready(0))`). If `>= 2` data disks are missing
     ///   (or a survivor fails fatally mid-read under `FallbackToParity`), reads
     ///   `missing` healthy parities and reconstructs all missing old data

@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use ferraid_parity::{
-    DataShard, DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, ParityCode, ParityError,
-    ParityKind, ParityShard, ParityShardMut, Shard, ShardId, ShardMut, xor_into,
+    DataShard, DataSlot, MAX_DATA_DISKS, MAX_DATA_SLOT, MAX_PARITY, Parities, ParityCode,
+    ParityError, ParityKind, ShardRole, SolveRequest, UpdateRequest, VerifyRequest,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -48,8 +48,48 @@ fn gen_data(num: usize, len: usize, seed: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
+fn xor_into(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d ^= *s;
+    }
+}
+
 fn xor_vec(a: &[u8], b: &[u8]) -> Vec<u8> {
     a.iter().zip(b).map(|(x, y)| x ^ y).collect()
+}
+
+fn parity_inputs<'a>(
+    parity_kinds: &[ParityKind],
+    parity_bufs: &'a [Vec<u8>],
+) -> Parities<Option<&'a [u8]>> {
+    let mut out = Parities::default();
+    for (&kind, buf) in parity_kinds.iter().zip(parity_bufs.iter()) {
+        out[kind] = Some(buf.as_slice());
+    }
+    out
+}
+
+fn parity_roles_out<'a>(
+    parity_kinds: &[ParityKind],
+    parity_bufs: &'a mut [Vec<u8>],
+) -> Parities<ShardRole<'a>> {
+    let mut out = Parities::default();
+    for (&kind, buf) in parity_kinds.iter().zip(parity_bufs.iter_mut()) {
+        out[kind] = ShardRole::Output(buf.as_mut_slice());
+    }
+    out
+}
+
+fn parity_mut_opts<'a>(
+    parity_kinds: &[ParityKind],
+    parity_bufs: &'a mut [Vec<u8>],
+) -> Parities<Option<&'a mut [u8]>> {
+    let mut out = Parities::default();
+    for (&kind, buf) in parity_kinds.iter().zip(parity_bufs.iter_mut()) {
+        out[kind] = Some(buf.as_mut_slice());
+    }
+    out
 }
 
 fn encode_all_dirty(
@@ -61,49 +101,81 @@ fn encode_all_dirty(
     fill: u8,
 ) -> Vec<Vec<u8>> {
     let mut parity: Vec<Vec<u8>> = (0..parity_kinds.len()).map(|_| vec![fill; len]).collect();
-    let data_shards: Vec<DataShard<'_>> = data_slots
+    let mut data_shards: Vec<DataShard<ShardRole<'_>>> = data_slots
         .iter()
         .zip(data.iter())
-        .map(|(&slot, b)| DataShard::new(slot, b.as_slice()))
+        .map(|(&slot, b)| DataShard::new(slot, ShardRole::Input(b.as_slice())))
         .collect();
-    let mut par_shards: Vec<ParityShardMut<'_>> = parity_kinds
-        .iter()
-        .zip(parity.iter_mut())
-        .map(|(&kind, b)| ParityShardMut::new(kind, b.as_mut_slice()))
-        .collect();
-    pc.encode(&data_shards, &mut par_shards).unwrap();
+    let parity_roles = parity_roles_out(parity_kinds, &mut parity);
+    pc.solve(SolveRequest {
+        data: &mut data_shards,
+        parity: parity_roles,
+    })
+    .unwrap();
     parity
 }
 
-fn delta_encode_dirty(
+fn verify_healthy(
     pc: &ParityCode,
+    data_slots: &[DataSlot],
     parity_kinds: &[ParityKind],
-    slot: DataSlot,
-    delta: &[u8],
-    len: usize,
-    fill: u8,
-) -> Vec<Vec<u8>> {
-    let mut pd: Vec<Vec<u8>> = (0..parity_kinds.len()).map(|_| vec![fill; len]).collect();
-    let mut par_shards: Vec<ParityShardMut<'_>> = parity_kinds
+    data: &[Vec<u8>],
+    parity: &[Vec<u8>],
+) -> Result<bool, ParityError> {
+    let dshards: Vec<DataShard<Option<&[u8]>>> = data_slots
         .iter()
-        .zip(pd.iter_mut())
-        .map(|(&kind, b)| ParityShardMut::new(kind, b.as_mut_slice()))
+        .zip(data.iter())
+        .map(|(&slot, b)| DataShard::new(slot, Some(b.as_slice())))
         .collect();
-    pc.encode_delta(slot, delta, &mut par_shards).unwrap();
-    pd
+    let pinputs = parity_inputs(parity_kinds, parity);
+    pc.verify(VerifyRequest {
+        data: &dshards,
+        parity: pinputs,
+    })
 }
 
-fn id_of(k: usize, data_slots: &[DataSlot], parity_kinds: &[ParityKind]) -> ShardId {
-    let n = data_slots.len();
-    if k < n {
-        ShardId::Data(data_slots[k])
-    } else {
-        ShardId::Parity(parity_kinds[k - n])
-    }
+fn update_all_parities(
+    pc: &ParityCode,
+    slot: DataSlot,
+    old: &[u8],
+    new: &[u8],
+    parity_kinds: &[ParityKind],
+    parity: &mut [Vec<u8>],
+) -> Result<(), ParityError> {
+    let old_snapshot = old.to_vec();
+    let p_mut = parity_mut_opts(parity_kinds, parity);
+    let res = pc.update(UpdateRequest {
+        slot,
+        old,
+        new,
+        parity: p_mut,
+    });
+    assert_eq!(old, old_snapshot.as_slice(), "update must never mutate old");
+    res
+}
+
+fn update_single_parity(
+    pc: &ParityCode,
+    slot: DataSlot,
+    kind: ParityKind,
+    old: &[u8],
+    new: &[u8],
+    parity_buf: &mut [u8],
+) -> Result<(), ParityError> {
+    let old_snapshot = old.to_vec();
+    let parity = Parities::default().with(kind, Some(parity_buf));
+    let res = pc.update(UpdateRequest {
+        slot,
+        old,
+        new,
+        parity,
+    });
+    assert_eq!(old, old_snapshot.as_slice(), "update must never mutate old");
+    res
 }
 
 fn verify_all_erasure_subsets(
-    pc: &mut ParityCode,
+    pc: &ParityCode,
     data_slots: &[DataSlot],
     parity_kinds: &[ParityKind],
     data: &[Vec<u8>],
@@ -114,32 +186,60 @@ fn verify_all_erasure_subsets(
     let total = num_data + num_parity;
     let parity = encode_all_dirty(pc, data_slots, parity_kinds, data, len, 0x5A);
 
-    let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
-    shards.extend(data.iter().cloned());
-    shards.extend(parity.iter().cloned());
-
-    // Start at mask = 0 to cover the 0-erasure path explicitly.
     for mask in 0u32..(1u32 << total) {
         if (mask.count_ones() as usize) > num_parity {
             continue;
         }
-        let present: Vec<Shard<'_>> = (0..total)
-            .filter(|&k| (mask & (1u32 << k)) == 0)
-            .map(|k| Shard::new(id_of(k, data_slots, parity_kinds), shards[k].as_slice()))
-            .collect();
-        let mut out_bufs: Vec<(usize, ShardId, Vec<u8>)> = (0..total)
-            .filter(|&k| (mask & (1u32 << k)) != 0)
-            .map(|k| (k, id_of(k, data_slots, parity_kinds), vec![0xAAu8; len]))
-            .collect();
-        {
-            let mut missing: Vec<ShardMut<'_>> = out_bufs
-                .iter_mut()
-                .map(|(_, id, b)| ShardMut::new(*id, b.as_mut_slice()))
-                .collect();
-            pc.reconstruct(&present, &mut missing).unwrap();
+        let mut data_out: Vec<(usize, DataSlot, Vec<u8>)> = Vec::new();
+        for (i, &slot) in data_slots.iter().enumerate() {
+            if (mask & (1u32 << i)) != 0 {
+                data_out.push((i, slot, vec![0xAAu8; len]));
+            }
         }
-        for &(k, id, ref buf) in &out_bufs {
-            assert_eq!(buf, &shards[k], "failed mask={mask:#b}, id={id}");
+        let mut par_out: Vec<(usize, ParityKind, Vec<u8>)> = Vec::new();
+        for (j, &kind) in parity_kinds.iter().enumerate() {
+            if (mask & (1u32 << (num_data + j))) != 0 {
+                par_out.push((j, kind, vec![0xAAu8; len]));
+            }
+        }
+
+        let res = {
+            let mut data_roles: Vec<DataShard<ShardRole<'_>>> = Vec::with_capacity(num_data);
+            let mut out_iter = data_out.iter_mut();
+            for (i, &slot) in data_slots.iter().enumerate() {
+                if (mask & (1u32 << i)) != 0 {
+                    let (_, _, buf) = out_iter.next().unwrap();
+                    data_roles.push(DataShard::new(slot, ShardRole::Output(buf.as_mut_slice())));
+                } else {
+                    data_roles.push(DataShard::new(slot, ShardRole::Input(data[i].as_slice())));
+                }
+            }
+            let mut parity_roles = Parities::default();
+            let mut pout_iter = par_out.iter_mut();
+            for (j, &kind) in parity_kinds.iter().enumerate() {
+                if (mask & (1u32 << (num_data + j))) != 0 {
+                    let (_, _, buf) = pout_iter.next().unwrap();
+                    parity_roles[kind] = ShardRole::Output(buf.as_mut_slice());
+                } else {
+                    parity_roles[kind] = ShardRole::Input(parity[j].as_slice());
+                }
+            }
+            pc.solve(SolveRequest {
+                data: &mut data_roles,
+                parity: parity_roles,
+            })
+        };
+
+        if mask == 0 {
+            assert_eq!(res, Err(ParityError::NoOutputShards));
+            continue;
+        }
+        res.unwrap();
+        for (i, slot, buf) in &data_out {
+            assert_eq!(buf, &data[*i], "failed mask={mask:#b}, slot={slot}");
+        }
+        for (j, kind, buf) in &par_out {
+            assert_eq!(buf, &parity[*j], "failed mask={mask:#b}, kind={kind}");
         }
     }
 }
@@ -198,6 +298,7 @@ fn unraid_and_zfs_raidz3_golden_vectors() {
 
 #[test]
 fn strong_types_and_display() {
+    assert_eq!(DataSlot::ZERO.get(), 0);
     assert_eq!(DataSlot::try_from(0).unwrap().get(), 0);
     assert_eq!(DataSlot::try_from(254).unwrap().get(), 254);
     assert_eq!(
@@ -210,6 +311,10 @@ fn strong_types_and_display() {
     assert_eq!(ParityKind::try_from(0).unwrap(), ParityKind::P);
     assert_eq!(ParityKind::try_from(1).unwrap(), ParityKind::Q);
     assert_eq!(ParityKind::try_from(2).unwrap(), ParityKind::R);
+    assert_eq!(ParityKind::from_u8(0), Some(ParityKind::P));
+    assert_eq!(ParityKind::from_u8(1), Some(ParityKind::Q));
+    assert_eq!(ParityKind::from_u8(2), Some(ParityKind::R));
+    assert_eq!(ParityKind::from_u8(3), None);
     assert_eq!(
         ParityKind::try_from(3).unwrap_err(),
         ParityError::InvalidParitySlot { slot: 3 }
@@ -221,87 +326,81 @@ fn strong_types_and_display() {
     assert_eq!(ParityKind::Q.name(), "Q");
     assert_eq!(ParityKind::R.name(), "R");
     assert_eq!(ParityKind::Q.to_string(), "Q");
-    assert_eq!(ShardId::from(ds(7)).to_string(), "data[7]");
-    assert_eq!(ShardId::from(ParityKind::R).to_string(), "parity[R]");
 }
 
 #[test]
 fn permuted_shard_order_invariance() {
     let slots = [ds(1), ds(9), ds(42), ds(200)];
     let pkinds = [ParityKind::P, ParityKind::Q, ParityKind::R];
-    let mut pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+    let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
     let len = 513;
     let data = gen_data(4, len, 0x9E_4D);
     let canonical_parity = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0xAA);
 
-    // Permuted encode order (both data and parity_out reversed/shuffled).
-    let perm_data = [
-        DataShard::new(ds(200), &data[3]),
-        DataShard::new(ds(9), &data[1]),
-        DataShard::new(ds(42), &data[2]),
-        DataShard::new(ds(1), &data[0]),
-    ];
+    // Permuted solve (encode) order.
     let mut p_r = vec![0x5Au8; len];
     let mut p_p = vec![0x5Au8; len];
     let mut p_q = vec![0x5Au8; len];
     {
-        let mut perm_out = [
-            ParityShardMut::new(ParityKind::R, &mut p_r),
-            ParityShardMut::new(ParityKind::P, &mut p_p),
-            ParityShardMut::new(ParityKind::Q, &mut p_q),
+        let mut perm_data = [
+            DataShard::new(ds(200), ShardRole::Input(&data[3])),
+            DataShard::new(ds(9), ShardRole::Input(&data[1])),
+            DataShard::new(ds(42), ShardRole::Input(&data[2])),
+            DataShard::new(ds(1), ShardRole::Input(&data[0])),
         ];
-        pc.encode(&perm_data, &mut perm_out).unwrap();
+        pc.solve(SolveRequest {
+            data: &mut perm_data,
+            parity: Parities {
+                p: ShardRole::Output(&mut p_p),
+                q: ShardRole::Output(&mut p_q),
+                r: ShardRole::Output(&mut p_r),
+            },
+        })
+        .unwrap();
     }
     assert_eq!(p_p, canonical_parity[0]);
     assert_eq!(p_q, canonical_parity[1]);
     assert_eq!(p_r, canonical_parity[2]);
 
     // Permuted verify order.
-    let perm_par = [
-        ParityShard::new(ParityKind::Q, &p_q),
-        ParityShard::new(ParityKind::R, &p_r),
-        ParityShard::new(ParityKind::P, &p_p),
+    let perm_verify = [
+        DataShard::new(ds(200), Some(data[3].as_slice())),
+        DataShard::new(ds(9), Some(data[1].as_slice())),
+        DataShard::new(ds(42), Some(data[2].as_slice())),
+        DataShard::new(ds(1), Some(data[0].as_slice())),
     ];
-    assert!(pc.verify(&perm_data, &perm_par).unwrap());
+    assert!(
+        pc.verify(VerifyRequest {
+            data: &perm_verify,
+            parity: Parities {
+                p: Some(&p_p),
+                q: Some(&p_q),
+                r: Some(&p_r),
+            },
+        })
+        .unwrap()
+    );
 
-    // Permuted encode_delta order.
-    let delta = gen_data(1, len, 0xDE17).remove(0);
-    let canonical_delta = delta_encode_dirty(&pc, &pkinds, ds(42), &delta, len, 0xAA);
-    let mut d_q = vec![0x5Au8; len];
-    let mut d_r = vec![0x5Au8; len];
-    let mut d_p = vec![0x5Au8; len];
-    {
-        let mut perm_delta = [
-            ParityShardMut::new(ParityKind::Q, &mut d_q),
-            ParityShardMut::new(ParityKind::R, &mut d_r),
-            ParityShardMut::new(ParityKind::P, &mut d_p),
-        ];
-        pc.encode_delta(ds(42), &delta, &mut perm_delta).unwrap();
-    }
-    assert_eq!(d_p, canonical_delta[0]);
-    assert_eq!(d_q, canonical_delta[1]);
-    assert_eq!(d_r, canonical_delta[2]);
-
-    // Permuted reconstruct (both present and missing_out shuffled; 2 data + 1 parity missing).
-    let present = [
-        Shard::parity(ParityKind::Q, &p_q),
-        Shard::data(ds(42), &data[2]),
-        Shard::parity(ParityKind::P, &p_p),
-        Shard::data(ds(1), &data[0]),
-    ];
+    // Permuted solve (reconstruct 2 data + 1 parity missing).
     let mut out_d200 = vec![0xAAu8; len];
     let mut out_r = vec![0xAAu8; len];
     let mut out_d9 = vec![0xAAu8; len];
     {
-        let mut missing = [
-            ShardMut::data(ds(200), &mut out_d200),
-            ShardMut::parity(ParityKind::R, &mut out_r),
-            ShardMut::data(ds(9), &mut out_d9),
+        let mut data_roles = [
+            DataShard::new(ds(200), ShardRole::Output(&mut out_d200)),
+            DataShard::new(ds(42), ShardRole::Input(&data[2])),
+            DataShard::new(ds(9), ShardRole::Output(&mut out_d9)),
+            DataShard::new(ds(1), ShardRole::Input(&data[0])),
         ];
-        pc.reconstruct(&present, &mut missing).unwrap();
-        assert_eq!(missing[0].bytes.len(), len);
-        assert_eq!(missing[1].bytes.len(), len);
-        assert_eq!(missing[2].bytes.len(), len);
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&p_p),
+                q: ShardRole::Input(&p_q),
+                r: ShardRole::Output(&mut out_r),
+            },
+        })
+        .unwrap();
     }
     assert_eq!(out_d9, data[1]);
     assert_eq!(out_d200, data[3]);
@@ -318,73 +417,589 @@ fn parity_code_roundtrip_across_all_lengths() {
     ];
     let slots = [ds(0), ds(7), ds(63), ds(64), ds(127), ds(128), ds(254)];
     let pkinds = [ParityKind::P, ParityKind::Q, ParityKind::R];
-    let mut pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+    let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
 
     for &len in &lens {
         let data = gen_data(slots.len(), len, 0xD1FF ^ len as u64);
         let parities = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0xAA);
 
-        let delta = gen_data(1, len, 0x999 ^ len as u64).remove(0);
-        let mut x_got = data[0].clone();
-        xor_into(&mut x_got, &delta);
-        let x_exp: Vec<u8> = data[0].iter().zip(&delta).map(|(a, b)| a ^ b).collect();
-        assert_eq!(x_got, x_exp, "xor_into mismatch at len={len}");
-
-        let pd = delta_encode_dirty(&pc, &pkinds, ds(64), &delta, len, 0xAA);
-        let mut applied = parities.clone();
+        let new_s64 = gen_data(1, len, 0x999 ^ len as u64).remove(0);
+        let mut applied_single = parities.clone();
         for (j, &kind) in pkinds.iter().enumerate() {
-            pc.apply_delta(ds(64), kind, &delta, &mut applied[j])
-                .unwrap();
-            let exp: Vec<u8> = parities[j].iter().zip(&pd[j]).map(|(a, b)| a ^ b).collect();
-            assert_eq!(applied[j], exp, "apply_delta mismatch at len={len}");
+            update_single_parity(
+                &pc,
+                ds(64),
+                kind,
+                &data[3],
+                &new_s64,
+                &mut applied_single[j],
+            )
+            .unwrap();
         }
+        let mut applied_all = parities.clone();
+        update_all_parities(&pc, ds(64), &data[3], &new_s64, &pkinds, &mut applied_all).unwrap();
 
-        let dshards: Vec<DataShard<'_>> = slots
-            .iter()
-            .zip(&data)
-            .map(|(&s, b)| DataShard::new(s, b))
-            .collect();
-        let pshards: Vec<ParityShard<'_>> = pkinds
-            .iter()
-            .zip(&parities)
-            .map(|(&k, b)| ParityShard::new(k, b))
-            .collect();
-        assert!(pc.verify(&dshards, &pshards).unwrap());
+        let mut updated_data = data.clone();
+        updated_data[3] = new_s64;
+        let expected_parity = encode_all_dirty(&pc, &slots, &pkinds, &updated_data, len, 0x5A);
+        assert_eq!(applied_single, expected_parity, "single update len={len}");
+        assert_eq!(applied_all, expected_parity, "batch update len={len}");
+
+        assert!(verify_healthy(&pc, &slots, &pkinds, &data, &parities).unwrap());
 
         let mut bad = parities.clone();
         bad[2][len - 1] ^= 0x01;
-        let bad_shards: Vec<ParityShard<'_>> = pkinds
-            .iter()
-            .zip(&bad)
-            .map(|(&k, b)| ParityShard::new(k, b))
-            .collect();
-        assert!(!pc.verify(&dshards, &bad_shards).unwrap());
+        assert!(!verify_healthy(&pc, &slots, &pkinds, &data, &bad).unwrap());
 
-        // Erase 3 data disks {0, 64, 254} and reconstruct into dirty buffers.
-        let present: Vec<Shard<'_>> = [1usize, 2, 4, 5]
-            .into_iter()
-            .map(|i| Shard::data(slots[i], &data[i]))
-            .chain(
-                pkinds
-                    .iter()
-                    .zip(&parities)
-                    .map(|(&k, b)| Shard::parity(k, b)),
-            )
-            .collect();
-        let mut rec = vec![vec![0xAAu8; len]; 3];
-        let erased = [ds(0), ds(64), ds(254)];
+        // Erase 3 data disks {0, 64, 254} and solve into dirty buffers.
+        let mut r0 = vec![0xAAu8; len];
+        let mut r64 = vec![0x5Au8; len];
+        let mut r254 = vec![0xCCu8; len];
         {
-            let mut m: Vec<ShardMut<'_>> = erased
-                .iter()
-                .zip(&mut rec)
-                .map(|(&s, b)| ShardMut::data(s, b))
-                .collect();
-            pc.reconstruct(&present, &mut m).unwrap();
+            let mut data_roles = [
+                DataShard::new(slots[0], ShardRole::Output(&mut r0)),
+                DataShard::new(slots[1], ShardRole::Input(&data[1])),
+                DataShard::new(slots[2], ShardRole::Input(&data[2])),
+                DataShard::new(slots[3], ShardRole::Output(&mut r64)),
+                DataShard::new(slots[4], ShardRole::Input(&data[4])),
+                DataShard::new(slots[5], ShardRole::Input(&data[5])),
+                DataShard::new(slots[6], ShardRole::Output(&mut r254)),
+            ];
+            pc.solve(SolveRequest {
+                data: &mut data_roles,
+                parity: Parities {
+                    p: ShardRole::Input(&parities[0]),
+                    q: ShardRole::Input(&parities[1]),
+                    r: ShardRole::Input(&parities[2]),
+                },
+            })
+            .unwrap();
         }
-        assert_eq!(rec[0], data[0], "reconstruct d0 len={len}");
-        assert_eq!(rec[1], data[3], "reconstruct d64 len={len}");
-        assert_eq!(rec[2], data[6], "reconstruct d254 len={len}");
+        assert_eq!(r0, data[0], "solve d0 len={len}");
+        assert_eq!(r64, data[3], "solve d64 len={len}");
+        assert_eq!(r254, data[6], "solve d254 len={len}");
     }
+}
+
+// ---- chunk boundary tests -------------------------------------------------
+
+#[test]
+fn chunk_boundary_lengths_solve_verify_update() {
+    let boundary_lens = [511usize, 512, 513, 4095, 4096, 4097];
+    let slots = [ds(0), ds(3), ds(17), ds(64), ds(254)];
+    let pkinds = ParityKind::ALL;
+    let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+
+    for &len in &boundary_lens {
+        let data = gen_data(slots.len(), len, 0xCB00 ^ len as u64);
+        let parities = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0xAA);
+
+        // Healthy verify.
+        assert!(
+            verify_healthy(&pc, &slots, &pkinds, &data, &parities).unwrap(),
+            "healthy verify failed at len={len}"
+        );
+        // Degraded verify (1 missing data with 3 parities).
+        let deg_data: Vec<DataShard<Option<&[u8]>>> = slots
+            .iter()
+            .zip(&data)
+            .enumerate()
+            .map(|(i, (&s, b))| DataShard::new(s, (i != 2).then_some(b.as_slice())))
+            .collect();
+        assert!(
+            pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: parity_inputs(&pkinds, &parities),
+            })
+            .unwrap(),
+            "degraded verify failed at len={len}"
+        );
+
+        // Flip last byte and verify catches it.
+        let mut bad_p = parities.clone();
+        bad_p[2][len - 1] ^= 0x01;
+        assert!(!verify_healthy(&pc, &slots, &pkinds, &data, &bad_p).unwrap());
+        assert!(
+            !pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: parity_inputs(&pkinds, &bad_p),
+            })
+            .unwrap()
+        );
+
+        // Update and compare against full re-encode.
+        let new_s1 = gen_data(1, len, 0xF00D ^ len as u64).remove(0);
+        let mut updated_par = parities.clone();
+        update_all_parities(&pc, slots[1], &data[1], &new_s1, &pkinds, &mut updated_par).unwrap();
+        let mut updated_data = data.clone();
+        updated_data[1] = new_s1;
+        let expected = encode_all_dirty(&pc, &slots, &pkinds, &updated_data, len, 0x5A);
+        assert_eq!(updated_par, expected, "update mismatch at len={len}");
+
+        // Solve 2 data + 1 parity simultaneously into dirty buffers.
+        let mut out_d0 = vec![0xAAu8; len];
+        let mut out_d254 = vec![0x5Au8; len];
+        let mut out_q = vec![0xCCu8; len];
+        {
+            let mut data_roles = [
+                DataShard::new(slots[0], ShardRole::Output(&mut out_d0)),
+                DataShard::new(slots[1], ShardRole::Input(&updated_data[1])),
+                DataShard::new(slots[2], ShardRole::Input(&updated_data[2])),
+                DataShard::new(slots[3], ShardRole::Input(&updated_data[3])),
+                DataShard::new(slots[4], ShardRole::Output(&mut out_d254)),
+            ];
+            pc.solve(SolveRequest {
+                data: &mut data_roles,
+                parity: Parities {
+                    p: ShardRole::Input(&updated_par[0]),
+                    q: ShardRole::Output(&mut out_q),
+                    r: ShardRole::Input(&updated_par[2]),
+                },
+            })
+            .unwrap();
+        }
+        assert_eq!(out_d0, updated_data[0], "solve d0 len={len}");
+        assert_eq!(out_d254, updated_data[4], "solve d254 len={len}");
+        assert_eq!(out_q, updated_par[1], "solve Q len={len}");
+    }
+}
+
+// ---- solve, degraded verify, and update behavioral tests ------------------
+
+#[test]
+fn solve_over_tolerance_returns_insufficient_parity_independent_of_order() {
+    let slots = [ds(0), ds(1), ds(2), ds(3)];
+    let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
+    let len = 64;
+    let p_in = vec![0x11u8; len];
+    let q_in = vec![0x22u8; len];
+    let r_in = vec![0x33u8; len];
+
+    // [Absent, Absent, Absent, Output]
+    let mut out_last = vec![0xAAu8; len];
+    {
+        let mut data = [
+            DataShard::new(ds(0), ShardRole::Absent),
+            DataShard::new(ds(1), ShardRole::Absent),
+            DataShard::new(ds(2), ShardRole::Absent),
+            DataShard::new(ds(3), ShardRole::Output(&mut out_last)),
+        ];
+        assert_eq!(
+            pc.solve(SolveRequest {
+                data: &mut data,
+                parity: Parities {
+                    p: ShardRole::Input(&p_in),
+                    q: ShardRole::Input(&q_in),
+                    r: ShardRole::Input(&r_in),
+                },
+            }),
+            Err(ParityError::InsufficientParity {
+                needed: 4,
+                present: 3,
+            })
+        );
+    }
+
+    // [Output, Absent, Absent, Absent]
+    let mut out_first = vec![0xAAu8; len];
+    {
+        let mut data = [
+            DataShard::new(ds(0), ShardRole::Output(&mut out_first)),
+            DataShard::new(ds(1), ShardRole::Absent),
+            DataShard::new(ds(2), ShardRole::Absent),
+            DataShard::new(ds(3), ShardRole::Absent),
+        ];
+        assert_eq!(
+            pc.solve(SolveRequest {
+                data: &mut data,
+                parity: Parities {
+                    p: ShardRole::Input(&p_in),
+                    q: ShardRole::Input(&q_in),
+                    r: ShardRole::Input(&r_in),
+                },
+            }),
+            Err(ParityError::InsufficientParity {
+                needed: 4,
+                present: 3,
+            })
+        );
+    }
+}
+
+#[test]
+fn solve_hoists_all_ones_parity_row_from_nonzero_position() {
+    // With data slots [85, 170] (since 2^85 = alpha, alpha^2 = 2^170, alpha^3 = 1,
+    // 1 ^ alpha ^ alpha^2 = 0), solving [d0, d1] from [P, Q] while outputting R
+    // yields R = P ^ Q — an all-ones row at output index 2 that triggers row0_xor hoisting.
+    let slots = [ds(85), ds(170)];
+    let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
+    for len in [63usize, 4096, 4113] {
+        let data = gen_data(slots.len(), len, 0x85AA + len as u64);
+        let parity = encode_all_dirty(&pc, &slots, &ParityKind::ALL, &data, len, 0xAA);
+        let mut out0 = vec![0xCCu8; len];
+        let mut out1 = vec![0xCCu8; len];
+        let mut out_r = vec![0xCCu8; len];
+        let mut data_roles = [
+            DataShard::new(slots[0], ShardRole::Output(&mut out0)),
+            DataShard::new(slots[1], ShardRole::Output(&mut out1)),
+        ];
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Output(&mut out_r),
+            },
+        })
+        .unwrap();
+        assert_eq!(out0, data[0], "d0 mismatch len={len}");
+        assert_eq!(out1, data[1], "d1 mismatch len={len}");
+        assert_eq!(out_r, parity[2], "R mismatch len={len}");
+    }
+}
+
+#[test]
+fn solve_no_output_shards_returns_error() {
+    let pc = ParityCode::with_slots(&[ds(0), ds(2), ds(4)], &ParityKind::ALL).unwrap();
+    let len = 64;
+    let data = gen_data(3, len, 0x1111);
+    let parity = encode_all_dirty(
+        &pc,
+        &[ds(0), ds(2), ds(4)],
+        &ParityKind::ALL,
+        &data,
+        len,
+        0xAA,
+    );
+
+    let mut data_roles = [
+        DataShard::new(ds(0), ShardRole::Input(&data[0])),
+        DataShard::new(ds(2), ShardRole::Input(&data[1])),
+        DataShard::new(ds(4), ShardRole::Input(&data[2])),
+    ];
+    let err = pc
+        .solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Input(&parity[2]),
+            },
+        })
+        .unwrap_err();
+    assert_eq!(err, ParityError::NoOutputShards);
+
+    // Even with an absent data shard, zero Output shards is rejected.
+    let mut data_roles_absent = [
+        DataShard::new(ds(0), ShardRole::Absent),
+        DataShard::new(ds(2), ShardRole::Input(&data[1])),
+        DataShard::new(ds(4), ShardRole::Input(&data[2])),
+    ];
+    let err_absent = pc
+        .solve(SolveRequest {
+            data: &mut data_roles_absent,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Absent,
+            },
+        })
+        .unwrap_err();
+    assert_eq!(err_absent, ParityError::NoOutputShards);
+}
+
+#[test]
+fn solve_with_absent_missing_data_shard() {
+    let slots = [ds(0), ds(5), ds(12), ds(200)];
+    let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
+    let len = 513;
+    let data = gen_data(slots.len(), len, 0xAB5E);
+    let parity = encode_all_dirty(&pc, &slots, &ParityKind::ALL, &data, len, 0x5A);
+
+    // 2 missing data shards: ds(5) requested as Output, ds(200) marked Absent.
+    let mut out_d5 = vec![0xAAu8; len];
+    {
+        let mut data_roles = [
+            DataShard::new(ds(0), ShardRole::Input(&data[0])),
+            DataShard::new(ds(5), ShardRole::Output(&mut out_d5)),
+            DataShard::new(ds(12), ShardRole::Input(&data[2])),
+            DataShard::new(ds(200), ShardRole::Absent),
+        ];
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Absent,
+            },
+        })
+        .unwrap();
+    }
+    assert_eq!(out_d5, data[1]);
+}
+
+#[test]
+fn solve_ignores_surplus_corrupted_parity_in_pqr_order() {
+    let slots = [ds(0), ds(4), ds(19), ds(254)];
+    let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
+    let len = 257;
+    let data = gen_data(slots.len(), len, 0x5011);
+    let parity = encode_all_dirty(&pc, &slots, &ParityKind::ALL, &data, len, 0xAA);
+
+    // Corrupt R completely. Since 2 data shards are missing and P, Q, R are all
+    // Input, solve must pick strictly the first 2 in canonical P -> Q -> R order
+    // (P and Q), ignoring the corrupted surplus R.
+    let mut corrupt_r = parity[2].clone();
+    corrupt_r[0] ^= 0xFF;
+    corrupt_r[len / 2] ^= 0xAA;
+    corrupt_r[len - 1] ^= 0x55;
+
+    let mut out_d4 = vec![0xAAu8; len];
+    let mut out_d254 = vec![0x5Au8; len];
+    {
+        let mut data_roles = [
+            DataShard::new(ds(0), ShardRole::Input(&data[0])),
+            DataShard::new(ds(4), ShardRole::Output(&mut out_d4)),
+            DataShard::new(ds(19), ShardRole::Input(&data[2])),
+            DataShard::new(ds(254), ShardRole::Output(&mut out_d254)),
+        ];
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Input(&corrupt_r),
+            },
+        })
+        .unwrap();
+    }
+    assert_eq!(out_d4, data[1]);
+    assert_eq!(out_d254, data[3]);
+}
+
+#[test]
+fn degraded_verify_modes_and_insufficient_parity() {
+    let slots = [ds(0), ds(7), ds(63), ds(254)];
+    let len = 513;
+    let data = gen_data(slots.len(), len, 0xDE6A);
+
+    // 1 missing data with 2 parities (P, Q).
+    {
+        let pkinds = [ParityKind::P, ParityKind::Q];
+        let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+        let parity = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0xAA);
+        let deg_data = [
+            DataShard::new(slots[0], Some(data[0].as_slice())),
+            DataShard::new(slots[1], None),
+            DataShard::new(slots[2], Some(data[2].as_slice())),
+            DataShard::new(slots[3], Some(data[3].as_slice())),
+        ];
+
+        assert!(
+            pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: Parities {
+                    p: Some(&parity[0]),
+                    q: Some(&parity[1]),
+                    r: None,
+                },
+            })
+            .unwrap()
+        );
+
+        // Flip byte in solve parity (P).
+        let mut bad_p = parity[0].clone();
+        bad_p[17] ^= 0x01;
+        assert!(
+            !pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: Parities {
+                    p: Some(&bad_p),
+                    q: Some(&parity[1]),
+                    r: None,
+                },
+            })
+            .unwrap()
+        );
+
+        // Flip byte in check parity (Q).
+        let mut bad_q = parity[1].clone();
+        bad_q[len - 1] ^= 0x80;
+        assert!(
+            !pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: Parities {
+                    p: Some(&parity[0]),
+                    q: Some(&bad_q),
+                    r: None,
+                },
+            })
+            .unwrap()
+        );
+
+        // Insufficient parity: 1 missing data requires 2 parities, only 1 present.
+        assert_eq!(
+            pc.verify(VerifyRequest {
+                data: &deg_data,
+                parity: Parities {
+                    p: Some(&parity[0]),
+                    q: None,
+                    r: None,
+                },
+            })
+            .unwrap_err(),
+            ParityError::InsufficientParity {
+                needed: 2,
+                present: 1
+            }
+        );
+    }
+
+    // 1 missing data and 2 missing data with 3 parities (P, Q, R).
+    {
+        let pkinds = ParityKind::ALL;
+        let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+        let parity = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0x5A);
+
+        // 1 missing data with all 3 parities.
+        let deg1 = [
+            DataShard::new(slots[0], None),
+            DataShard::new(slots[1], Some(data[1].as_slice())),
+            DataShard::new(slots[2], Some(data[2].as_slice())),
+            DataShard::new(slots[3], Some(data[3].as_slice())),
+        ];
+        assert!(
+            pc.verify(VerifyRequest {
+                data: &deg1,
+                parity: parity_inputs(&pkinds, &parity),
+            })
+            .unwrap()
+        );
+        for p_idx in 0..3 {
+            let mut bad = parity.clone();
+            bad[p_idx][255] ^= 0x04;
+            assert!(
+                !pc.verify(VerifyRequest {
+                    data: &deg1,
+                    parity: parity_inputs(&pkinds, &bad),
+                })
+                .unwrap(),
+                "1-missing-data degraded verify missed flip in parity {p_idx}"
+            );
+        }
+
+        // 2 missing data with all 3 parities.
+        let deg2 = [
+            DataShard::new(slots[0], None),
+            DataShard::new(slots[1], Some(data[1].as_slice())),
+            DataShard::new(slots[2], None),
+            DataShard::new(slots[3], Some(data[3].as_slice())),
+        ];
+        assert!(
+            pc.verify(VerifyRequest {
+                data: &deg2,
+                parity: parity_inputs(&pkinds, &parity),
+            })
+            .unwrap()
+        );
+        for p_idx in 0..3 {
+            let mut bad = parity.clone();
+            bad[p_idx][33] ^= 0x20;
+            assert!(
+                !pc.verify(VerifyRequest {
+                    data: &deg2,
+                    parity: parity_inputs(&pkinds, &bad),
+                })
+                .unwrap(),
+                "2-missing-data degraded verify missed flip in parity {p_idx}"
+            );
+        }
+
+        // Insufficient parity: 2 missing data needs 3 parities, only 2 present.
+        assert_eq!(
+            pc.verify(VerifyRequest {
+                data: &deg2,
+                parity: Parities {
+                    p: Some(&parity[0]),
+                    q: Some(&parity[1]),
+                    r: None,
+                },
+            })
+            .unwrap_err(),
+            ParityError::InsufficientParity {
+                needed: 3,
+                present: 2
+            }
+        );
+
+        // Insufficient parity: 3 missing data needs 4 parities, only 3 present.
+        let deg3 = [
+            DataShard::new(slots[0], None),
+            DataShard::new(slots[1], None),
+            DataShard::new(slots[2], None),
+            DataShard::new(slots[3], Some(data[3].as_slice())),
+        ];
+        assert_eq!(
+            pc.verify(VerifyRequest {
+                data: &deg3,
+                parity: parity_inputs(&pkinds, &parity),
+            })
+            .unwrap_err(),
+            ParityError::InsufficientParity {
+                needed: 4,
+                present: 3
+            }
+        );
+    }
+}
+
+#[test]
+fn update_with_zero_parities_is_validated_noop() {
+    let pc = ParityCode::with_slots(&[ds(0), ds(2), ds(4)], &ParityKind::ALL).unwrap();
+    let old = vec![0x11u8; 64];
+    let new = vec![0x22u8; 64];
+    pc.update(UpdateRequest {
+        slot: ds(2),
+        old: &old,
+        new: &new,
+        parity: Parities::default(),
+    })
+    .unwrap();
+
+    // Validation still runs when zero parities are requested.
+    assert_eq!(
+        pc.update(UpdateRequest {
+            slot: ds(1),
+            old: &old,
+            new: &new,
+            parity: Parities::default(),
+        })
+        .unwrap_err(),
+        ParityError::UnknownDataSlot { slot: ds(1) }
+    );
+    assert_eq!(
+        pc.update(UpdateRequest {
+            slot: ds(2),
+            old: &[],
+            new: &[],
+            parity: Parities::default(),
+        })
+        .unwrap_err(),
+        ParityError::EmptyShard
+    );
+    assert_eq!(
+        pc.update(UpdateRequest {
+            slot: ds(2),
+            old: &old,
+            new: &[0x22u8; 32],
+            parity: Parities::default(),
+        })
+        .unwrap_err(),
+        ParityError::MismatchedShardLen {
+            expected: 64,
+            got: 32
+        }
+    );
 }
 
 // ---- exhaustive & subset tests --------------------------------------------
@@ -392,10 +1007,10 @@ fn parity_code_roundtrip_across_all_lengths() {
 #[test]
 fn exhaustive_erasures_sparse_slots_n5_p3() {
     let slots = [ds(0), ds(7), ds(42), ds(128), ds(254)];
-    let mut pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
+    let pc = ParityCode::with_slots(&slots, &ParityKind::ALL).unwrap();
     for &len in &[127usize, 4095] {
         let data = gen_data(slots.len(), len, 0xE5 + len as u64);
-        verify_all_erasure_subsets(&mut pc, &slots, &ParityKind::ALL, &data, len);
+        verify_all_erasure_subsets(&pc, &slots, &ParityKind::ALL, &data, len);
     }
 }
 
@@ -410,8 +1025,8 @@ fn exhaustive_erasures_n1_and_n2_all_seven_parity_subsets() {
         let len = 129usize;
         let data = gen_data(slots.len(), len, 0x1200 ^ slots[0].get() as u64);
         for &(pkinds, canonical_pkinds) in ALL_SEVEN_PARITY_SUBSETS {
-            let mut pc = ParityCode::with_slots(slots, pkinds).unwrap();
-            verify_all_erasure_subsets(&mut pc, slots, canonical_pkinds, &data, len);
+            let pc = ParityCode::with_slots(slots, pkinds).unwrap();
+            verify_all_erasure_subsets(&pc, slots, canonical_pkinds, &data, len);
         }
     }
 }
@@ -453,31 +1068,28 @@ fn all_seven_non_empty_parity_subsets() {
     let data = gen_data(data_slots.len(), len, 0xBEEF);
 
     for &(pkinds, canonical_pkinds) in subsets {
-        let mut pc = ParityCode::with_slots(data_slots, pkinds).unwrap();
-        verify_all_erasure_subsets(&mut pc, data_slots, canonical_pkinds, &data, len);
+        let pc = ParityCode::with_slots(data_slots, pkinds).unwrap();
+        verify_all_erasure_subsets(&pc, data_slots, canonical_pkinds, &data, len);
 
         let parity = encode_all_dirty(&pc, data_slots, canonical_pkinds, &data, len, 0xAA);
-        let ds_vec: Vec<DataShard<'_>> = data_slots
-            .iter()
-            .zip(data.iter())
-            .map(|(&s, v)| DataShard::new(s, v.as_slice()))
-            .collect();
-        let ps_vec: Vec<ParityShard<'_>> = canonical_pkinds
-            .iter()
-            .zip(parity.iter())
-            .map(|(&k, v)| ParityShard::new(k, v.as_slice()))
-            .collect();
-        assert!(pc.verify(&ds_vec, &ps_vec).unwrap());
+        assert!(verify_healthy(&pc, data_slots, canonical_pkinds, &data, &parity).unwrap());
 
-        let delta = gen_data(1, len, 0xCAFE).remove(0);
+        let new_s2 = gen_data(1, len, 0xCAFE).remove(0);
         let target_slot = data_slots[2];
-        let pdeltas = delta_encode_dirty(&pc, canonical_pkinds, target_slot, &delta, len, 0x5A);
-        for (j, &kind) in canonical_pkinds.iter().enumerate() {
-            let mut patched = parity[j].clone();
-            pc.apply_delta(target_slot, kind, &delta, &mut patched)
-                .unwrap();
-            assert_eq!(patched, xor_vec(&parity[j], &pdeltas[j]));
-        }
+        let mut patched = parity.clone();
+        update_all_parities(
+            &pc,
+            target_slot,
+            &data[2],
+            &new_s2,
+            canonical_pkinds,
+            &mut patched,
+        )
+        .unwrap();
+        let mut new_data = data.clone();
+        new_data[2] = new_s2;
+        let full = encode_all_dirty(&pc, data_slots, canonical_pkinds, &new_data, len, 0x5A);
+        assert_eq!(patched, full);
     }
 }
 
@@ -488,68 +1100,62 @@ fn max_data_disks_255_full_operations_and_boundaries() {
     let data = gen_data(MAX_DATA_DISKS, len, 0x255);
 
     // Full P+Q+R operations at N=255.
-    let mut pc = ParityCode::new(MAX_DATA_DISKS, MAX_PARITY).unwrap();
+    let pc = ParityCode::new(MAX_DATA_DISKS, MAX_PARITY).unwrap();
     let parity = encode_all_dirty(&pc, &slots, &ParityKind::ALL, &data, len, 0xAA);
-
-    let dshards: Vec<DataShard<'_>> = slots
-        .iter()
-        .zip(&data)
-        .map(|(&s, b)| DataShard::new(s, b))
-        .collect();
-    let pshards: Vec<ParityShard<'_>> = ParityKind::ALL
-        .iter()
-        .zip(&parity)
-        .map(|(&k, b)| ParityShard::new(k, b))
-        .collect();
-    assert!(pc.verify(&dshards, &pshards).unwrap());
+    assert!(verify_healthy(&pc, &slots, &ParityKind::ALL, &data, &parity).unwrap());
 
     let mut bad_parity = parity.clone();
     bad_parity[1][33] ^= 0x04;
-    let bad_pshards: Vec<ParityShard<'_>> = ParityKind::ALL
-        .iter()
-        .zip(&bad_parity)
-        .map(|(&k, b)| ParityShard::new(k, b))
-        .collect();
-    assert!(!pc.verify(&dshards, &bad_pshards).unwrap());
+    assert!(!verify_healthy(&pc, &slots, &ParityKind::ALL, &data, &bad_parity).unwrap());
 
-    // encode_delta & apply_delta across word-boundary slots.
+    // update across word-boundary slots.
     let delta = gen_data(1, len, 0xBD12).remove(0);
     for &idx in &[0usize, 63, 64, 127, 128, 191, 192, 254] {
         let slot = ds(idx as u8);
-        let pd = delta_encode_dirty(&pc, &ParityKind::ALL, slot, &delta, len, 0x5A);
+        let new_val = xor_vec(&data[idx], &delta);
         let mut updated_data = data.clone();
-        xor_into(&mut updated_data[idx], &delta);
+        updated_data[idx] = new_val.clone();
         let full = encode_all_dirty(&pc, &slots, &ParityKind::ALL, &updated_data, len, 0xAA);
-        for (j, &kind) in ParityKind::ALL.iter().enumerate() {
-            assert_eq!(xor_vec(&parity[j], &pd[j]), full[j]);
-            let mut in_place = parity[j].clone();
-            pc.apply_delta(slot, kind, &delta, &mut in_place).unwrap();
-            assert_eq!(in_place, full[j]);
-        }
+        let mut updated = parity.clone();
+        update_all_parities(
+            &pc,
+            slot,
+            &data[idx],
+            &new_val,
+            &ParityKind::ALL,
+            &mut updated,
+        )
+        .unwrap();
+        assert_eq!(updated, full);
     }
 
     // 3-data erasure {0, 127, 254} with dirty output buffers.
-    let erased_3 = [0usize, 127, 254];
-    let present_3: Vec<Shard<'_>> = (0..MAX_DATA_DISKS)
-        .filter(|i| !erased_3.contains(i))
-        .map(|i| Shard::data(slots[i], data[i].as_slice()))
-        .chain(
-            ParityKind::ALL
-                .iter()
-                .zip(&parity)
-                .map(|(&k, b)| Shard::parity(k, b.as_slice())),
-        )
-        .collect();
     let mut r0 = vec![0xAAu8; len];
     let mut r127 = vec![0x5Au8; len];
     let mut r254 = vec![0xCCu8; len];
     {
-        let mut missing = [
-            ShardMut::data(ds(254), &mut r254),
-            ShardMut::data(ds(0), &mut r0),
-            ShardMut::data(ds(127), &mut r127),
-        ];
-        pc.reconstruct(&present_3, &mut missing).unwrap();
+        let mut data_roles: Vec<DataShard<ShardRole<'_>>> = Vec::with_capacity(MAX_DATA_DISKS);
+        let mut o0 = Some(r0.as_mut_slice());
+        let mut o127 = Some(r127.as_mut_slice());
+        let mut o254 = Some(r254.as_mut_slice());
+        for i in 0..MAX_DATA_DISKS {
+            let role = match i {
+                0 => ShardRole::Output(o0.take().unwrap()),
+                127 => ShardRole::Output(o127.take().unwrap()),
+                254 => ShardRole::Output(o254.take().unwrap()),
+                _ => ShardRole::Input(data[i].as_slice()),
+            };
+            data_roles.push(DataShard::new(slots[i], role));
+        }
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Input(&parity[1]),
+                r: ShardRole::Input(&parity[2]),
+            },
+        })
+        .unwrap();
     }
     assert_eq!(r0, data[0]);
     assert_eq!(r127, data[127]);
@@ -557,24 +1163,36 @@ fn max_data_disks_255_full_operations_and_boundaries() {
 
     // Erase word-boundary pairs {63, 64, 191} and {64, 128, 192}.
     for erased in [[63usize, 64, 191], [64, 128, 192]] {
-        let present: Vec<Shard<'_>> = (0..MAX_DATA_DISKS)
-            .filter(|i| !erased.contains(i))
-            .map(|i| Shard::data(slots[i], data[i].as_slice()))
-            .chain(
-                ParityKind::ALL
-                    .iter()
-                    .zip(&parity)
-                    .map(|(&k, b)| Shard::parity(k, b.as_slice())),
-            )
-            .collect();
         let mut bufs = vec![vec![0xAAu8; len]; 3];
         {
-            let mut missing: Vec<ShardMut<'_>> = erased
-                .iter()
-                .zip(&mut bufs)
-                .map(|(&i, b)| ShardMut::data(slots[i], b))
-                .collect();
-            pc.reconstruct(&present, &mut missing).unwrap();
+            let [b0, b1, b2] = bufs.as_mut_slice() else {
+                unreachable!()
+            };
+            let mut b0 = Some(b0.as_mut_slice());
+            let mut b1 = Some(b1.as_mut_slice());
+            let mut b2 = Some(b2.as_mut_slice());
+            let mut data_roles: Vec<DataShard<ShardRole<'_>>> = Vec::with_capacity(MAX_DATA_DISKS);
+            for i in 0..MAX_DATA_DISKS {
+                let role = if i == erased[0] {
+                    ShardRole::Output(b0.take().unwrap())
+                } else if i == erased[1] {
+                    ShardRole::Output(b1.take().unwrap())
+                } else if i == erased[2] {
+                    ShardRole::Output(b2.take().unwrap())
+                } else {
+                    ShardRole::Input(data[i].as_slice())
+                };
+                data_roles.push(DataShard::new(slots[i], role));
+            }
+            pc.solve(SolveRequest {
+                data: &mut data_roles,
+                parity: Parities {
+                    p: ShardRole::Input(&parity[0]),
+                    q: ShardRole::Input(&parity[1]),
+                    r: ShardRole::Input(&parity[2]),
+                },
+            })
+            .unwrap();
         }
         for (j, &i) in erased.iter().enumerate() {
             assert_eq!(bufs[j], data[i], "word-boundary erasure failed at {i}");
@@ -582,23 +1200,30 @@ fn max_data_disks_255_full_operations_and_boundaries() {
     }
 
     // Erase data[0], data[254], parity[Q] with dirty buffers.
-    let present_mix: Vec<Shard<'_>> = (1..254)
-        .map(|i| Shard::data(slots[i], data[i].as_slice()))
-        .chain([
-            Shard::parity(ParityKind::P, parity[0].as_slice()),
-            Shard::parity(ParityKind::R, parity[2].as_slice()),
-        ])
-        .collect();
     let mut d0 = vec![0xAAu8; len];
     let mut d254 = vec![0x5Au8; len];
     let mut pq = vec![0xCCu8; len];
     {
-        let mut missing = [
-            ShardMut::parity(ParityKind::Q, pq.as_mut_slice()),
-            ShardMut::data(ds(254), d254.as_mut_slice()),
-            ShardMut::data(ds(0), d0.as_mut_slice()),
-        ];
-        pc.reconstruct(&present_mix, &mut missing).unwrap();
+        let mut o0 = Some(d0.as_mut_slice());
+        let mut o254 = Some(d254.as_mut_slice());
+        let mut data_roles: Vec<DataShard<ShardRole<'_>>> = Vec::with_capacity(MAX_DATA_DISKS);
+        for i in 0..MAX_DATA_DISKS {
+            let role = match i {
+                0 => ShardRole::Output(o0.take().unwrap()),
+                254 => ShardRole::Output(o254.take().unwrap()),
+                _ => ShardRole::Input(data[i].as_slice()),
+            };
+            data_roles.push(DataShard::new(slots[i], role));
+        }
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: Parities {
+                p: ShardRole::Input(&parity[0]),
+                q: ShardRole::Output(&mut pq),
+                r: ShardRole::Input(&parity[2]),
+            },
+        })
+        .unwrap();
     }
     assert_eq!(d0, data[0]);
     assert_eq!(d254, data[254]);
@@ -606,37 +1231,36 @@ fn max_data_disks_255_full_operations_and_boundaries() {
 
     // All 7 non-empty parity subsets at N = 255.
     for &(pkinds, canonical_pkinds) in ALL_SEVEN_PARITY_SUBSETS {
-        let mut pc_sub = ParityCode::with_slots(&slots, pkinds).unwrap();
+        let pc_sub = ParityCode::with_slots(&slots, pkinds).unwrap();
         let par = encode_all_dirty(&pc_sub, &slots, canonical_pkinds, &data, len, 0x5A);
-        let p_sub: Vec<ParityShard<'_>> = canonical_pkinds
-            .iter()
-            .zip(&par)
-            .map(|(&k, b)| ParityShard::new(k, b))
-            .collect();
-        assert!(pc_sub.verify(&dshards, &p_sub).unwrap());
+        assert!(verify_healthy(&pc_sub, &slots, canonical_pkinds, &data, &par).unwrap());
 
-        // Erase `canonical_pkinds.len()` data shards including endpoints & boundaries.
         let k = canonical_pkinds.len();
         let erased_idx = [0usize, 127, 254];
         let erased = &erased_idx[..k];
-        let present: Vec<Shard<'_>> = (0..MAX_DATA_DISKS)
-            .filter(|i| !erased.contains(i))
-            .map(|i| Shard::data(slots[i], data[i].as_slice()))
-            .chain(
-                canonical_pkinds
-                    .iter()
-                    .zip(&par)
-                    .map(|(&pk, b)| Shard::parity(pk, b.as_slice())),
-            )
-            .collect();
-        let mut bufs = vec![vec![0xAAu8; len]; k];
+        let mut bufs: Vec<Vec<u8>> = (0..k).map(|_| vec![0xAAu8; len]).collect();
         {
-            let mut missing: Vec<ShardMut<'_>> = erased
-                .iter()
-                .zip(&mut bufs)
-                .map(|(&i, b)| ShardMut::data(slots[i], b))
-                .collect();
-            pc_sub.reconstruct(&present, &mut missing).unwrap();
+            let mut out_opts: Vec<Option<&mut [u8]>> =
+                bufs.iter_mut().map(|b| Some(b.as_mut_slice())).collect();
+            let mut data_roles: Vec<DataShard<ShardRole<'_>>> = Vec::with_capacity(MAX_DATA_DISKS);
+            for i in 0..MAX_DATA_DISKS {
+                let role = if let Some(pos) = erased.iter().position(|&e| e == i) {
+                    ShardRole::Output(out_opts[pos].take().unwrap())
+                } else {
+                    ShardRole::Input(data[i].as_slice())
+                };
+                data_roles.push(DataShard::new(slots[i], role));
+            }
+            let mut parity_roles = Parities::default();
+            for (j, &pk) in canonical_pkinds.iter().enumerate() {
+                parity_roles[pk] = ShardRole::Input(par[j].as_slice());
+            }
+            pc_sub
+                .solve(SolveRequest {
+                    data: &mut data_roles,
+                    parity: parity_roles,
+                })
+                .unwrap();
         }
         for (j, &i) in erased.iter().enumerate() {
             assert_eq!(bufs[j], data[i], "N=255 subset {pkinds:?} failed at {i}");
@@ -650,7 +1274,7 @@ fn max_data_disks_255_full_operations_and_boundaries() {
 fn verify_mutation_sensitivity_single_bit_and_dual_shard_flips() {
     let slots = [ds(0), ds(7), ds(63), ds(64), ds(254)];
     let pkinds = ParityKind::ALL;
-    let mut pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+    let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
     let len = 129usize;
     let data = gen_data(slots.len(), len, 0xB17F);
     let parity = encode_all_dirty(&pc, &slots, &pkinds, &data, len, 0xAA);
@@ -658,19 +1282,7 @@ fn verify_mutation_sensitivity_single_bit_and_dual_shard_flips() {
     let offsets = [0usize, 15, 16, 31, 32, 63, 64, len - 1];
 
     // Sanity: clean verify is true.
-    {
-        let ds_vec: Vec<DataShard<'_>> = slots
-            .iter()
-            .zip(&data)
-            .map(|(&s, b)| DataShard::new(s, b))
-            .collect();
-        let ps_vec: Vec<ParityShard<'_>> = pkinds
-            .iter()
-            .zip(&parity)
-            .map(|(&k, b)| ParityShard::new(k, b))
-            .collect();
-        assert!(pc.verify(&ds_vec, &ps_vec).unwrap());
-    }
+    assert!(verify_healthy(&pc, &slots, &pkinds, &data, &parity).unwrap());
 
     // Flip every single bit in every data shard at key SIMD/tail offsets.
     for d_idx in 0..slots.len() {
@@ -678,18 +1290,8 @@ fn verify_mutation_sensitivity_single_bit_and_dual_shard_flips() {
             for bit in 0..8 {
                 let mut bad_data = data.clone();
                 bad_data[d_idx][off] ^= 1u8 << bit;
-                let ds_vec: Vec<DataShard<'_>> = slots
-                    .iter()
-                    .zip(&bad_data)
-                    .map(|(&s, b)| DataShard::new(s, b))
-                    .collect();
-                let ps_vec: Vec<ParityShard<'_>> = pkinds
-                    .iter()
-                    .zip(&parity)
-                    .map(|(&k, b)| ParityShard::new(k, b))
-                    .collect();
                 assert!(
-                    !pc.verify(&ds_vec, &ps_vec).unwrap(),
+                    !verify_healthy(&pc, &slots, &pkinds, &bad_data, &parity).unwrap(),
                     "missed flip data[{d_idx}] off={off} bit={bit}"
                 );
             }
@@ -702,18 +1304,8 @@ fn verify_mutation_sensitivity_single_bit_and_dual_shard_flips() {
             for bit in 0..8 {
                 let mut bad_parity = parity.clone();
                 bad_parity[p_idx][off] ^= 1u8 << bit;
-                let ds_vec: Vec<DataShard<'_>> = slots
-                    .iter()
-                    .zip(&data)
-                    .map(|(&s, b)| DataShard::new(s, b))
-                    .collect();
-                let ps_vec: Vec<ParityShard<'_>> = pkinds
-                    .iter()
-                    .zip(&bad_parity)
-                    .map(|(&k, b)| ParityShard::new(k, b))
-                    .collect();
                 assert!(
-                    !pc.verify(&ds_vec, &ps_vec).unwrap(),
+                    !verify_healthy(&pc, &slots, &pkinds, &data, &bad_parity).unwrap(),
                     "missed flip parity[{p_idx}] off={off} bit={bit}"
                 );
             }
@@ -725,36 +1317,21 @@ fn verify_mutation_sensitivity_single_bit_and_dual_shard_flips() {
     bad_parity[0][33] ^= 0x5A;
     bad_parity[1][33] ^= 0x5A;
     bad_parity[2][33] ^= 0x5A;
-    let ds_vec: Vec<DataShard<'_>> = slots
-        .iter()
-        .zip(&data)
-        .map(|(&s, b)| DataShard::new(s, b))
-        .collect();
-    let ps_vec: Vec<ParityShard<'_>> = pkinds
-        .iter()
-        .zip(&bad_parity)
-        .map(|(&k, b)| ParityShard::new(k, b))
-        .collect();
-    assert!(!pc.verify(&ds_vec, &ps_vec).unwrap());
+    assert!(!verify_healthy(&pc, &slots, &pkinds, &data, &bad_parity).unwrap());
 
     let mut bad_two = parity.clone();
     bad_two[0][17] ^= 0xFF;
     bad_two[1][17] ^= 0xFF;
-    let ps_two: Vec<ParityShard<'_>> = pkinds
-        .iter()
-        .zip(&bad_two)
-        .map(|(&k, b)| ParityShard::new(k, b))
-        .collect();
-    assert!(!pc.verify(&ds_vec, &ps_two).unwrap());
+    assert!(!verify_healthy(&pc, &slots, &pkinds, &data, &bad_two).unwrap());
 }
 
 // ---- multi-step delta sequence --------------------------------------------
 
 #[test]
-fn apply_delta_multi_step_sequence_including_zero_and_self_inverse() {
+fn update_multi_step_sequence_including_zero_and_self_inverse() {
     let slots = [ds(0), ds(5), ds(63), ds(64), ds(128), ds(254)];
     let pkinds = ParityKind::ALL;
-    let mut pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
+    let pc = ParityCode::with_slots(&slots, &pkinds).unwrap();
     let len = 513usize;
 
     let initial_data = gen_data(slots.len(), len, 0xD317A);
@@ -764,7 +1341,7 @@ fn apply_delta_multi_step_sequence_including_zero_and_self_inverse() {
     let mut cur_parity = initial_parity.clone();
     let zero_delta = vec![0u8; len];
     let mut rng = StdRng::seed_from_u64(0x5E01_2026);
-    let mut history: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut history: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec::new();
 
     for step in 0..32usize {
         let idx = if step % 7 == 0 {
@@ -783,36 +1360,22 @@ fn apply_delta_multi_step_sequence_including_zero_and_self_inverse() {
             d
         };
 
-        xor_into(&mut cur_data[idx], &delta);
-        for (j, &kind) in pkinds.iter().enumerate() {
-            pc.apply_delta(slot, kind, &delta, &mut cur_parity[j])
-                .unwrap();
-        }
-        history.push((idx, delta));
+        let old = cur_data[idx].clone();
+        let mut new = old.clone();
+        xor_into(&mut new, &delta);
+        update_all_parities(&pc, slot, &old, &new, &pkinds, &mut cur_parity).unwrap();
+        cur_data[idx] = new.clone();
+        history.push((idx, old, new));
 
         let full = encode_all_dirty(&pc, &slots, &pkinds, &cur_data, len, 0x5A);
         assert_eq!(cur_parity, full, "mismatch after step {step}");
-
-        let ds_vec: Vec<DataShard<'_>> = slots
-            .iter()
-            .zip(&cur_data)
-            .map(|(&s, b)| DataShard::new(s, b))
-            .collect();
-        let ps_vec: Vec<ParityShard<'_>> = pkinds
-            .iter()
-            .zip(&cur_parity)
-            .map(|(&k, b)| ParityShard::new(k, b))
-            .collect();
-        assert!(pc.verify(&ds_vec, &ps_vec).unwrap());
+        assert!(verify_healthy(&pc, &slots, &pkinds, &cur_data, &cur_parity).unwrap());
     }
 
-    // Apply all deltas in reverse order (self-inverse in characteristic 2).
-    for (idx, delta) in history.into_iter().rev() {
-        xor_into(&mut cur_data[idx], &delta);
-        for (j, &kind) in pkinds.iter().enumerate() {
-            pc.apply_delta(slots[idx], kind, &delta, &mut cur_parity[j])
-                .unwrap();
-        }
+    // Apply all updates in reverse order (self-inverse in characteristic 2).
+    for (idx, old, new) in history.into_iter().rev() {
+        update_all_parities(&pc, slots[idx], &new, &old, &pkinds, &mut cur_parity).unwrap();
+        cur_data[idx] = old;
     }
     assert_eq!(cur_data, initial_data);
     assert_eq!(cur_parity, initial_parity);
@@ -842,28 +1405,27 @@ fn xor_encode_is_fold_xor() {
 #[test]
 fn odd_shard_lens_succeed_and_zero_errors() {
     for np in 1..=3 {
-        let mut pc = ParityCode::new(3, np).unwrap();
+        let pc = ParityCode::new(3, np).unwrap();
         let dslots = [ds(0), ds(1), ds(2)];
         let pkinds = &ParityKind::ALL[..np];
         for &len in &[1usize, 7, 4095] {
             let data = gen_data(3, len, len as u64);
-            verify_all_erasure_subsets(&mut pc, &dslots, pkinds, &data, len);
+            verify_all_erasure_subsets(&pc, &dslots, pkinds, &data, len);
         }
 
-        let data_shards = [
-            DataShard::new(ds(0), &[]),
-            DataShard::new(ds(1), &[]),
-            DataShard::new(ds(2), &[]),
-        ];
         let mut pbufs: Vec<Vec<u8>> = (0..np).map(|_| Vec::new()).collect();
-        let mut pshards: Vec<ParityShardMut<'_>> = pkinds
-            .iter()
-            .zip(pbufs.iter_mut())
-            .map(|(&k, b)| ParityShardMut::new(k, b.as_mut_slice()))
-            .collect();
+        let mut data_roles = [
+            DataShard::new(ds(0), ShardRole::Input(&[])),
+            DataShard::new(ds(1), ShardRole::Input(&[])),
+            DataShard::new(ds(2), ShardRole::Input(&[])),
+        ];
         assert_eq!(
-            pc.encode(&data_shards, &mut pshards).unwrap_err(),
-            ParityError::InvalidShardLen { len: 0 }
+            pc.solve(SolveRequest {
+                data: &mut data_roles,
+                parity: parity_roles_out(pkinds, &mut pbufs),
+            })
+            .unwrap_err(),
+            ParityError::EmptyShard
         );
     }
 }
@@ -939,7 +1501,7 @@ fn constructor_validation_errors() {
 
 #[test]
 fn runtime_error_paths_all_methods() {
-    let mut pc =
+    let pc =
         ParityCode::with_slots(&[ds(0), ds(2), ds(4)], &[ParityKind::P, ParityKind::Q]).unwrap();
     let a = vec![0u8; 512];
     let b = vec![0u8; 510];
@@ -947,19 +1509,20 @@ fn runtime_error_paths_all_methods() {
     let mut p1 = vec![0u8; 512];
     let mut p1_short = vec![0u8; 510];
 
-    // ---- encode errors ----
+    // ---- solve errors ----
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(2), &b),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(2), ShardRole::Input(&b)),
+                DataShard::new(ds(4), ShardRole::Input(&a)),
             ],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Output(&mut p1),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
         ParityError::MismatchedShardLen {
             expected: 512,
@@ -967,17 +1530,18 @@ fn runtime_error_paths_all_methods() {
         }
     );
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(2), &a),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(2), ShardRole::Input(&a)),
+                DataShard::new(ds(4), ShardRole::Input(&a)),
             ],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1_short),
-            ],
-        )
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Output(&mut p1_short),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
         ParityError::MismatchedShardLen {
             expected: 512,
@@ -985,197 +1549,205 @@ fn runtime_error_paths_all_methods() {
         }
     );
     assert_eq!(
-        pc.encode(
-            &[DataShard::new(ds(0), &a), DataShard::new(ds(2), &a)],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(2), ShardRole::Input(&a)),
             ],
-        )
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Output(&mut p1),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
-        ParityError::IncompleteShardSet
+        ParityError::IncompleteDataSet
     );
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(2), &a),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(1), ShardRole::Input(&a)),
+                DataShard::new(ds(4), ShardRole::Input(&a)),
             ],
-            &mut [ParityShardMut::new(ParityKind::P, &mut p0)],
-        )
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Output(&mut p1),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
-        ParityError::IncompleteShardSet
+        ParityError::UnknownDataSlot { slot: ds(1) }
     );
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(1), &a),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(4), ShardRole::Input(&a)),
             ],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Output(&mut p1),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(1))
+        ParityError::DuplicateDataSlot { slot: ds(0) }
+    );
+    assert_eq!(
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(2), ShardRole::Input(&a)),
+                DataShard::new(ds(4), ShardRole::Input(&a)),
+            ],
+            parity: Parities {
+                p: ShardRole::Output(&mut p0),
+                q: ShardRole::Absent,
+                r: ShardRole::Output(&mut p1),
+            },
+        })
+        .unwrap_err(),
+        ParityError::UnknownParityKind {
+            kind: ParityKind::R
         }
     );
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Input(&a)),
+                DataShard::new(ds(2), ShardRole::Output(&mut p0)),
+                DataShard::new(ds(4), ShardRole::Output(&mut p1)),
             ],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
+            parity: Parities {
+                p: ShardRole::Input(&a),
+                q: ShardRole::Absent,
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Data(ds(0))
+        ParityError::InsufficientParity {
+            needed: 2,
+            present: 1
         }
     );
     assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(2), &a),
-                DataShard::new(ds(4), &a),
+        pc.solve(SolveRequest {
+            data: &mut [
+                DataShard::new(ds(0), ShardRole::Output(&mut p0)),
+                DataShard::new(ds(2), ShardRole::Output(&mut p1)),
+                DataShard::new(ds(4), ShardRole::Absent),
             ],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::R, &mut p1),
-            ],
-        )
+            parity: Parities {
+                p: ShardRole::Input(&a),
+                q: ShardRole::Input(&a),
+                r: ShardRole::Absent,
+            },
+        })
         .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
-        }
-    );
-    assert_eq!(
-        pc.encode(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(2), &a),
-                DataShard::new(ds(4), &a),
-            ],
-            &mut [
-                ParityShardMut::new(ParityKind::Q, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::Q)
+        ParityError::InsufficientParity {
+            needed: 3,
+            present: 2
         }
     );
 
     // ---- verify errors ----
     let good_data = [
-        DataShard::new(ds(0), &a),
-        DataShard::new(ds(2), &a),
-        DataShard::new(ds(4), &a),
+        DataShard::new(ds(0), Some(a.as_slice())),
+        DataShard::new(ds(2), Some(a.as_slice())),
+        DataShard::new(ds(4), Some(a.as_slice())),
     ];
-    let good_par = [
-        ParityShard::new(ParityKind::P, &a),
-        ParityShard::new(ParityKind::Q, &a),
-    ];
+    let good_par = Parities {
+        p: Some(a.as_slice()),
+        q: Some(a.as_slice()),
+        r: None,
+    };
     assert_eq!(
-        pc.verify(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(1), &a),
-                DataShard::new(ds(4), &a),
+        pc.verify(VerifyRequest {
+            data: &[
+                DataShard::new(ds(0), Some(a.as_slice())),
+                DataShard::new(ds(1), Some(a.as_slice())),
+                DataShard::new(ds(4), Some(a.as_slice())),
             ],
-            &good_par,
-        )
+            parity: good_par,
+        })
         .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(1))
+        ParityError::UnknownDataSlot { slot: ds(1) }
+    );
+    assert_eq!(
+        pc.verify(VerifyRequest {
+            data: &good_data,
+            parity: Parities {
+                p: Some(a.as_slice()),
+                q: None,
+                r: Some(a.as_slice()),
+            },
+        })
+        .unwrap_err(),
+        ParityError::UnknownParityKind {
+            kind: ParityKind::R
         }
     );
     assert_eq!(
-        pc.verify(
-            &good_data,
-            &[
-                ParityShard::new(ParityKind::P, &a),
-                ParityShard::new(ParityKind::R, &a),
+        pc.verify(VerifyRequest {
+            data: &[
+                DataShard::new(ds(0), Some(a.as_slice())),
+                DataShard::new(ds(0), Some(a.as_slice())),
+                DataShard::new(ds(4), Some(a.as_slice())),
             ],
-        )
+            parity: good_par,
+        })
         .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
+        ParityError::DuplicateDataSlot { slot: ds(0) }
+    );
+    assert_eq!(
+        pc.verify(VerifyRequest {
+            data: &[
+                DataShard::new(ds(0), Some(a.as_slice())),
+                DataShard::new(ds(2), Some(a.as_slice())),
+            ],
+            parity: good_par,
+        })
+        .unwrap_err(),
+        ParityError::IncompleteDataSet
+    );
+    assert_eq!(
+        pc.verify(VerifyRequest {
+            data: &good_data,
+            parity: Parities::default(),
+        })
+        .unwrap_err(),
+        ParityError::InsufficientParity {
+            needed: 1,
+            present: 0
         }
     );
     assert_eq!(
-        pc.verify(
-            &[
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(0), &a),
-                DataShard::new(ds(4), &a),
+        pc.verify(VerifyRequest {
+            data: &[
+                DataShard::new(ds(0), Some(&[])),
+                DataShard::new(ds(2), Some(&[])),
+                DataShard::new(ds(4), Some(&[])),
             ],
-            &good_par,
-        )
+            parity: Parities {
+                p: Some(&[]),
+                q: Some(&[]),
+                r: None,
+            },
+        })
         .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Data(ds(0))
-        }
+        ParityError::EmptyShard
     );
     assert_eq!(
-        pc.verify(
-            &good_data,
-            &[
-                ParityShard::new(ParityKind::P, &a),
-                ParityShard::new(ParityKind::P, &a),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::P)
-        }
-    );
-    assert_eq!(
-        pc.verify(
-            &[DataShard::new(ds(0), &a), DataShard::new(ds(2), &a)],
-            &good_par,
-        )
-        .unwrap_err(),
-        ParityError::IncompleteShardSet
-    );
-    assert_eq!(
-        pc.verify(&good_data, &[ParityShard::new(ParityKind::P, &a)])
-            .unwrap_err(),
-        ParityError::IncompleteShardSet
-    );
-    assert_eq!(
-        pc.verify(
-            &[
-                DataShard::new(ds(0), &[]),
-                DataShard::new(ds(2), &[]),
-                DataShard::new(ds(4), &[]),
-            ],
-            &[
-                ParityShard::new(ParityKind::P, &[]),
-                ParityShard::new(ParityKind::Q, &[]),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::InvalidShardLen { len: 0 }
-    );
-    assert_eq!(
-        pc.verify(
-            &good_data,
-            &[
-                ParityShard::new(ParityKind::P, &a),
-                ParityShard::new(ParityKind::Q, &b),
-            ],
-        )
+        pc.verify(VerifyRequest {
+            data: &good_data,
+            parity: Parities {
+                p: Some(a.as_slice()),
+                q: Some(b.as_slice()),
+                r: None,
+            },
+        })
         .unwrap_err(),
         ParityError::MismatchedShardLen {
             expected: 512,
@@ -1183,412 +1755,79 @@ fn runtime_error_paths_all_methods() {
         }
     );
 
-    // ---- encode_delta errors ----
+    // ---- update errors ----
     assert_eq!(
-        pc.encode_delta(
-            ds(1),
-            &a,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
+        pc.update(UpdateRequest {
+            slot: ds(1),
+            old: &a,
+            new: &a,
+            parity: Parities {
+                p: Some(&mut p0),
+                q: Some(&mut p1),
+                r: None,
+            },
+        })
         .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(1))
+        ParityError::UnknownDataSlot { slot: ds(1) }
+    );
+    assert_eq!(
+        pc.update(UpdateRequest {
+            slot: ds(0),
+            old: &a,
+            new: &a,
+            parity: Parities {
+                p: Some(&mut p0),
+                q: None,
+                r: Some(&mut p1),
+            },
+        })
+        .unwrap_err(),
+        ParityError::UnknownParityKind {
+            kind: ParityKind::R
         }
     );
     assert_eq!(
-        pc.encode_delta(
-            ds(0),
-            &a,
-            &mut [ParityShardMut::new(ParityKind::P, &mut p0)]
-        )
+        pc.update(UpdateRequest {
+            slot: ds(0),
+            old: &[],
+            new: &[],
+            parity: Parities {
+                p: Some(&mut []),
+                q: None,
+                r: None,
+            },
+        })
         .unwrap_err(),
-        ParityError::IncompleteShardSet
+        ParityError::EmptyShard
     );
     assert_eq!(
-        pc.encode_delta(
-            ds(0),
-            &[],
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
+        pc.update(UpdateRequest {
+            slot: ds(0),
+            old: &b,
+            new: &a,
+            parity: Parities {
+                p: Some(&mut p0),
+                q: None,
+                r: None,
+            },
+        })
         .unwrap_err(),
-        ParityError::InvalidShardLen { len: 0 }
-    );
-    assert_eq!(
-        pc.encode_delta(
-            ds(0),
-            &a,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1_short),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::MismatchedShardLen {
-            expected: 512,
-            got: 510
-        }
-    );
-    assert_eq!(
-        pc.encode_delta(
-            ds(0),
-            &a,
-            &mut [
-                ParityShardMut::new(ParityKind::Q, &mut p0),
-                ParityShardMut::new(ParityKind::Q, &mut p1),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::Q)
-        }
-    );
-    assert_eq!(
-        pc.encode_delta(
-            ds(0),
-            &a,
-            &mut [
-                ParityShardMut::new(ParityKind::P, &mut p0),
-                ParityShardMut::new(ParityKind::R, &mut p1),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
-        }
-    );
-
-    // ---- apply_delta errors ----
-    assert_eq!(
-        pc.apply_delta(ds(1), ParityKind::P, &a, &mut p0)
-            .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(1))
-        }
-    );
-    assert_eq!(
-        pc.apply_delta(ds(0), ParityKind::R, &a, &mut p0)
-            .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
-        }
-    );
-    assert_eq!(
-        pc.apply_delta(ds(0), ParityKind::P, &[], &mut [])
-            .unwrap_err(),
-        ParityError::InvalidShardLen { len: 0 }
-    );
-    assert_eq!(
-        pc.apply_delta(ds(0), ParityKind::P, &b, &mut p0)
-            .unwrap_err(),
         ParityError::MismatchedShardLen {
             expected: 510,
             got: 512
         }
     );
-
-    // ---- reconstruct errors ----
-    let mut out = vec![0u8; 512];
-    let mut out2 = vec![0u8; 512];
-    let mut out3 = vec![0u8; 512];
-    let mut out_short = vec![0u8; 510];
-
-    // Empty present + empty missing_out.
     assert_eq!(
-        pc.reconstruct(&[], &mut []).unwrap_err(),
-        ParityError::IncompleteShardSet
-    );
-    // Duplicate data in present.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::Q, &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Data(ds(0))
-        }
-    );
-    // Duplicate data across present + missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::data(ds(0), &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Data(ds(0))
-        }
-    );
-    // Duplicate data in missing + missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-                Shard::parity(ParityKind::Q, &a),
-            ],
-            &mut [
-                ShardMut::data(ds(0), &mut out),
-                ShardMut::data(ds(0), &mut out2),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Data(ds(0))
-        }
-    );
-    // Duplicate parity in present.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::P)
-        }
-    );
-    // Duplicate parity across present + missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::P, &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::P)
-        }
-    );
-    // Duplicate parity in missing + missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-            ],
-            &mut [
-                ShardMut::parity(ParityKind::Q, &mut out),
-                ShardMut::parity(ParityKind::Q, &mut out2),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::DuplicateShard {
-            id: ShardId::Parity(ParityKind::Q)
-        }
-    );
-    // Unknown data in present / missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(3), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::Q, &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(3))
-        }
-    );
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::data(ds(3), &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Data(ds(3))
-        }
-    );
-    // Unknown parity in present / missing.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::parity(ParityKind::P, &a),
-                Shard::parity(ParityKind::R, &a),
-            ],
-            &mut [ShardMut::data(ds(4), &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
-        }
-    );
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::R, &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::UnknownShard {
-            id: ShardId::Parity(ParityKind::R)
-        }
-    );
-    // IncompleteShardSet.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::data(ds(4), &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::IncompleteShardSet
-    );
-    // TooManyErasures.
-    assert_eq!(
-        pc.reconstruct(
-            &[Shard::data(ds(0), &a), Shard::parity(ParityKind::P, &a)],
-            &mut [
-                ShardMut::data(ds(2), &mut out),
-                ShardMut::data(ds(4), &mut out2),
-                ShardMut::parity(ParityKind::Q, &mut out3),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::TooManyErasures {
-            num_parity: 2,
-            missing: 3
-        }
-    );
-    // InvalidShardLen(0).
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &[]),
-                Shard::data(ds(2), &[]),
-                Shard::data(ds(4), &[]),
-                Shard::parity(ParityKind::P, &[]),
-                Shard::parity(ParityKind::Q, &[]),
-            ],
-            &mut [],
-        )
-        .unwrap_err(),
-        ParityError::InvalidShardLen { len: 0 }
-    );
-    // MismatchedShardLen combos on reconstruct.
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &b),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::Q, &mut out)],
-        )
-        .unwrap_err(),
-        ParityError::MismatchedShardLen {
-            expected: 512,
-            got: 510
-        }
-    );
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-                Shard::parity(ParityKind::P, &a),
-            ],
-            &mut [ShardMut::parity(ParityKind::Q, &mut out_short)],
-        )
-        .unwrap_err(),
-        ParityError::MismatchedShardLen {
-            expected: 512,
-            got: 510
-        }
-    );
-    assert_eq!(
-        pc.reconstruct(
-            &[
-                Shard::data(ds(0), &a),
-                Shard::data(ds(2), &a),
-                Shard::data(ds(4), &a),
-            ],
-            &mut [
-                ShardMut::parity(ParityKind::P, &mut out),
-                ShardMut::parity(ParityKind::Q, &mut out_short),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::MismatchedShardLen {
-            expected: 512,
-            got: 510
-        }
-    );
-    // Infer first_len from missing_out when present is empty (1-data, 2-parity).
-    let mut pc1 = ParityCode::new(1, 2).unwrap();
-    assert_eq!(
-        pc1.reconstruct(
-            &[],
-            &mut [
-                ShardMut::data(ds(0), &mut out),
-                ShardMut::parity(ParityKind::P, &mut out2),
-                ShardMut::parity(ParityKind::Q, &mut out3),
-            ],
-        )
-        .unwrap_err(),
-        ParityError::TooManyErasures {
-            num_parity: 2,
-            missing: 3
-        }
-    );
-    assert_eq!(
-        pc1.reconstruct(
-            &[],
-            &mut [
-                ShardMut::data(ds(0), &mut out),
-                ShardMut::parity(ParityKind::P, &mut out_short),
-                ShardMut::parity(ParityKind::Q, &mut out3),
-            ],
-        )
+        pc.update(UpdateRequest {
+            slot: ds(0),
+            old: &a,
+            new: &a,
+            parity: Parities {
+                p: Some(&mut p0),
+                q: Some(&mut p1_short),
+                r: None,
+            },
+        })
         .unwrap_err(),
         ParityError::MismatchedShardLen {
             expected: 512,
@@ -1618,7 +1857,7 @@ fn pick_sparse_slots(
 
 /// Full roundtrip with arbitrary sparse slots and 1..=3 parity: encode into
 /// dirty buffers, erase any <= P subset of shards (mixing data + parity),
-/// reconstruct into dirty buffers, compare byte-identical.
+/// solve into dirty buffers, compare byte-identical.
 #[test]
 fn prop_roundtrip() {
     let generator = (
@@ -1650,7 +1889,7 @@ fn prop_roundtrip() {
                         ParityKind::ALL[..num_parity].to_vec(),
                     )
                 };
-                let mut pc = if sparse {
+                let pc = if sparse {
                     ParityCode::with_slots(&dslots, &pkinds).unwrap()
                 } else {
                     ParityCode::new(num_data, num_parity).unwrap()
@@ -1658,38 +1897,66 @@ fn prop_roundtrip() {
                 let data = gen_data(num_data, len, data_seed);
                 let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0x5A);
 
-                let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
-                shards.extend(data.iter().cloned());
-                shards.extend(parity.iter().cloned());
-
                 let mut positions: Vec<usize> = (0..total).collect();
                 let mut rng = StdRng::seed_from_u64(erase_seed);
                 positions.shuffle(&mut rng);
                 let erased: std::collections::HashSet<usize> =
                     positions.into_iter().take(erase_count).collect();
 
-                let mut present: Vec<Shard<'_>> = (0..total)
-                    .filter(|k| !erased.contains(k))
-                    .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
+                let mut data_out: Vec<(usize, Vec<u8>)> = (0..num_data)
+                    .filter(|i| erased.contains(i))
+                    .map(|i| (i, vec![0xAAu8; len]))
                     .collect();
-                present.shuffle(&mut rng);
-
-                let mut out_bufs: Vec<(usize, ShardId, Vec<u8>)> = erased
-                    .iter()
-                    .map(|&k| (k, id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
+                let mut par_out: Vec<(usize, Vec<u8>)> = (0..num_parity)
+                    .filter(|j| erased.contains(&(num_data + j)))
+                    .map(|j| (j, vec![0xAAu8; len]))
                     .collect();
-                out_bufs.shuffle(&mut rng);
 
-                {
-                    let mut missing: Vec<ShardMut<'_>> = out_bufs
+                let res = {
+                    let data_out_idxs: Vec<usize> = data_out.iter().map(|(i, _)| *i).collect();
+                    let mut out_d_opts: Vec<Option<&mut [u8]>> = data_out
                         .iter_mut()
-                        .map(|(_, id, b)| ShardMut::new(*id, b.as_mut_slice()))
+                        .map(|(_, b)| Some(b.as_mut_slice()))
                         .collect();
-                    pc.reconstruct(&present, &mut missing).unwrap();
-                }
+                    let mut data_roles: Vec<DataShard<ShardRole<'_>>> = (0..num_data)
+                        .map(|i| {
+                            if let Some(pos) = data_out_idxs.iter().position(|&idx| idx == i) {
+                                DataShard::new(
+                                    dslots[i],
+                                    ShardRole::Output(out_d_opts[pos].take().unwrap()),
+                                )
+                            } else {
+                                DataShard::new(dslots[i], ShardRole::Input(data[i].as_slice()))
+                            }
+                        })
+                        .collect();
+                    data_roles.shuffle(&mut rng);
 
-                for (k, _, buf) in &out_bufs {
-                    assert_eq!(buf, &shards[*k]);
+                    let mut parity_roles: Parities<ShardRole<'_>> = pkinds
+                        .iter()
+                        .zip(parity.iter())
+                        .map(|(&kind, b)| (kind, ShardRole::Input(b.as_slice())))
+                        .collect();
+                    for (j, b) in &mut par_out {
+                        parity_roles[pkinds[*j]] = ShardRole::Output(b.as_mut_slice());
+                    }
+
+                    pc.solve(SolveRequest {
+                        data: &mut data_roles,
+                        parity: parity_roles,
+                    })
+                };
+
+                if erase_count == 0 {
+                    assert_eq!(res, Err(ParityError::NoOutputShards));
+                } else {
+                    res.unwrap();
+                    for (i, buf) in &data_out {
+                        assert_eq!(buf, &data[*i]);
+                    }
+                    for (j, buf) in &par_out {
+                        assert_eq!(buf, &parity[*j]);
+                    }
                 }
             },
         );
@@ -1727,8 +1994,7 @@ fn prop_encode_is_linear() {
         );
 }
 
-/// `old_parity ^ encode_delta(delta)` and `apply_delta`
-/// equal a full re-encode of the new data.
+/// `update` on `old_parity` equals a full re-encode of the new data (and never mutates `old`).
 #[test]
 fn prop_delta_equals_reencode() {
     let generator = (
@@ -1755,26 +2021,26 @@ fn prop_delta_equals_reencode() {
                 let slot = dslots[i];
                 let noise = gen_data(1, len, noise_seed).remove(0);
                 let new_shard = xor_vec(&data[i], &noise);
-                let delta = xor_vec(&data[i], &new_shard);
 
-                let pdelta = delta_encode_dirty(&pc, &pkinds, slot, &delta, len, 0x5A);
+                let mut batch = old_parity.clone();
+                update_all_parities(&pc, slot, &data[i], &new_shard, &pkinds, &mut batch).unwrap();
 
                 let mut new_data = data.clone();
-                new_data[i] = new_shard;
+                new_data[i] = new_shard.clone();
                 let full = encode_all_dirty(&pc, &dslots, &pkinds, &new_data, len, 0xCC);
 
+                assert_eq!(batch, full);
                 for (j, &kind) in pkinds.iter().enumerate() {
-                    assert_eq!(xor_vec(&old_parity[j], &pdelta[j]), full[j].clone());
-                    let mut in_place = old_parity[j].clone();
-                    pc.apply_delta(slot, kind, &delta, &mut in_place).unwrap();
-                    assert_eq!(in_place, full[j].clone());
+                    let mut single = old_parity[j].clone();
+                    update_single_parity(&pc, slot, kind, &data[i], &new_shard, &mut single)
+                        .unwrap();
+                    assert_eq!(single, full[j]);
                 }
             },
         );
 }
 
-/// Two sequential single-shard updates applied via deltas equal a full
-/// re-encode of the final state.
+/// Two sequential single-shard updates equal a full re-encode of the final state.
 #[test]
 fn prop_multi_delta_composition() {
     let generator = (
@@ -1805,28 +2071,20 @@ fn prop_multi_delta_composition() {
 
                 // update a
                 let sa = xor_vec(&data0[a], &gen_data(1, len, n1).remove(0));
-                let da = xor_vec(&data0[a], &sa);
-                let pd_a = delta_encode_dirty(&pc, &pkinds, slot_a, &da, len, 0x5A);
+                let mut parity1 = parity0.clone();
+                update_all_parities(&pc, slot_a, &data0[a], &sa, &pkinds, &mut parity1).unwrap();
                 let mut data1 = data0.clone();
                 data1[a] = sa;
-                let parity1: Vec<Vec<u8>> = (0..num_parity)
-                    .map(|j| xor_vec(&parity0[j], &pd_a[j]))
-                    .collect();
 
                 // update b
                 let sb = xor_vec(&data1[b], &gen_data(1, len, n2).remove(0));
-                let db = xor_vec(&data1[b], &sb);
-                let pd_b = delta_encode_dirty(&pc, &pkinds, slot_b, &db, len, 0xCC);
+                let mut parity2 = parity1.clone();
+                update_all_parities(&pc, slot_b, &data1[b], &sb, &pkinds, &mut parity2).unwrap();
                 let mut data2 = data1.clone();
                 data2[b] = sb;
-                let parity2: Vec<Vec<u8>> = (0..num_parity)
-                    .map(|j| xor_vec(&parity1[j], &pd_b[j]))
-                    .collect();
 
                 let full = encode_all_dirty(&pc, &dslots, &pkinds, &data2, len, 0xAA);
-                for j in 0..num_parity {
-                    assert_eq!(parity2[j].clone(), full[j].clone());
-                }
+                assert_eq!(parity2, full);
             },
         );
 }
@@ -1852,13 +2110,9 @@ fn prop_beyond_tolerance_is_clean_error() {
 
             let dslots: Vec<DataSlot> = (0..num_data).map(|i| ds(i as u8)).collect();
             let pkinds: Vec<ParityKind> = ParityKind::ALL[..num_parity].to_vec();
-            let mut pc = ParityCode::new(num_data, num_parity).unwrap();
+            let pc = ParityCode::new(num_data, num_parity).unwrap();
             let data = gen_data(num_data, len, data_seed);
             let parity = encode_all_dirty(&pc, &dslots, &pkinds, &data, len, 0xAA);
-
-            let mut shards: Vec<Vec<u8>> = Vec::with_capacity(total);
-            shards.extend(data.iter().cloned());
-            shards.extend(parity.iter().cloned());
 
             let mut positions: Vec<usize> = (0..total).collect();
             let mut rng = StdRng::seed_from_u64(erase_seed);
@@ -1866,32 +2120,67 @@ fn prop_beyond_tolerance_is_clean_error() {
             let erased: std::collections::HashSet<usize> =
                 positions.into_iter().take(erase_count).collect();
 
-            let present: Vec<Shard<'_>> = (0..total)
-                .filter(|k| !erased.contains(k))
-                .map(|k| Shard::new(id_of(k, &dslots, &pkinds), shards[k].as_slice()))
+            let missing_data = (0..num_data).filter(|i| erased.contains(i)).count();
+            let present_parity = (0..num_parity)
+                .filter(|j| !erased.contains(&(num_data + j)))
+                .count();
+            assert!(present_parity < missing_data);
+
+            let mut data_out: Vec<(usize, Vec<u8>)> = (0..num_data)
+                .filter(|i| erased.contains(i))
+                .map(|i| (i, vec![0xAAu8; len]))
                 .collect();
-            let mut out_bufs: Vec<(ShardId, Vec<u8>)> = erased
-                .iter()
-                .map(|&k| (id_of(k, &dslots, &pkinds), vec![0xAAu8; len]))
+            let mut par_out: Vec<(usize, Vec<u8>)> = (0..num_parity)
+                .filter(|j| erased.contains(&(num_data + j)))
+                .map(|j| (j, vec![0xAAu8; len]))
                 .collect();
 
-            let mut missing: Vec<ShardMut<'_>> = out_bufs
-                .iter_mut()
-                .map(|(id, b)| ShardMut::new(*id, b.as_mut_slice()))
-                .collect();
-            let err = pc.reconstruct(&present, &mut missing).unwrap_err();
+            let err = {
+                let data_out_idxs: Vec<usize> = data_out.iter().map(|(i, _)| *i).collect();
+                let mut out_d_opts: Vec<Option<&mut [u8]>> = data_out
+                    .iter_mut()
+                    .map(|(_, b)| Some(b.as_mut_slice()))
+                    .collect();
+                let mut data_roles: Vec<DataShard<ShardRole<'_>>> = (0..num_data)
+                    .map(|i| {
+                        if let Some(pos) = data_out_idxs.iter().position(|&idx| idx == i) {
+                            DataShard::new(
+                                dslots[i],
+                                ShardRole::Output(out_d_opts[pos].take().unwrap()),
+                            )
+                        } else {
+                            DataShard::new(dslots[i], ShardRole::Input(data[i].as_slice()))
+                        }
+                    })
+                    .collect();
+                let mut parity_roles: Parities<ShardRole<'_>> = pkinds
+                    .iter()
+                    .zip(parity.iter())
+                    .map(|(&kind, b)| (kind, ShardRole::Input(b.as_slice())))
+                    .collect();
+                for (j, b) in &mut par_out {
+                    parity_roles[pkinds[*j]] = ShardRole::Output(b.as_mut_slice());
+                }
+                pc.solve(SolveRequest {
+                    data: &mut data_roles,
+                    parity: parity_roles,
+                })
+                .unwrap_err()
+            };
+
             assert_eq!(
                 err,
-                ParityError::TooManyErasures {
-                    num_parity,
-                    missing: erase_count,
+                ParityError::InsufficientParity {
+                    needed: missing_data,
+                    present: present_parity,
                 }
             );
             assert!(
-                out_bufs
+                data_out
                     .iter()
+                    .chain(par_out.iter())
                     .all(|(_, buf)| buf.iter().all(|&b| b == 0xAA)),
-                "TooManyErasures must leave output buffers untouched"
+                "InsufficientParity must leave output buffers untouched"
             );
         });
 }
@@ -1916,27 +2205,26 @@ fn run_throughput(num_data: usize, num_parity: usize) {
     let pc = ParityCode::new(num_data, num_parity).unwrap();
     let data = gen_data(num_data, len, 0xABCD);
     let mut parity: Vec<Vec<u8>> = (0..num_parity).map(|_| vec![0u8; len]).collect();
-    let data_shards: Vec<DataShard<'_>> = dslots
-        .iter()
-        .zip(data.iter())
-        .map(|(&s, v)| DataShard::new(s, v.as_slice()))
-        .collect();
 
     let start = Instant::now();
     for _ in 0..iters {
-        let mut par_shards: Vec<ParityShardMut<'_>> = pkinds
+        let mut data_roles: Vec<DataShard<ShardRole<'_>>> = dslots
             .iter()
-            .zip(parity.iter_mut())
-            .map(|(&k, v)| ParityShardMut::new(k, v.as_mut_slice()))
+            .zip(data.iter())
+            .map(|(&s, v)| DataShard::new(s, ShardRole::Input(v.as_slice())))
             .collect();
-        pc.encode(&data_shards, &mut par_shards).unwrap();
+        pc.solve(SolveRequest {
+            data: &mut data_roles,
+            parity: parity_roles_out(pkinds, &mut parity),
+        })
+        .unwrap();
     }
     let elapsed = start.elapsed();
 
     let total_bytes = (num_data * len * iters) as f64;
     let gibs = total_bytes / (1024.0 * 1024.0 * 1024.0) / elapsed.as_secs_f64();
     println!(
-        "encode N={num_data} P={num_parity} len={len}: {gibs:.2} GiB/s over {} MiB ({iters} iters, {:.4}s)",
+        "solve (encode) N={num_data} P={num_parity} len={len}: {gibs:.2} GiB/s over {} MiB ({iters} iters, {:.4}s)",
         (num_data * len * iters) / (1024 * 1024),
         elapsed.as_secs_f64()
     );

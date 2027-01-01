@@ -5,13 +5,16 @@
 //! (criterion's own machinery allocates during timing, so alloc counts must be
 //! taken outside it).
 
+use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use ferraid_core::blockdev::MaybeFilled;
 use ferraid_core::disk_ref::DiskRef;
-use ferraid_core::parity::{DataShard, DataSlot, ParityKind, Shard, ShardMut};
+use ferraid_core::parity::{
+    DataShard, DataSlot, Parities, ShardRole, SolveRequest, UpdateRequest, VerifyRequest,
+};
 
 #[path = "support/mod.rs"]
 mod support;
@@ -31,70 +34,141 @@ fn bench_parity(c: &mut Criterion) {
     for &(nd, np, tag) in GEOMS {
         // encode: full parity from N data shards, 64K shard.
         let (code, data, mut parity) = parity_fixture(nd, np, K64);
-        let data_shards: Vec<DataShard<'_>> = data
+        let mut data_shards: Vec<DataShard<ShardRole<'_>>> = data
             .iter()
             .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
+            .map(|(i, v)| {
+                DataShard::new(
+                    DataSlot::new(i as u8).unwrap(),
+                    ShardRole::Input(v.as_slice()),
+                )
+            })
             .collect();
         g.throughput(Throughput::Bytes((nd * K64) as u64));
         g.bench_function(BenchmarkId::new("encode_64k", tag), |b| {
             b.iter(|| {
-                with_parity_mut(&mut parity, |par| {
-                    code.encode(&data_shards, par).unwrap();
-                });
+                code.solve(SolveRequest {
+                    data: &mut data_shards,
+                    parity: parity_roles_out(&mut parity),
+                })
+                .unwrap();
             });
         });
 
-        // encode_delta at several sizes: the RMW parity primitive. Scaling here
-        // tracks WRITE size (the delta length).
-        let slot0 = DataSlot::new(0).unwrap();
+        // update at several sizes: the RMW parity primitive. Scaling here
+        // tracks WRITE size (the old/new length).
+        let slot1 = DataSlot::new(1).unwrap();
         for &sz in &[K4, K64, K256] {
             let (code, _d, mut pdelta) = parity_fixture(nd, np, sz);
-            let delta = fill_bytes(sz);
+            let old = fill_bytes(sz);
+            let new = fill_bytes(sz)
+                .into_iter()
+                .map(|b| b ^ 0x55)
+                .collect::<Vec<_>>();
             g.throughput(Throughput::Bytes(sz as u64));
             g.bench_function(
-                BenchmarkId::new(format!("encode_delta_{}", human(sz)), tag),
+                BenchmarkId::new(format!("update_{}", human(sz)), tag),
                 |b| {
                     b.iter(|| {
-                        with_parity_mut(&mut pdelta, |par| {
-                            code.encode_delta(slot0, &delta, par).unwrap();
-                        });
+                        code.update(UpdateRequest {
+                            slot: slot1,
+                            old: &old,
+                            new: &new,
+                            parity: parity_opts_mut(&mut pdelta),
+                        })
+                        .unwrap();
                     });
                 },
             );
         }
 
         // reconstruct_64k: single-data erasure recovery from surviving data + parity.
-        let (mut code, data, mut parity) = parity_fixture(nd, np, K64);
-        let data_shards: Vec<DataShard<'_>> = data
-            .iter()
-            .enumerate()
-            .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), v.as_slice()))
-            .collect();
-        with_parity_mut(&mut parity, |par| {
-            code.encode(&data_shards, par).unwrap();
-        });
-        let mut present: Vec<Shard<'_>> = Vec::with_capacity(nd + np - 1);
-        for (i, d) in data.iter().enumerate() {
-            if i != 1 {
-                present.push(Shard::data(DataSlot::new(i as u8).unwrap(), d.as_slice()));
-            }
-        }
-        for (j, p) in parity.iter().enumerate() {
-            present.push(Shard::parity(
-                ParityKind::try_from(j as u8).unwrap(),
-                p.as_slice(),
-            ));
+        let (code, data, mut parity) = parity_fixture(nd, np, K64);
+        {
+            let mut enc_data: Vec<DataShard<ShardRole<'_>>> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    DataShard::new(
+                        DataSlot::new(i as u8).unwrap(),
+                        ShardRole::Input(v.as_slice()),
+                    )
+                })
+                .collect();
+            code.solve(SolveRequest {
+                data: &mut enc_data,
+                parity: parity_roles_out(&mut parity),
+            })
+            .unwrap();
         }
         let mut missing_buf = vec![0u8; K64];
-        let slot1 = DataSlot::new(1).unwrap();
+        let mut rec_data: Vec<DataShard<ShardRole<'_>>> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                DataShard::new(
+                    DataSlot::new(i as u8).unwrap(),
+                    ShardRole::Input(v.as_slice()),
+                )
+            })
+            .collect();
+        rec_data[1].role = ShardRole::Output(missing_buf.as_mut_slice());
+        let p_slice = parity[0].as_slice();
         g.throughput(Throughput::Bytes(K64 as u64));
         g.bench_function(BenchmarkId::new("reconstruct_64k", tag), |b| {
             b.iter(|| {
-                let mut missing = [ShardMut::data(slot1, missing_buf.as_mut_slice())];
-                code.reconstruct(&present, &mut missing).unwrap();
+                code.solve(SolveRequest {
+                    data: &mut rec_data,
+                    parity: Parities {
+                        p: ShardRole::Input(p_slice),
+                        q: ShardRole::Absent,
+                        r: ShardRole::Absent,
+                    },
+                })
+                .unwrap();
             });
         });
+
+        // verify at 4K and 64K: verify all parity shards match data.
+        for &sz in &[K4, K64] {
+            let (code, data, mut parity) = parity_fixture(nd, np, sz);
+            let mut enc_data: Vec<DataShard<ShardRole<'_>>> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    DataShard::new(
+                        DataSlot::new(i as u8).unwrap(),
+                        ShardRole::Input(v.as_slice()),
+                    )
+                })
+                .collect();
+            code.solve(SolveRequest {
+                data: &mut enc_data,
+                parity: parity_roles_out(&mut parity),
+            })
+            .unwrap();
+            let verify_data: Vec<DataShard<Option<&[u8]>>> = data
+                .iter()
+                .enumerate()
+                .map(|(i, v)| DataShard::new(DataSlot::new(i as u8).unwrap(), Some(v.as_slice())))
+                .collect();
+            let verify_parity = parity_opts(&parity);
+            g.throughput(Throughput::Bytes((nd * sz) as u64));
+            g.bench_function(
+                BenchmarkId::new(format!("verify_{}", human(sz)), tag),
+                |b| {
+                    b.iter(|| {
+                        assert!(black_box(
+                            code.verify(VerifyRequest {
+                                data: &verify_data,
+                                parity: verify_parity,
+                            })
+                            .unwrap()
+                        ));
+                    });
+                },
+            );
+        }
     }
     g.finish();
 }

@@ -459,7 +459,7 @@ pub struct ArrayCore<D: BlockDev> {
     parity: Vec<ParityDiskManager<D>>,
     /// IO-aligned parity coverage: `align_up(max data len, io_align)`.
     parity_cover: u64,
-    code: RefCell<ParityCode>,
+    code: ParityCode,
     locks: RangeLockTable,
     /// In-flight single-disk data rebuild state plus retained `N + P` buffers.
     data_rebuild: SweepSlot<DataRebuildState, MemberCodewordBufs>,
@@ -689,7 +689,7 @@ impl<D: BlockDev> ArrayCore<D> {
             data,
             parity,
             parity_cover,
-            code: RefCell::new(code),
+            code,
             locks: RangeLockTable::new(),
             data_rebuild: SweepSlot::new(),
             parity_sync: SweepSlot::new(),
