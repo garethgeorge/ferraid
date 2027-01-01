@@ -11,7 +11,7 @@ use ferraid_control::admin::pool_create::{CreateOptions, format_pool_with_option
 use ferraid_control::control::ipc::{self, HandlerAction, IpcClient, IpcHandler, SocketRole};
 use ferraid_control::control::pool_service::build_status_info;
 use ferraid_core::array::OpKind;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, UnfilledBuf};
 use ferraid_datapath::coordinator::{
     CoordHandle, CoordMsg, CoordinatorBoot, IoReply, PeekHandle, QueueBridge, StartOptions, VdevOp,
     spawn_with_options,
@@ -181,11 +181,15 @@ fn read_vdev(handle: &CoordHandle, vdev: usize, off: u64, len: u32) -> (i32, Opt
         vdev,
         VdevOp::Read {
             off,
-            buf: AlignedBuf::new(len as usize),
+            buf: UnfilledBuf::new(len as usize),
         },
     );
     let bytes = (reply.result >= 0)
-        .then(|| reply.data.map(|b| b.as_slice().to_vec()))
+        .then(|| {
+            reply
+                .data
+                .and_then(|b| b.as_filled().map(|a| a.as_slice().to_vec()))
+        })
         .flatten();
     (reply.result, bytes)
 }

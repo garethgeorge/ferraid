@@ -8,7 +8,7 @@
 //!   checkpoints + missing/corrupt checkpoint fallback to offset 0.
 
 use ferraid_core::array::{ArrayError, ClearPhase, ClearTargetInit, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled};
 use ferraid_core::checkpoints::{
     CLEAR_PHASE_PARITY_TAIL, DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint,
     TaskCheckpoints, TaskKind, compute_resume_plan,
@@ -121,9 +121,9 @@ fn sim_online_clear_live_data_failure_on_p1_preserves_parity_tolerance() {
     {
         let c = core.clone();
         let got = drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(data_lens[0] as usize);
+            let mut buf = MaybeFilled::new_unfilled(data_lens[0] as usize);
             c.read(0, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         });
         assert_eq!(got.as_slice(), shadow[0].as_slice());
     }
@@ -158,9 +158,9 @@ fn sim_online_clear_live_data_failure_on_p1_preserves_parity_tolerance() {
     let got_after = {
         let c = core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(data_lens[0] as usize);
+            let mut buf = MaybeFilled::new_unfilled(data_lens[0] as usize);
             c.read(0, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         })
     };
     assert_eq!(got_after.as_slice(), shadow[0].as_slice());
@@ -284,9 +284,9 @@ fn sim_online_clear_clearing_failed_isolates_fault_and_preserves_p1_and_settle()
     let got_d0 = {
         let c = core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(data_lens[0] as usize);
+            let mut buf = MaybeFilled::new_unfilled(data_lens[0] as usize);
             c.read(0, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         })
     };
     assert_eq!(got_d0.as_slice(), shadow[0].as_slice());
@@ -962,9 +962,9 @@ fn sim_online_clear_grow_over_nonzero_parity_tail_crash_p0_death_and_tail_recons
     let got_d2 = {
         let c = core2.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(large_len as usize);
+            let mut buf = MaybeFilled::new_unfilled(large_len as usize);
             c.read(2, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         })
     };
     assert_eq!(
@@ -1243,9 +1243,9 @@ fn sim_online_clear_shrink_then_grow_over_stale_nonzero_parity_tail() {
     let recon = {
         let c = grown.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(large_len as usize);
+            let mut buf = MaybeFilled::new_unfilled(large_len as usize);
             c.read(1, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         })
     };
     assert_eq!(
@@ -1432,11 +1432,11 @@ fn sim_online_clear_mixed_size_parallel_over_nonzero_parity_tail_garbage() {
     let (got1, got2) = {
         let c = core.clone();
         drive(&mut exe, async move {
-            let mut b1 = AlignedBuf::new(small_len as usize);
-            let mut b2 = AlignedBuf::new(large_len as usize);
+            let mut b1 = MaybeFilled::new_unfilled(small_len as usize);
+            let mut b2 = MaybeFilled::new_unfilled(large_len as usize);
             c.read(1, 0, &mut b1).await.unwrap();
             c.read(2, 0, &mut b2).await.unwrap();
-            (b1, b2)
+            (b1.into_aligned().unwrap(), b2.into_aligned().unwrap())
         })
     };
     assert_eq!(got1.as_slice(), shadow1.as_slice());

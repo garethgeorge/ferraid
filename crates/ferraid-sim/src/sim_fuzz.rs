@@ -15,7 +15,7 @@ use std::task::{Context, Waker};
 
 use arbitrary::Unstructured;
 use ferraid_core::array::DiskHealth;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::config_store::{ConfigMirror, ConfigStoreError, ReplicaId, read_best};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
@@ -602,10 +602,10 @@ pub fn fuzz_array_core_bytes(data: &[u8]) {
                 let len = 512usize;
                 let c = core.clone();
                 let got = drive(&mut ex, async move {
-                    let mut buf = AlignedBuf::new(len);
+                    let mut buf = MaybeFilled::new_unfilled(len);
                     c.read(v, off, &mut buf)
                         .await
-                        .map(|()| buf.as_slice().to_vec())
+                        .map(|filled| filled.as_slice().to_vec())
                 });
                 if absent_data.contains(&v) && absent_data.len() + failed_parity.len() > n_par {
                     assert!(got.is_err(), "beyond-tolerance absent read succeeded");

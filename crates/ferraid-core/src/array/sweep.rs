@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 
-use crate::blockdev::{AlignedBuf, BlockDev};
+use crate::blockdev::{BlockDev, MaybeFilled};
 use crate::disk::HealthyParity;
 use crate::sync::join::{join_opt_array, join2};
 use crate::sync::{AsyncMutex, AsyncMutexGuard};
@@ -368,7 +368,7 @@ impl<S, B> Drop for SweepStepGuard<'_, S, B> {
 /// cancellation, or fatal abort) so background sweeps neither allocate per
 /// chunk nor contend with live guest RMW writes in `ArrayCore::scratch`.
 pub(super) struct MemberCodewordBufs {
-    pub(super) members: Vec<AlignedBuf>,
+    pub(super) members: Vec<MaybeFilled>,
     pub(super) reconstructed: Vec<bool>,
 }
 
@@ -376,7 +376,7 @@ impl MemberCodewordBufs {
     pub(super) fn new(total_members: usize, buf_len: usize) -> Self {
         Self {
             members: (0..total_members)
-                .map(|_| AlignedBuf::new(buf_len))
+                .map(|_| MaybeFilled::new_unfilled(buf_len))
                 .collect(),
             reconstructed: vec![false; total_members],
         }
@@ -384,7 +384,7 @@ impl MemberCodewordBufs {
 
     #[cfg(test)]
     pub(super) fn buf_ptrs(&self) -> Vec<*const u8> {
-        self.members.iter().map(AlignedBuf::as_ptr).collect()
+        self.members.iter().map(|b| b.addr() as *const u8).collect()
     }
 }
 
@@ -396,18 +396,18 @@ impl MemberCodewordBufs {
 /// `verify_step` (`N + P`, with empty `parity_out`) calls and released on
 /// completion or cancellation.
 pub(super) struct ConsistencyBufs {
-    shards: Vec<AlignedBuf>,
-    stored_parity: Vec<AlignedBuf>,
-    parity_out: Vec<AlignedBuf>,
+    shards: Vec<MaybeFilled>,
+    stored_parity: Vec<MaybeFilled>,
+    parity_out: Vec<MaybeFilled>,
 }
 
 impl ConsistencyBufs {
     pub(super) fn new(n: usize, p: usize, buf_len: usize, with_repair_out: bool) -> Self {
         Self {
-            shards: (0..n).map(|_| AlignedBuf::new(buf_len)).collect(),
-            stored_parity: (0..p).map(|_| AlignedBuf::new(buf_len)).collect(),
+            shards: (0..n).map(|_| MaybeFilled::new_unfilled(buf_len)).collect(),
+            stored_parity: (0..p).map(|_| MaybeFilled::new_unfilled(buf_len)).collect(),
             parity_out: if with_repair_out {
-                (0..p).map(|_| AlignedBuf::new(buf_len)).collect()
+                (0..p).map(|_| MaybeFilled::new_unfilled(buf_len)).collect()
             } else {
                 Vec::new()
             },
@@ -420,7 +420,7 @@ impl ConsistencyBufs {
             .iter()
             .chain(self.stored_parity.iter())
             .chain(self.parity_out.iter())
-            .map(AlignedBuf::as_ptr)
+            .map(|b| b.addr() as *const u8)
             .collect()
     }
 }
@@ -497,7 +497,8 @@ impl<D: BlockDev> ArrayCore<D> {
             let mut missing_at_off = 0usize;
             for (i, disk) in self.data.iter().enumerate() {
                 if off >= disk.len() || disk.is_clearing_or_failed() {
-                    bufs.shards[i].zero();
+                    let len = bufs.shards[i].len();
+                    bufs.shards[i].fill_zero(len);
                     data_present[i] = true;
                 } else if !disk.healthy() {
                     missing_at_off += 1;
@@ -622,13 +623,13 @@ impl<D: BlockDev> ArrayCore<D> {
                         raw_span
                     };
                     for s in &mut bufs.shards {
-                        s.set_len(span);
+                        s.reset_unfilled(span);
                     }
                     for sp in &mut bufs.stored_parity {
-                        sp.set_len(span);
+                        sp.reset_unfilled(span);
                     }
                     for po in &mut bufs.parity_out {
-                        po.set_len(span);
+                        po.reset_unfilled(span);
                     }
                     // Serialize against live RMW writes over the same parity bytes
                     // so a check/rewrite never observes or clobbers a concurrent
@@ -663,7 +664,12 @@ impl<D: BlockDev> ArrayCore<D> {
                                 }
                             }
                             let write_results = join_parity_opt(p, |j| {
-                                p_leases[j].map(|l| l.write(off, &bufs.parity_out[j]))
+                                p_leases[j].map(|l| {
+                                    l.write(
+                                        off,
+                                        bufs.parity_out[j].as_filled().expect("encoded parity"),
+                                    )
+                                })
                             })
                             .await;
                             tok.ensure_current()?;
@@ -762,6 +768,7 @@ impl<D: BlockDev> ArrayCore<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blockdev::AlignedBuf;
     use crate::test_support::poll_once;
     use std::task::Poll;
 
@@ -886,7 +893,7 @@ mod tests {
         fn io_align(&self) -> u32 {
             self.inner.io_align()
         }
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut crate::blockdev::UnfilledBuf) -> DevResult<()> {
             Self::wait_gate(Rc::clone(&self.gate_reads)).await;
             self.inner.read_at(off, buf).await
         }

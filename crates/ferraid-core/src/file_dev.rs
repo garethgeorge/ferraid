@@ -12,7 +12,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, UnfilledBuf};
 
 /// Default required IO alignment for [`FileDev`]: 512 bytes (the common
 /// logical block size, and what O_DIRECT demands on 512e/512n backing devices).
@@ -251,10 +251,10 @@ impl BlockDev for FileDev {
         self.io_align
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         self.check_range(off, buf.len() as u64)?;
         self.inner
-            .read_exact_at(buf.as_mut_slice(), self.base + off)
+            .read_exact_at(buf.as_mut_slice_for_io(), self.base + off)
             .map_err(map_io)
     }
 
@@ -340,6 +340,7 @@ fn block_device_size(_file: &File) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blockdev::MaybeFilled;
     use crate::test_support::block_on;
 
     fn buf_of(byte: u8, len: usize) -> AlignedBuf {
@@ -365,7 +366,7 @@ mod tests {
         let dev = FileDev::create_sized(&path, 4096).unwrap();
 
         // Misaligned offset.
-        let mut buf = AlignedBuf::new(512);
+        let mut buf = UnfilledBuf::new(512);
         assert_eq!(
             block_on(dev.read_at(100, &mut buf)),
             Err(DevError::InvalidRange)
@@ -376,7 +377,7 @@ mod tests {
             Err(DevError::InvalidRange)
         );
         // Misaligned length.
-        let mut odd = AlignedBuf::new(512);
+        let mut odd = UnfilledBuf::new(512);
         odd.set_len(500);
         assert_eq!(
             block_on(dev.read_at(0, &mut odd)),
@@ -399,14 +400,20 @@ mod tests {
         block_on(dev.write_at(2048, &src)).unwrap();
         block_on(dev.flush()).unwrap();
 
-        let mut dst = AlignedBuf::new(1024);
-        block_on(dev.read_at(2048, &mut dst)).unwrap();
-        assert!(dst.as_slice().iter().all(|&b| b == 0xAB));
+        let mut dst = MaybeFilled::new_unfilled(1024);
+        block_on(dst.read_from(&dev, 2048)).unwrap();
+        assert!(
+            dst.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0xAB)
+        );
 
         // Untouched region reads back zero.
-        let mut zero = AlignedBuf::new(512);
-        block_on(dev.read_at(0, &mut zero)).unwrap();
-        assert!(zero.as_slice().iter().all(|&b| b == 0));
+        let mut zero = MaybeFilled::new_unfilled(512);
+        block_on(zero.read_from(&dev, 0)).unwrap();
+        assert!(zero.as_filled().unwrap().as_slice().iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -421,9 +428,15 @@ mod tests {
         // Reopen read-only and confirm the bytes survived.
         let dev = FileDev::open(&path, false).unwrap();
         assert_eq!(dev.len_bytes(), 4096);
-        let mut dst = AlignedBuf::new(512);
-        block_on(dev.read_at(0, &mut dst)).unwrap();
-        assert!(dst.as_slice().iter().all(|&b| b == 0x5A));
+        let mut dst = MaybeFilled::new_unfilled(512);
+        block_on(dst.read_from(&dev, 0)).unwrap();
+        assert!(
+            dst.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0x5A)
+        );
     }
 
     #[test]
@@ -443,9 +456,15 @@ mod tests {
         let dev = FileDev::create_sized(&path, 4096).unwrap();
         let dev2 = dev.clone();
         block_on(dev.write_at(0, &buf_of(0x11, 512))).unwrap();
-        let mut dst = AlignedBuf::new(512);
-        block_on(dev2.read_at(0, &mut dst)).unwrap();
-        assert!(dst.as_slice().iter().all(|&b| b == 0x11));
+        let mut dst = MaybeFilled::new_unfilled(512);
+        block_on(dst.read_from(&dev2, 0)).unwrap();
+        assert!(
+            dst.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0x11)
+        );
     }
 
     #[test]
@@ -633,14 +652,15 @@ mod tests {
         block_on(s2.write_at(0, &buf_of(0xA5, 4096))).unwrap();
         block_on(s2.flush()).unwrap();
 
-        let mut full = AlignedBuf::new(16 * 1024);
-        block_on(dev.read_at(0, &mut full)).unwrap();
+        let mut full = MaybeFilled::new_unfilled(16 * 1024);
+        block_on(full.read_from(&dev, 0)).unwrap();
+        let full = full.as_filled().unwrap();
         assert!(full.as_slice()[..8192].iter().all(|&b| b == 0));
         assert!(full.as_slice()[8192..12288].iter().all(|&b| b == 0xA5));
         assert!(full.as_slice()[12288..].iter().all(|&b| b == 0));
 
         // Out-of-bounds on slice fails.
-        let mut one = AlignedBuf::new(512);
+        let mut one = UnfilledBuf::new(512);
         assert_eq!(
             block_on(s2.read_at(4096, &mut one)),
             Err(DevError::InvalidRange)
@@ -673,10 +693,13 @@ mod tests {
         assert_eq!(dev.io_align(), 4096);
 
         // 512-byte unaligned offset/len rejected for read/write/slice.
-        let mut buf512 = AlignedBuf::new(512);
-        let mut buf4k = AlignedBuf::new(4096);
+        let mut buf512 = UnfilledBuf::new(512);
+        let mut buf4k_un = UnfilledBuf::new(4096);
+        let mut buf4k = MaybeFilled::new_unfilled(4096);
+        let wbuf512 = AlignedBuf::new(512);
+        let wbuf4k = AlignedBuf::new(4096);
         assert_eq!(
-            block_on(dev.read_at(512, &mut buf4k)),
+            block_on(dev.read_at(512, &mut buf4k_un)),
             Err(DevError::InvalidRange)
         );
         assert_eq!(
@@ -684,11 +707,11 @@ mod tests {
             Err(DevError::InvalidRange)
         );
         assert_eq!(
-            block_on(dev.write_at(512, &buf4k)),
+            block_on(dev.write_at(512, &wbuf4k)),
             Err(DevError::InvalidRange)
         );
         assert_eq!(
-            block_on(dev.write_at(0, &buf512)),
+            block_on(dev.write_at(0, &wbuf512)),
             Err(DevError::InvalidRange)
         );
         assert!(matches!(dev.slice(512, 4096), Err(DevError::InvalidRange)));
@@ -699,15 +722,22 @@ mod tests {
         assert_eq!(s.io_align(), 4096);
         assert!(matches!(s.slice(512, 4096), Err(DevError::InvalidRange)));
         assert_eq!(
-            block_on(s.read_at(512, &mut buf4k)),
+            block_on(s.read_at(512, &mut buf4k_un)),
             Err(DevError::InvalidRange)
         );
 
         let src = buf_of(0x7E, 4096);
         block_on(s.write_at(4096, &src)).unwrap();
         block_on(s.flush()).unwrap();
-        block_on(dev.read_at(8192, &mut buf4k)).unwrap();
-        assert!(buf4k.as_slice().iter().all(|&b| b == 0x7E));
+        block_on(buf4k.read_from(&dev, 8192)).unwrap();
+        assert!(
+            buf4k
+                .as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0x7E)
+        );
     }
 
     #[test]
@@ -725,7 +755,7 @@ mod tests {
 
         let dev4k = FileDev::from_file_with_align(file.try_clone().unwrap(), 4096).unwrap();
         assert_eq!(dev4k.len_bytes(), 4096);
-        let mut buf4k = AlignedBuf::new(4096);
+        let mut buf4k = UnfilledBuf::new(4096);
         assert_eq!(
             block_on(dev4k.read_at(4096, &mut buf4k)),
             Err(DevError::InvalidRange)
@@ -743,10 +773,10 @@ mod tests {
 
         let dev = FileDev::create_sized(&path, 4096).unwrap();
         assert_eq!(dev.len_bytes(), 4096);
-        let mut buf = AlignedBuf::new(4096);
-        block_on(dev.read_at(0, &mut buf)).unwrap();
+        let mut buf = MaybeFilled::new_unfilled(4096);
+        block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_slice().iter().all(|&b| b == 0),
+            buf.as_filled().unwrap().as_slice().iter().all(|&b| b == 0),
             "create_sized must truncate and zero pre-existing content"
         );
 

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevResult};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevResult, UnfilledBuf};
 use ferraid_proto::telemetry::{
     ClassLatencyHists, DevIoClassHist, DiskOsSnapshot, IoClass, LatencyHist,
 };
@@ -324,7 +324,7 @@ impl BlockDev for MeteredUringDev {
         self.inner.io_align()
     }
 
-    fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> impl Future<Output = DevResult<()>> {
+    fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> impl Future<Output = DevResult<()>> {
         self.timed(
             AtomicIoClassHist::record_read_us,
             self.inner.read_at(off, buf),
@@ -371,15 +371,16 @@ mod tests {
         let snap = drive_to_completion(&exe, &reactor, async move {
             let mut buf = AlignedBuf::new(4096);
             buf.as_mut_slice().fill(0x5A);
+            let mut rbuf = UnfilledBuf::new(4096);
 
             data_dev.write_at(0, &buf).await.unwrap();
-            data_dev.read_at(0, &mut buf).await.unwrap();
+            data_dev.read_at(0, &mut rbuf).await.unwrap();
             parity_dev.write_at(4096, &buf).await.unwrap();
             intent_dev.flush().await.unwrap();
-            config_dev.read_at(8192, &mut buf).await.unwrap();
+            config_dev.read_at(8192, &mut rbuf).await.unwrap();
 
             // Out-of-range read must record an error timestamp as well as latency.
-            assert!(data_dev.read_at(65536, &mut buf).await.is_err());
+            assert!(data_dev.read_at(65536, &mut rbuf).await.is_err());
 
             data_dev.telemetry().snapshot(Instant::now())
         })
@@ -415,9 +416,9 @@ mod tests {
             wbuf.as_mut_slice().fill(0x5B);
             slice.write_at(4096, &wbuf).await.unwrap();
 
-            let mut rbuf = AlignedBuf::new(4096);
-            base.read_at(12288, &mut rbuf).await.unwrap();
-            assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+            let mut rbuf = ferraid_core::blockdev::MaybeFilled::new_unfilled(4096);
+            rbuf.read_from(&base, 12288).await.unwrap();
+            assert_eq!(rbuf.as_filled().unwrap().as_slice(), wbuf.as_slice());
 
             parent.telemetry().snapshot(Instant::now())
         })

@@ -4539,7 +4539,7 @@ fn add_parity_commits_syncing_with_blank_p2_checks_cover_and_removes_zero_resync
 #[test]
 fn shrink_then_grow_clearing_cleans_stale_nonzero_parity_tail() {
     use ferraid_core::array::OpKind;
-    use ferraid_core::blockdev::AlignedBuf;
+    use ferraid_core::blockdev::{AlignedBuf, MaybeFilled, UnfilledBuf};
     use ferraid_datapath::coordinator::{
         CoordHandle, CoordMsg, QueueBridge, StartOptions, VdevOp, spawn_with_options,
     };
@@ -4549,7 +4549,7 @@ fn shrink_then_grow_clearing_cleans_stale_nonzero_parity_tail() {
     use std::time::{Duration, Instant};
 
     let io_roundtrip =
-        |handle: &CoordHandle, vdev: usize, op: VdevOp| -> (i32, Option<AlignedBuf>) {
+        |handle: &CoordHandle, vdev: usize, op: VdevOp| -> (i32, Option<MaybeFilled>) {
             let bridge = QueueBridge::new().unwrap();
             handle.send(CoordMsg::Io {
                 vdev,
@@ -4583,10 +4583,10 @@ fn shrink_then_grow_clearing_cleans_stale_nonzero_parity_tail() {
         assert_eq!(rc, bytes.len() as i32);
     };
     let read_bytes = |handle: &CoordHandle, vdev: usize, off: u64, len: usize| -> Vec<u8> {
-        let buf = AlignedBuf::new(len);
+        let buf = UnfilledBuf::new(len);
         let (rc, data) = io_roundtrip(handle, vdev, VdevOp::Read { off, buf });
         assert_eq!(rc, len as i32);
-        data.unwrap().as_slice().to_vec()
+        data.unwrap().as_filled().unwrap().as_slice().to_vec()
     };
     let flush_vdev = |handle: &CoordHandle, vdev: usize| {
         let (rc, _) = io_roundtrip(handle, vdev, VdevOp::Flush);

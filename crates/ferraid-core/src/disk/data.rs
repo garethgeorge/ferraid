@@ -28,8 +28,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::array::DiskHealth;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::managed::{run_metered_pinned_io, update_metrics};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled};
+use crate::disk::managed::{run_metered_pinned_io, run_metered_pinned_read, update_metrics};
 use crate::disk::metrics::{DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
 use crate::parity::DataSlot;
@@ -195,32 +195,66 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> DataLease<'_, D, REQUIRE_HEALTHY>
 }
 
 impl<D: BlockDev> HealthyData<'_, D> {
-    pub(crate) async fn read(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.dev_if_valid() else {
-            return Err(DevError::Dead);
-        };
-        self.disk.read_pinned(self.install_gen, dev, off, buf).await
+    pub(crate) fn read_with<M>(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.disk
+            .read_pinned_inner(self.install_gen, self.dev_if_valid(), off, buf, meta, true)
+    }
+
+    pub(crate) fn read(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.read_with(off, buf, ())
     }
 
     /// Read from this healthy data disk while recording all error metrics,
     /// WITHOUT auto-failing the disk on fatal errors so the caller can attempt
     /// parity-backed sector self-healing before failing the slot.
-    pub(crate) async fn read_no_fail(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    pub(crate) fn read_no_fail_with<M>(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.disk
+            .read_pinned_inner(self.install_gen, self.dev_if_valid(), off, buf, meta, false)
+    }
+
+    pub(crate) fn read_no_fail(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.read_no_fail_with(off, buf, ())
+    }
+
+    pub(crate) async fn read_zero_extended_with<M>(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
+    ) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
+            buf.reset_unfilled(buf.len());
             return Err(DevError::Dead);
         };
         self.disk
-            .read_pinned_no_fail(self.install_gen, dev, off, buf)
+            .read_zero_extended_pinned(self.install_gen, dev, off, buf, meta)
             .await
     }
 
-    pub(crate) async fn read_zero_extended(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.dev_if_valid() else {
-            return Err(DevError::Dead);
-        };
-        self.disk
-            .read_zero_extended_pinned(self.install_gen, dev, off, buf)
-            .await
+    pub(crate) fn read_zero_extended(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.read_zero_extended_with(off, buf, ())
     }
 }
 
@@ -717,76 +751,73 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     // ---- private pinned I/O primitives ------------------------------------
 
-    fn read_pinned_inner(
+    fn read_pinned_inner<M>(
         &self,
         install_gen: u64,
-        dev: Rc<D>,
+        dev: Option<Rc<D>>,
         off: u64,
-        buf: &mut AlignedBuf,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
         fail_on_fatal: bool,
     ) -> impl std::future::Future<Output = DevResult<()>> {
-        let len = buf.len() as u64;
-        run_metered_pinned_io(
+        run_metered_pinned_read(
             &self.metrics,
-            IoOpKind::Read,
             off,
-            len,
             dev,
             install_gen,
             &self.install_gen,
+            buf,
+            meta,
             move |e| {
                 if fail_on_fatal {
                     self.mark_failed(e);
                 }
             },
-            async move |d| d.read_at(off, buf).await,
         )
     }
 
-    fn read_pinned(
+    fn read_pinned<M>(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
-        buf: &mut AlignedBuf,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
     ) -> impl std::future::Future<Output = DevResult<()>> {
-        self.read_pinned_inner(install_gen, dev, off, buf, true)
+        self.read_pinned_inner(install_gen, Some(dev), off, buf, meta, true)
     }
 
-    fn read_pinned_no_fail(
+    async fn read_zero_extended_pinned<M>(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
-        buf: &mut AlignedBuf,
-    ) -> impl std::future::Future<Output = DevResult<()>> {
-        self.read_pinned_inner(install_gen, dev, off, buf, false)
-    }
-
-    async fn read_zero_extended_pinned(
-        &self,
-        install_gen: u64,
-        dev: Rc<D>,
-        off: u64,
-        buf: &mut AlignedBuf,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
     ) -> DevResult<()> {
         let want = buf.len();
         let avail = self.len.get().saturating_sub(off).min(want as u64) as usize;
         if avail == want {
-            return self.read_pinned(install_gen, dev, off, buf).await;
+            return self.read_pinned(install_gen, dev, off, buf, meta).await;
         }
-        if avail > 0 {
-            debug_assert!(
-                avail.is_multiple_of(self.io_align.get() as usize),
-                "zero-extended read tail {avail} must align to member io_align {}",
-                self.io_align.get()
-            );
-            buf.set_len(avail);
-            let res = self.read_pinned(install_gen, dev, off, buf).await;
-            buf.set_len(want);
-            res?;
+        buf.reset_unfilled(want);
+        if avail == 0 {
+            buf.fill_zero_with(want, meta);
+            return Ok(());
         }
-        buf.as_mut_slice()[avail..].fill(0);
+        debug_assert!(
+            avail.is_multiple_of(self.io_align.get() as usize),
+            "zero-extended read tail {avail} must align to member io_align {}",
+            self.io_align.get()
+        );
+        buf.reset_unfilled(avail);
+        if let Err(e) = self.read_pinned(install_gen, dev, off, buf, meta).await {
+            buf.reset_unfilled(want);
+            return Err(e);
+        }
+        buf.as_filled_mut()
+            .expect("read_pinned returned Ok so buf is filled")
+            .resize_zeroed(want);
         Ok(())
     }
 
@@ -869,9 +900,10 @@ mod tests {
         let lease = disk.as_healthy().expect("healthy lease");
 
         // Out-of-bounds read triggers `DevError::InvalidRange`.
-        let mut buf = AlignedBuf::new(4096);
+        let mut buf = MaybeFilled::new_unfilled(4096);
         let err = block_on(lease.read(16384, &mut buf)).unwrap_err();
         assert_eq!(err, DevError::InvalidRange);
+        assert!(!buf.is_filled());
 
         assert_eq!(disk.health(), DiskHealth::Healthy);
         let m = disk.metrics();
@@ -942,9 +974,10 @@ mod tests {
         let (nf_dev, nf_tok, nf_inner) = make_token_dev();
         let mgr3 = DataDiskManager::with_slot(DiskRef::Data(3), slot0(), nf_dev);
         nf_inner.fail_read.set(Some(eio));
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let nf_lease = mgr3.as_healthy().expect("healthy lease");
         assert_eq!(block_on(nf_lease.read_no_fail(4096, &mut rbuf)), Err(eio));
+        assert!(!rbuf.is_filled());
         assert_eq!(mgr3.health(), DiskHealth::Healthy);
         assert!(mgr3.has_dev());
         assert_eq!(Rc::strong_count(&nf_tok), 2);
@@ -1041,7 +1074,7 @@ mod tests {
         let mgr = DataDiskManager::with_slot(DiskRef::Data(0), slot0(), dev_a);
         let lease_a = mgr.as_healthy().expect("healthy lease for A");
 
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let wbuf = AlignedBuf::new(4096);
         let mut r_fut = Box::pin(lease_a.read(0, &mut rbuf));
         let mut w_fut = Box::pin(lease_a.write(0, &wbuf));
@@ -1094,7 +1127,7 @@ mod tests {
         let h_lease = mgr.as_healthy().expect("healthy lease");
         let w_lease = mgr.as_writable().expect("writable lease");
 
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let wbuf = AlignedBuf::new(4096);
 
         // 1. After fail(), all lease I/O returns DevError::Dead without device metrics changes.
@@ -1176,5 +1209,50 @@ mod tests {
             block_on(mgr.write_clearing(0, &AlignedBuf::new(4096))),
             Err(DevError::Dead)
         );
+    }
+
+    #[test]
+    fn read_zero_extended_error_on_short_disk_leaves_buffer_unfilled() {
+        let dev = MemDev::with_align(4096, 4096);
+        let mgr = DataDiskManager::with_slot(DiskRef::Data(0), slot0(), dev.clone());
+        let lease = mgr.as_healthy().expect("healthy lease");
+
+        // Pre-populate buffer with non-zero bytes so a stale tail would show if exposed.
+        let mut buf = MaybeFilled::new_unfilled(8192);
+        buf.fill_from_slice(&[0xEE; 8192]);
+        assert!(buf.is_filled());
+
+        let eio = DevError::Io {
+            errno: 5,
+            transient: true,
+        };
+        dev.fail_read.set(Some(eio));
+        let err = block_on(lease.read_zero_extended(0, &mut buf)).unwrap_err();
+        assert_eq!(err, eio);
+        assert_eq!(buf.len(), 8192);
+        assert!(!buf.is_filled());
+        assert!(buf.as_filled().is_none());
+
+        // Succeeding past-EOF read zero-fills the entire buffer.
+        dev.fail_read.set(None);
+        block_on(lease.read_zero_extended(4096, &mut buf)).unwrap();
+        assert!(
+            buf.as_filled()
+                .expect("past-EOF fill")
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        // Succeeding short-disk read copies `[0..4096)` and zeroes `[4096..8192)`.
+        let mut head = AlignedBuf::new(4096);
+        head.as_mut_slice().fill(0x5A);
+        block_on(dev.write_at(0, &head)).unwrap();
+        let mut tagged = MaybeFilled::new_unfilled(8192);
+        block_on(lease.read_zero_extended_with(0, &mut tagged, 42u32)).unwrap();
+        let (filled, &meta) = tagged.filled_meta().expect("short-disk read filled");
+        assert_eq!(meta, 42);
+        assert!(filled.as_slice()[..4096].iter().all(|&b| b == 0x5A));
+        assert!(filled.as_slice()[4096..].iter().all(|&b| b == 0));
     }
 }

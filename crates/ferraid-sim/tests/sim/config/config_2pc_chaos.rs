@@ -23,7 +23,7 @@
 //! 5. Partial-failure edge cases (first disk fail, `InDoubt` flush fail, host
 //!    fail, all fail `Aborted`, and mixed transient+fatal priority).
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::config_store::{
     AssembleReport, ConfigMirror, ConfigStoreError, ConfigUpdateOutcome, FailedReplica, ReplicaId,
     canonical_meta_hash, read_best, read_best_with_slot, write_slot,
@@ -1035,10 +1035,11 @@ fn corrupt_host_replica_ignored_and_repaired_from_member_disks() {
     drive(&mut ex, {
         let h = host.clone();
         async move {
-            let mut raw = AlignedBuf::new(PAGE_SIZE);
-            h.read_at((live_slot as u64) * CONFIG_SLOT_BYTES, &mut raw)
+            let mut raw = MaybeFilled::new_unfilled(PAGE_SIZE);
+            raw.read_from(&h, (live_slot as u64) * CONFIG_SLOT_BYTES)
                 .await
                 .unwrap();
+            let mut raw = raw.into_aligned().unwrap();
             raw.as_mut_slice()[64] ^= 0xFF;
             h.write_at((live_slot as u64) * CONFIG_SLOT_BYTES, &raw)
                 .await

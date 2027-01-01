@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
+use ferraid_core::blockdev::MaybeFilled;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::parity::{DataShard, DataSlot, ParityKind, Shard, ShardMut};
 
@@ -162,7 +163,7 @@ fn bench_array_read(c: &mut Criterion) {
         // Healthy passthrough reads.
         let array = build_array(nd, np, DISK_LEN);
         for &sz in &[K4, K64] {
-            let mut buf = buf_of(0, sz);
+            let mut buf = MaybeFilled::new_unfilled(sz);
             g.throughput(Throughput::Bytes(sz as u64));
             g.bench_function(
                 BenchmarkId::new(format!("read_{}_healthy", human(sz)), tag),
@@ -177,7 +178,7 @@ fn bench_array_read(c: &mut Criterion) {
         // Degraded read: fail data disk 1, read vdev 1 through reconstruction.
         let array = build_array(nd, np, DISK_LEN);
         array.fail_disk(DiskRef::Data(1));
-        let mut buf = buf_of(0, K64);
+        let mut buf = MaybeFilled::new_unfilled(K64);
         g.throughput(Throughput::Bytes(K64 as u64));
         g.bench_function(BenchmarkId::new("read_64k_degraded", tag), |b| {
             b.iter(|| {

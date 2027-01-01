@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_sim::testkit::{self, RigParams, SimRig};
 use ferraid_sim::{RunOutcome, SimExecutor, sim_test_seed, substream};
 use rand::Rng;
@@ -140,11 +140,11 @@ fn run_workload(master: u64, data_lens: Vec<u64>, n_parity: u32) -> Vec<u8> {
                 let mut off = 0u64;
                 while off < vlen {
                     let chunk = CHUNK.min(vlen - off) as usize;
-                    let mut buf = AlignedBuf::new(chunk);
-                    core.read(v, off, &mut buf).await.expect("verified read");
+                    let mut buf = MaybeFilled::new_unfilled(chunk);
+                    let filled = core.read(v, off, &mut buf).await.expect("verified read");
                     let shadow = shadows[v].borrow();
                     assert_eq!(
-                        buf.as_slice(),
+                        filled.as_slice(),
                         &shadow[off as usize..off as usize + chunk],
                         "read-back mismatch vdev {v} at {off}"
                     );

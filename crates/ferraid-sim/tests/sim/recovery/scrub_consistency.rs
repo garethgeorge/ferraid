@@ -16,7 +16,7 @@
 //! blocksum store: without content hashes those verdicts no longer exist.
 
 use ferraid_core::array::{ArrayCore, ArrayError};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::layout::SWEEP_CHUNK_BYTES;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
@@ -140,10 +140,10 @@ fn scrub_repairs_parity_corruption() {
                 let mut off = 0u64;
                 while off < vlen {
                     let chunk = STEP.min(vlen - off) as usize;
-                    let mut buf = AlignedBuf::new(chunk);
-                    core.read(v, off, &mut buf).await.expect("read");
+                    let mut buf = MaybeFilled::new_unfilled(chunk);
+                    let filled = core.read(v, off, &mut buf).await.expect("read");
                     assert_eq!(
-                        buf.as_slice(),
+                        filled.as_slice(),
                         &shadow[v][off as usize..off as usize + chunk],
                         "content mismatch vdev {v} off {off}"
                     );

@@ -18,7 +18,7 @@ use crate::disk::data::HealthyData;
 use crate::parity::{MAX_DATA_DISKS, MAX_PARITY};
 use crate::sync::join::{join2, opt_future};
 
-use super::reconstruct::{BufSlot, ParityMask, ParityReadState};
+use super::reconstruct::{ParityMask, ParityReadState};
 use super::{ArrayCore, ArrayError, join_parity_mut, join_parity_opt};
 
 /// RAII guard stamping `regions` on every exit path from a write (dropped
@@ -259,8 +259,8 @@ impl<D: BlockDev> ArrayCore<D> {
         // delta = old ⊕ new over the written range, computed IN PLACE:
         // nothing reads old_data past this point, so it becomes the delta
         // (one allocation and one full copy saved on every write).
-        crate::parity::xor_into(old_data.as_mut_slice(), data.as_slice());
-        let delta = old_data;
+        let old = old_data.as_filled_mut().expect("data read succeeded");
+        crate::parity::xor_into(old.as_mut_slice(), data.as_slice());
 
         // Fold the per-parity deltas directly into each leased writable
         // parity's old parity buffer in place (`buf` becomes the new parity).
@@ -270,9 +270,17 @@ impl<D: BlockDev> ArrayCore<D> {
             let code = self.code.borrow();
             let d_slot = disk.slot();
             for (p_lease, buf) in active_parity.iter_mut().flatten() {
-                code.apply_delta(d_slot, p_lease.kind(), delta.as_slice(), buf.as_mut_slice())?;
+                code.apply_delta(
+                    d_slot,
+                    p_lease.kind(),
+                    old.as_slice(),
+                    buf.as_filled_mut()
+                        .expect("parity read succeeded")
+                        .as_mut_slice(),
+                )?;
             }
         }
+        let delta = old_data;
         // Stamp regions BEFORE issuing `data_lease.write` and again on every
         // exit path (via `_stamp_guard`, which drops BEFORE `_guard` releases
         // the stripe lock and strictly before `_write_gate`): guarantees
@@ -311,7 +319,7 @@ impl<D: BlockDev> ArrayCore<D> {
             [const { None }; MAX_PARITY];
         for (j, slot) in active_parity.iter().enumerate() {
             if let Some((p_lease, buf)) = slot {
-                targets[j] = Some((*p_lease, buf.as_buf()));
+                targets[j] = Some((*p_lease, buf.as_filled().expect("parity filled")));
             }
         }
         let batch = self.write_parities_concurrently(off, targets).await;
@@ -360,6 +368,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // the held stripe lock, and pin `regions` in `parity_unsettled` so
         // `clear_idle` preserves dirty bits across crashes if rollback itself
         // hits a fault.
+        let orig = orig_data.as_filled_mut().expect("orig_data filled");
         {
             let code = self.code.borrow();
             let d_slot = disk.slot();
@@ -370,20 +379,16 @@ impl<D: BlockDev> ArrayCore<D> {
                     let _ = code.apply_delta(
                         d_slot,
                         p_lease.kind(),
-                        orig_data.as_slice(),
-                        buf.as_mut_slice(),
+                        orig.as_slice(),
+                        buf.as_filled_mut().expect("parity filled").as_mut_slice(),
                     );
                 }
             }
         }
-        crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
+        crate::parity::xor_into(orig.as_mut_slice(), data.as_slice());
 
         let (data_rb_res, parity_rb_res) = join2(
-            opt_future(
-                data_lease
-                    .is_valid()
-                    .then(|| data_lease.write(off, &orig_data)),
-            ),
+            opt_future(data_lease.is_valid().then(|| data_lease.write(off, orig))),
             join_parity_opt(self.parity.len(), |k| {
                 if !wrote[k] {
                     return None;
@@ -391,7 +396,9 @@ impl<D: BlockDev> ArrayCore<D> {
                 active_parity[k]
                     .as_ref()
                     .filter(|(p_lease, _)| p_lease.is_valid())
-                    .map(|(p_lease, buf)| p_lease.write(off, buf))
+                    .map(|(p_lease, buf)| {
+                        p_lease.write(off, buf.as_filled().expect("parity filled"))
+                    })
             }),
         )
         .await;
@@ -437,7 +444,7 @@ impl<D: BlockDev> ArrayCore<D> {
             }
             writable_leases[k]
                 .filter(|p_lease| p_lease.is_valid())
-                .map(|p_lease| p_lease.write(off, &parity_bufs[k]))
+                .map(|p_lease| p_lease.write(off, parity_bufs[k].as_filled().expect("encoded")))
         })
         .await;
         for (k, res) in parity_rb_res.into_iter().enumerate() {
@@ -529,7 +536,7 @@ impl<D: BlockDev> ArrayCore<D> {
         for (j, pm) in self.parity.iter().enumerate() {
             if let Some(p_lease) = pm.as_writable() {
                 writable_leases[j] = Some(p_lease);
-                targets[j] = Some((p_lease, member_bufs[n + j].as_buf()));
+                targets[j] = Some((p_lease, member_bufs[n + j].as_filled().expect("encoded")));
             }
         }
         let batch = self.write_parities_concurrently(off, targets).await;
@@ -561,11 +568,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         let Some(u_lease) = self.parity[u].as_healthy() else {
                             continue;
                         };
-                        if u_lease
-                            .read(off, member_bufs[n + u].as_buf_mut())
-                            .await
-                            .is_ok()
-                        {
+                        if u_lease.read(off, member_bufs[n + u].as_mut()).await.is_ok() {
                             let mut dp = [true; MAX_DATA_DISKS];
                             dp[vdev] = false;
                             let mut ps = [ParityReadState::Unread; MAX_PARITY];

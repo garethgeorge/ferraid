@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentError;
 use rand::Rng;
@@ -420,11 +420,12 @@ fn crash_workload(
             async move {
                 let mut out = Vec::new();
                 for l in lanes2.iter() {
-                    let mut buf = AlignedBuf::new(l.payload.len());
-                    core.read(l.vdev, l.off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                    let filled = core
+                        .read(l.vdev, l.off, &mut buf)
                         .await
                         .map_err(|e| format!("post-recovery read: {e}"))?;
-                    out.push(buf.as_slice().to_vec());
+                    out.push(filled.as_slice().to_vec());
                 }
                 Ok::<_, String>(out)
             },

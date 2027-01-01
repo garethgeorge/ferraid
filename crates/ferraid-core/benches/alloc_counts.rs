@@ -14,6 +14,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use ferraid_core::blockdev::MaybeFilled;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::parity::{DataShard, DataSlot, ParityKind, Shard, ShardMut};
 
@@ -217,7 +218,7 @@ fn main() {
     for &(nd, np, tag) in GEOMS {
         let array = build_array(nd, np, DISK_LEN);
         for &sz in &[K4, K64] {
-            let mut buf = buf_of(0, sz);
+            let mut buf = MaybeFilled::new_unfilled(sz);
             rows.push(bench(
                 format!("array_read/read_{}k_healthy/{tag}", sz / 1024),
                 n,
@@ -230,7 +231,7 @@ fn main() {
 
         let array = build_array(nd, np, DISK_LEN);
         array.fail_disk(DiskRef::Data(1));
-        let mut buf = buf_of(0, K64);
+        let mut buf = MaybeFilled::new_unfilled(K64);
         rows.push(bench(
             format!("array_read/read_64k_degraded/{tag}"),
             n,

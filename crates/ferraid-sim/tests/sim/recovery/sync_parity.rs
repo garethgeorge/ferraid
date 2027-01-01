@@ -4,7 +4,7 @@
 //! crash/resume fencing, and absent `Syncing` parity R/W degraded fencing.
 
 use ferraid_core::array::DiskHealth;
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::checkpoints::{
     DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
     compute_resume_plan,
@@ -123,9 +123,9 @@ fn sim_sync_parity_p_stays_healthy_and_recovers_failed_data_without_reading_sync
     for &(off, len) in &[(0u64, REGION as usize), (2 * REGION, CHUNK as usize)] {
         let c = core.clone();
         let got = drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(len);
+            let mut buf = MaybeFilled::new_unfilled(len);
             c.read(0, off, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         });
         assert_eq!(
             got.as_slice(),
@@ -503,9 +503,9 @@ fn sim_sync_parity_fatal_failure_of_one_allows_sibling_completion() {
     let got = {
         let c = core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(d0_len);
+            let mut buf = MaybeFilled::new_unfilled(d0_len);
             c.read(0, 0, &mut buf).await.unwrap();
-            buf
+            buf.into_aligned().unwrap()
         })
     };
     assert_eq!(got.as_slice(), expected_d0.as_slice());

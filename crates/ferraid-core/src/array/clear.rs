@@ -519,7 +519,7 @@ impl<D: BlockDev> ArrayCore<D> {
             let off = st.parity_tail_cursor;
             let span = self.clamp_step_span(target_tail_end - off, *remaining);
             let end = off + span as u64;
-            bufs.zeros.set_len(span);
+            bufs.zeros.resize_zeroed(span);
             let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
 
             let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
@@ -596,7 +596,7 @@ impl<D: BlockDev> ArrayCore<D> {
             (payload_targets, span)
         };
 
-        bufs.zeros.set_len(wave_span);
+        bufs.zeros.resize_zeroed(wave_span);
         let mut first_transient: Option<DevError> = None;
 
         for batch in wave_targets.chunks(DATA_IO_BATCH) {
@@ -898,7 +898,7 @@ mod tests {
 
         // read / write / flush targeting Clearing (1) or ClearingFailed (2) are
         // rejected immediately with ArrayError::InvalidRequest.
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = crate::blockdev::MaybeFilled::new_unfilled(4096);
         let wbuf = AlignedBuf::new(4096);
         for vdev in [1usize, 2usize] {
             assert!(matches!(

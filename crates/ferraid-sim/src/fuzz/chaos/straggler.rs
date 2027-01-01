@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentError;
 use rand::Rng;
@@ -164,11 +164,12 @@ fn verify_and_adopt_legal(
                     let mut off = 0u64;
                     while off < vlen {
                         let chunk = step_unit.min(vlen - off) as usize;
-                        let mut buf = AlignedBuf::new(chunk);
-                        core.read(v, off, &mut buf)
+                        let mut buf = MaybeFilled::new_unfilled(chunk);
+                        let filled = core
+                            .read(v, off, &mut buf)
                             .await
                             .map_err(|e| format!("{what_owned} read vdev {v} off {off}: {e}"))?;
-                        img.extend_from_slice(buf.as_slice());
+                        img.extend_from_slice(filled.as_slice());
                         off += chunk as u64;
                     }
                     out.push((v, img));
@@ -494,12 +495,13 @@ pub(super) fn chaos_straggler_markov_scenario(
             for gi in 0..vsteps.min(4) {
                 let off = gi * step_unit;
                 let len = step_unit.min(vlen - off) as usize;
-                let mut buf = AlignedBuf::new(len);
+                let mut buf = MaybeFilled::new_unfilled(len);
                 let mut succeeded = false;
                 for _ in 0..24 {
                     match core.read(d_victim, off, &mut buf).await {
-                        Ok(()) => {
-                            if buf.as_slice() != &victim_shadow[off as usize..off as usize + len] {
+                        Ok(filled) => {
+                            if filled.as_slice() != &victim_shadow[off as usize..off as usize + len]
+                            {
                                 *rerr.borrow_mut() = Some(format!(
                                     "straggler-markov degraded read vdev {d_victim} off {off} \
                                      diverged from frozen shadow"

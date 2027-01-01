@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use anyhow::{Context as _, Result};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, UnfilledBuf};
 use io_uring::{IoUring, opcode, types};
 
 use crate::disk::device::{AccessMode, AnyExclusiveBacking, open_exclusive_backing_any};
@@ -729,7 +729,7 @@ impl BlockDev for UringDev {
         self.io_align
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         self.check(off, buf.len())?;
         let (fd, ptr, len) = (self.fd(), buf.as_mut_ptr(), buf.len() as u32);
         let res = self
@@ -777,6 +777,7 @@ impl BlockDev for UringDev {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferraid_core::blockdev::MaybeFilled;
     use std::os::fd::{FromRawFd, OwnedFd};
 
     fn drive<T: 'static>(reactor: &UringReactor, fut: impl Future<Output = T> + 'static) -> T {
@@ -899,17 +900,22 @@ mod tests {
             dev_io.write_at(4096, &wbuf).await.unwrap();
             dev_io.flush().await.unwrap();
 
-            let mut rbuf1 = AlignedBuf::new(4096);
-            let mut rbuf2 = AlignedBuf::new(4096);
-            let (r1, r2) = smol::future::zip(
-                dev_io.read_at(4096, &mut rbuf1),
-                dev_io.read_at(0, &mut rbuf2),
-            )
-            .await;
+            let mut rbuf1 = MaybeFilled::new_unfilled(4096);
+            let mut rbuf2 = MaybeFilled::new_unfilled(4096);
+            let (r1, r2) =
+                smol::future::zip(rbuf1.read_from(&dev_io, 4096), rbuf2.read_from(&dev_io, 0))
+                    .await;
             r1.unwrap();
             r2.unwrap();
-            assert_eq!(rbuf1.as_slice(), wbuf.as_slice());
-            assert!(rbuf2.as_slice().iter().all(|&b| b == 0));
+            assert_eq!(rbuf1.as_filled().unwrap().as_slice(), wbuf.as_slice());
+            assert!(
+                rbuf2
+                    .as_filled()
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
         });
     }
 
@@ -1011,17 +1017,17 @@ mod tests {
             inner.flush().await.unwrap();
 
             // Write goes to physical offset 4096 + 8192 = 12288 on the backing file.
-            let mut rbuf = AlignedBuf::new(4096);
-            dev.read_at(12288, &mut rbuf).await.unwrap();
-            assert_eq!(rbuf.as_slice(), wbuf.as_slice());
+            let mut rbuf = MaybeFilled::new_unfilled(4096);
+            rbuf.read_from(&dev, 12288).await.unwrap();
+            assert_eq!(rbuf.as_filled().unwrap().as_slice(), wbuf.as_slice());
 
             // Neighboring pages remain zero.
-            dev.read_at(8192, &mut rbuf).await.unwrap();
-            assert!(rbuf.as_slice().iter().all(|&b| b == 0));
+            rbuf.read_from(&dev, 8192).await.unwrap();
+            assert!(rbuf.as_filled().unwrap().as_slice().iter().all(|&b| b == 0));
 
             // Out-of-bounds read on inner slice fails without corrupting parent.
             assert_eq!(
-                inner.read_at(4096, &mut rbuf).await,
+                rbuf.read_from(&inner, 4096).await,
                 Err(DevError::InvalidRange)
             );
 
@@ -1029,8 +1035,8 @@ mod tests {
             let mut wbuf2 = AlignedBuf::new(4096);
             wbuf2.as_mut_slice().fill(0x3C);
             outer.write_at(8192, &wbuf2).await.unwrap();
-            inner.read_at(0, &mut rbuf).await.unwrap();
-            assert_eq!(rbuf.as_slice(), wbuf2.as_slice());
+            rbuf.read_from(&inner, 0).await.unwrap();
+            assert_eq!(rbuf.as_filled().unwrap().as_slice(), wbuf2.as_slice());
         });
     }
 

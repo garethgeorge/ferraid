@@ -547,7 +547,6 @@ impl<D: BlockDev> ArrayCore<D> {
             if !bufs.reconstructed[n + j] {
                 return Err(ArrayError::Geometry("sync parity target not missing"));
             }
-            bufs.members[n + j].set_len(rec_span);
             write_mask |= bit;
         }
         if st.active_count() == 0 || write_mask == 0 {
@@ -555,8 +554,14 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         let results = join_parity_opt(self.parity.len(), |j| {
-            ((write_mask & (1u8 << j)) != 0)
-                .then(|| self.parity[j].write_syncing(off, &bufs.members[n + j]))
+            ((write_mask & (1u8 << j)) != 0).then(|| {
+                self.parity[j].write_syncing(
+                    off,
+                    bufs.members[n + j]
+                        .as_filled()
+                        .expect("reconstructed parity target must be filled"),
+                )
+            })
         })
         .await;
         tok.ensure_current()?;

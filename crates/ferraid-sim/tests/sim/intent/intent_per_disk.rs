@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentError, IntentLog};
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive, intent_dev_len, power_cut_all};
@@ -810,9 +810,8 @@ fn clear_idle_after_transient_parity_write_error_preserves_dirty() {
     let read_back = {
         let core = core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(LANE as usize);
-            core.read(0, 0, &mut buf).await.unwrap();
-            buf.as_slice().to_vec()
+            let mut buf = MaybeFilled::new_unfilled(LANE as usize);
+            core.read(0, 0, &mut buf).await.unwrap().as_slice().to_vec()
         })
     };
     for (s, sector) in read_back.chunks(512).enumerate() {

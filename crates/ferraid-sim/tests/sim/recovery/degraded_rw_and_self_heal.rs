@@ -3,7 +3,7 @@
 //! crashed `MemberRole::Data` rebuild resume fencing.
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled};
 use ferraid_core::checkpoints::{ResumeDecision, TaskCheckpoint, TaskKind, compute_resume_plan};
 use ferraid_core::disk::IoOpKind;
 use ferraid_core::disk_ref::DiskRef;
@@ -123,9 +123,9 @@ fn sim_degraded_write_single_missing_zero_parity_reads_and_reconstructs() {
         drive(&mut exe, async move {
             let rep = c.recover().await.unwrap();
             assert_eq!(rep.unrecoverable_bytes, 0);
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), expect.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
 
@@ -240,12 +240,12 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
                 .await
                 .expect("missing_data==2 degraded write");
             c.flush(0).await.expect("missing_data==2 degraded flush");
-            let mut r0 = AlignedBuf::new(CHUNK as usize);
-            let mut r1 = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut r0).await.unwrap();
-            c.read(1, 0, &mut r1).await.unwrap();
-            assert_eq!(r0.as_slice(), w.as_slice());
-            assert_eq!(r1.as_slice(), expect_d1.as_slice());
+            let mut r0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let mut r1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let f0 = c.read(0, 0, &mut r0).await.unwrap();
+            let f1 = c.read(1, 0, &mut r1).await.unwrap();
+            assert_eq!(f0.as_slice(), w.as_slice());
+            assert_eq!(f1.as_slice(), expect_d1.as_slice());
         });
     }
 
@@ -267,17 +267,17 @@ fn sim_degraded_write_multi_missing_and_transient_parity_rollback() {
                     ..
                 })
             ));
-            let mut r0 = AlignedBuf::new(CHUNK as usize);
-            let mut r1 = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut r0).await.unwrap();
-            c.read(1, 0, &mut r1).await.unwrap();
+            let mut r0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let mut r1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let f0 = c.read(0, 0, &mut r0).await.unwrap();
+            let f1 = c.read(1, 0, &mut r1).await.unwrap();
             assert_eq!(
-                r0.as_slice(),
+                f0.as_slice(),
                 expect_d0.as_slice(),
                 "P rollback must preserve previous Data(0) bytes"
             );
             assert_eq!(
-                r1.as_slice(),
+                f1.as_slice(),
                 expect_d1.as_slice(),
                 "P rollback must keep innocent bystander Data(1) uncorrupted"
             );
@@ -382,9 +382,9 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
             c.write(0, 0, &wb)
                 .await
                 .expect("write must succeed via parity when post-parity spare write fails");
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
     assert_eq!(
@@ -454,9 +454,9 @@ fn sim_degraded_write_rebuilding_data_parity_first_and_p_healthy_q_rebuilding() 
             c.write(0, 0, &wb)
                 .await
                 .expect("fatal write on Rebuilding Q must degrade Q and succeed via P");
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
     assert_eq!(
@@ -500,9 +500,9 @@ fn sim_seamless_healthy_write_and_flush_failover() {
             c.write(0, 0, &wb)
                 .await
                 .expect("fatal RMW read error must seamlessly fail over to degraded write");
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
     assert_eq!(health_for(&rig1.core, DiskRef::Data(0)), DiskHealth::Failed);
@@ -539,9 +539,9 @@ fn sim_seamless_healthy_write_and_flush_failover() {
             c.write(1, 0, &wb)
                 .await
                 .expect("fatal RMW write error must seamlessly fail over to degraded write");
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(1, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
     assert_eq!(health_for(&rig2.core, DiskRef::Data(1)), DiskHealth::Failed);
@@ -599,9 +599,9 @@ fn sim_seamless_healthy_write_and_flush_failover() {
         let expect = w3.clone();
         drive(&mut exe, async move {
             c.recover().await.unwrap();
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), expect.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
 }
@@ -644,9 +644,9 @@ fn sim_read_error_sector_self_healing() {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.expect("self-healed read");
-            assert_eq!(got.as_slice(), expect.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.expect("self-healed read");
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
     assert_eq!(
@@ -669,9 +669,9 @@ fn sim_read_error_sector_self_healing() {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), expect.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
     assert_eq!(
@@ -687,11 +687,12 @@ fn sim_read_error_sector_self_healing() {
         let c = rig.core.clone();
         let expect = b0.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got)
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c
+                .read(0, 0, &mut got)
                 .await
                 .expect("read must still return reconstructed bytes on verify mismatch");
-            assert_eq!(got.as_slice(), expect.as_slice());
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
     assert_eq!(
@@ -725,11 +726,12 @@ fn sim_read_error_sector_self_healing() {
         let c = rig2.core.clone();
         let expect = b1.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got)
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c
+                .read(1, 0, &mut got)
                 .await
                 .expect("sticky read-only fault must still return reconstructed bytes");
-            assert_eq!(got.as_slice(), expect.as_slice());
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
     assert_eq!(
@@ -744,7 +746,7 @@ fn sim_read_error_sector_self_healing() {
     {
         let c = rig2.core.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
             let err = c.read(0, 0, &mut got).await.unwrap_err();
             assert!(matches!(err, ArrayError::Dev(DevError::Dead)), "{err:?}");
         });
@@ -988,9 +990,9 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
             // Fail Data(1) and Q so Data(1) is reconstructed strictly from Data(0) + P.
             c.fail_disk(DiskRef::Data(1));
             c.fail_disk(DiskRef::Parity(1));
-            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got_d1).await.unwrap();
-            assert_eq!(got_d1.as_slice(), expect_d1.as_slice());
+            let mut got_d1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled_d1 = c.read(1, 0, &mut got_d1).await.unwrap();
+            assert_eq!(filled_d1.as_slice(), expect_d1.as_slice());
         });
     }
 
@@ -1017,17 +1019,17 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
             ));
             // Now Data(1) fails online without any crash -> missing_data == 2.
             c.fail_disk(DiskRef::Data(1));
-            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
-            let mut got_d0 = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got_d1).await.unwrap();
-            c.read(0, 0, &mut got_d0).await.unwrap();
+            let mut got_d1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let mut got_d0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled_d1 = c.read(1, 0, &mut got_d1).await.unwrap();
+            let filled_d0 = c.read(0, 0, &mut got_d0).await.unwrap();
             assert_eq!(
-                got_d1.as_slice(),
+                filled_d1.as_slice(),
                 expect_d1.as_slice(),
                 "Path B: degraded_read(D1) must match exact original D1"
             );
             assert_eq!(
-                got_d0.as_slice(),
+                filled_d0.as_slice(),
                 expect_d0.as_slice(),
                 "Path B: degraded_read(D0) must match rolled-back original D0"
             );
@@ -1075,13 +1077,13 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
 
             // Prove promoted Data(0) and surviving healthy Q both agree on OLD:
             // read Data(0) directly == b0, and fail Data(1) to reconstruct b1 via Data(0) + Q.
-            let mut got_d0 = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got_d0).await.unwrap();
-            assert_eq!(got_d0.as_slice(), expect_d0.as_slice());
+            let mut got_d0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled_d0 = c.read(0, 0, &mut got_d0).await.unwrap();
+            assert_eq!(filled_d0.as_slice(), expect_d0.as_slice());
             c.fail_disk(DiskRef::Data(1));
-            let mut got_d1 = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got_d1).await.unwrap();
-            assert_eq!(got_d1.as_slice(), expect_d1.as_slice());
+            let mut got_d1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled_d1 = c.read(1, 0, &mut got_d1).await.unwrap();
+            assert_eq!(filled_d1.as_slice(), expect_d1.as_slice());
         });
     }
 
@@ -1131,9 +1133,9 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 DiskHealth::Failed,
                 "Path D1: unwritten Rebuilding Q must be marked Failed against NEW P"
             );
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
 
@@ -1173,9 +1175,9 @@ fn sim_degraded_write_single_missing_transient_parity_partial_rollback_and_fallb
                 DiskHealth::Failed,
                 "Path D2: Rebuilding D0 spare must be marked Failed so it cannot promote stale OLD against NEW P"
             );
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(0, 0, &mut got).await.unwrap();
-            assert_eq!(got.as_slice(), w.as_slice());
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c.read(0, 0, &mut got).await.unwrap();
+            assert_eq!(filled.as_slice(), w.as_slice());
         });
     }
 }
@@ -1217,11 +1219,12 @@ fn sim_read_only_fatal_read_never_writes_and_preserves_read_error() {
         let c = rig.core.clone();
         let expect = b1.clone();
         drive(&mut exe, async move {
-            let mut got = AlignedBuf::new(CHUNK as usize);
-            c.read(1, 0, &mut got)
+            let mut got = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = c
+                .read(1, 0, &mut got)
                 .await
                 .expect("read-only fatal read must still reconstruct from parity");
-            assert_eq!(got.as_slice(), expect.as_slice());
+            assert_eq!(filled.as_slice(), expect.as_slice());
         });
     }
 

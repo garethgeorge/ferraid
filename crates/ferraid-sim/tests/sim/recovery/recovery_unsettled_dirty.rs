@@ -18,7 +18,7 @@
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_core::layout::ArrayLayout;
@@ -197,11 +197,11 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
             );
 
             // Surviving Data(2) continues serving its own intact bytes.
-            let mut b2 = AlignedBuf::new(CHUNK as usize);
-            core1.read(2, 0, &mut b2).await.unwrap();
-            assert_eq!(b2.as_slice(), &p2[..]);
-            core1.read(2, REGION, &mut b2).await.unwrap();
-            assert_eq!(b2.as_slice(), &p2_r1[..]);
+            let mut b2 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = core1.read(2, 0, &mut b2).await.unwrap();
+            assert_eq!(filled.as_slice(), &p2[..]);
+            let filled = core1.read(2, REGION, &mut b2).await.unwrap();
+            assert_eq!(filled.as_slice(), &p2_r1[..]);
         });
     }
     power_cut_all(&rig);
@@ -244,10 +244,10 @@ fn beyond_tolerance_recovery_preserves_dirty_and_recomputes_on_disk_return() {
             assert_eq!(ver.mismatched_bytes, 0);
 
             core2.fail_disk(DiskRef::Data(0));
-            let mut rebuilt0 = AlignedBuf::new(CHUNK as usize);
-            core2.read(0, 0, &mut rebuilt0).await.unwrap();
+            let mut rebuilt0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = core2.read(0, 0, &mut rebuilt0).await.unwrap();
             assert_eq!(
-                rebuilt0.as_slice(),
+                filled.as_slice(),
                 &p0_new[..],
                 "recomputed parity must reconstruct the post-crash p0_new payload"
             );
@@ -468,12 +468,12 @@ fn beyond_tolerance_p2_returning_single_disk_recovers_within_tolerance() {
                 );
             }
 
-            let mut r0 = AlignedBuf::new(CHUNK as usize);
-            let mut r1 = AlignedBuf::new(CHUNK as usize);
-            core2.read(0, 0, &mut r0).await.unwrap();
-            core2.read(1, 0, &mut r1).await.unwrap();
-            assert_eq!(r0.as_slice(), &p0[..]);
-            assert_eq!(r1.as_slice(), &p1[..]);
+            let mut r0 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let mut r1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let f0 = core2.read(0, 0, &mut r0).await.unwrap();
+            let f1 = core2.read(1, 0, &mut r1).await.unwrap();
+            assert_eq!(f0.as_slice(), &p0[..]);
+            assert_eq!(f1.as_slice(), &p1[..]);
         });
     }
 }
@@ -516,7 +516,7 @@ fn unflushed_failed_data_disk_preserves_dirty_bits_across_clear_idle_and_settle(
             // before marking it Failed, leaving `has_unflushed_writes()` true.
             d0.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
             d0.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-            let mut tmp = AlignedBuf::new(CHUNK as usize);
+            let mut tmp = MaybeFilled::new_unfilled(CHUNK as usize);
             let _ = core.read(0, 0, &mut tmp).await;
             d0.clear_faults();
 
@@ -565,7 +565,7 @@ mod unsettled_param_fuzz {
     use std::rc::Rc;
 
     use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-    use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+    use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::intent::IntentLog;
     use ferraid_core::layout::{align_down, align_up};
@@ -924,10 +924,10 @@ mod unsettled_param_fuzz {
         let mut off = 0u64;
         while off < vlen {
             let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
-            let mut buf = AlignedBuf::new(len);
-            core.read(vdev, off, &mut buf).await.expect("vdev read");
+            let mut buf = MaybeFilled::new_unfilled(len);
+            let filled = core.read(vdev, off, &mut buf).await.expect("vdev read");
             assert_eq!(
-                buf.as_slice(),
+                filled.as_slice(),
                 &expected[off as usize..off as usize + len],
                 "vdev {vdev} mismatch at off {off}"
             );
@@ -1517,7 +1517,7 @@ mod unsettled_param_fuzz {
                     // `d_tall` before marking it Failed.
                     d_tall.set_fault_all(OpKind::Read, FaultAction::ErrIo { transient: false });
                     d_tall.set_fault_all(OpKind::Write, FaultAction::ErrIo { transient: false });
-                    let mut tmp = AlignedBuf::new(g.io_align as usize);
+                    let mut tmp = MaybeFilled::new_unfilled(g.io_align as usize);
                     let _ = core.read(tall_v, last_off, &mut tmp).await;
                     d_tall.clear_faults();
                     assert_eq!(

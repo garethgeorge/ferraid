@@ -1,5 +1,5 @@
 use ferraid_core::array::DiskHealth;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::ArrayLayout;
@@ -42,11 +42,12 @@ pub(in crate::fuzz) fn unaligned_verify_shadow(h: &mut Harness) -> Result<(), Fa
         let got = h
             .drive(
                 async move {
-                    let mut buf = AlignedBuf::new(len);
-                    core.read(v, off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(len);
+                    let filled = core
+                        .read(v, off, &mut buf)
                         .await
                         .map_err(|e| format!("unaligned read vdev {v} off {off} len {len}: {e}"))?;
-                    Ok::<_, String>(buf.as_slice().to_vec())
+                    Ok::<_, String>(filled.as_slice().to_vec())
                 },
                 "unaligned verify_shadow",
             )?
@@ -205,11 +206,12 @@ pub(in crate::fuzz) fn external_intent_fault_phase(h: &mut Harness) -> Result<()
     let got = {
         let c = core.clone();
         testkit::try_drive(&mut exe, async move {
-            let mut rb = AlignedBuf::new(len);
-            c.read(0, 0, &mut rb)
+            let mut rb = MaybeFilled::new_unfilled(len);
+            let filled = c
+                .read(0, 0, &mut rb)
                 .await
                 .map_err(|e| format!("external-intent read-back: {e}"))?;
-            Ok::<_, String>(rb.as_slice().to_vec())
+            Ok::<_, String>(filled.as_slice().to_vec())
         })
         .map_err(|out| h.fail(format!("external-intent read-back stalled ({out:?})")))?
         .map_err(|e| h.fail(e))?
@@ -238,11 +240,12 @@ pub(in crate::fuzz) fn external_intent_fault_phase(h: &mut Harness) -> Result<()
     let got2 = testkit::try_drive(&mut exe, async move {
         c2.recover().await.map_err(|e| format!("recover: {e}"))?;
         c2.settle().await.map_err(|e| format!("settle: {e}"))?;
-        let mut rb = AlignedBuf::new(len);
-        c2.read(0, 0, &mut rb)
+        let mut rb = MaybeFilled::new_unfilled(len);
+        let filled = c2
+            .read(0, 0, &mut rb)
             .await
             .map_err(|e| format!("post-recover read-back: {e}"))?;
-        Ok::<_, String>(rb.as_slice().to_vec())
+        Ok::<_, String>(filled.as_slice().to_vec())
     })
     .map_err(|out| h.fail(format!("external-intent recover stalled ({out:?})")))?
     .map_err(|e| h.fail(format!("external-intent recover failed: {e}")))?;

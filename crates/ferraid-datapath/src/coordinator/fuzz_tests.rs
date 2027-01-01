@@ -933,11 +933,14 @@ fn sim_coordinator_total_config_commit_failure() {
                     v,
                     super::mailbox::VdevOp::Read {
                         off: 0,
-                        buf: ferraid_core::blockdev::AlignedBuf::new(shadow_len),
+                        buf: ferraid_core::blockdev::UnfilledBuf::new(shadow_len),
                     },
                 );
                 assert!(rc >= 0);
-                assert_eq!(data.unwrap().as_slice(), shadow_v.as_slice());
+                assert_eq!(
+                    data.unwrap().as_filled().unwrap().as_slice(),
+                    shadow_v.as_slice()
+                );
 
                 let mut wbuf = ferraid_core::blockdev::AlignedBuf::new(BLOCK);
                 wbuf.as_mut_slice().fill(0x5A);
@@ -1049,11 +1052,14 @@ fn sim_coordinator_total_config_commit_failure() {
                     v,
                     super::mailbox::VdevOp::Read {
                         off: 0,
-                        buf: ferraid_core::blockdev::AlignedBuf::new(shadow_len),
+                        buf: ferraid_core::blockdev::UnfilledBuf::new(shadow_len),
                     },
                 );
                 assert!(rc >= 0);
-                assert_eq!(data.unwrap().as_slice(), shadow.as_slice());
+                assert_eq!(
+                    data.unwrap().as_filled().unwrap().as_slice(),
+                    shadow.as_slice()
+                );
             }
         }
 

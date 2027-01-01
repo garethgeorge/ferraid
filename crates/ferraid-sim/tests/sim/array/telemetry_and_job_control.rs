@@ -29,7 +29,7 @@ use ferraid_core::array::{
     ArrayCore, ArrayError, ArrayStats, DiskHealth, IntentLocation, OpKind, ParityMemberInit,
     VERIFY_MISMATCH_SAMPLE_CAP,
 };
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled, UnfilledBuf};
 use ferraid_core::checkpoints::{
     DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
     compute_resume_plan,
@@ -216,8 +216,8 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         {
             let c = rig.core.clone();
             drive(&mut ex, async move {
-                let mut rbuf = AlignedBuf::new(8192);
-                c.read(0, 4096, &mut rbuf).await
+                let mut rbuf = MaybeFilled::new_unfilled(8192);
+                c.read(0, 4096, &mut rbuf).await.map(|b| b.len())
             })
             .unwrap();
         }
@@ -234,8 +234,8 @@ fn exact_counters_and_write_amp_rmw_degraded_rebuild_scrub_verify() {
         {
             let c = rig.core.clone();
             drive(&mut ex, async move {
-                let mut rbuf = AlignedBuf::new(8192);
-                c.read(0, 0, &mut rbuf).await
+                let mut rbuf = MaybeFilled::new_unfilled(8192);
+                c.read(0, 0, &mut rbuf).await.map(|b| b.len())
             })
             .unwrap();
         }
@@ -444,7 +444,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     // inflight == 1, then DROP the future -> inflight must return to 0!
     rig.data[0].push_fault(DevOp::Read, FaultAction::DelaySteps(5));
     {
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let fut = rig.core.read(0, 0, &mut rbuf);
         let mut fut = std::pin::pin!(fut);
         let waker = Waker::noop();
@@ -467,8 +467,8 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     {
         let c = rig.core.clone();
         let err = drive(&mut ex, async move {
-            let mut buf = AlignedBuf::new(4096);
-            c.read(0, 8192, &mut buf).await
+            let mut buf = MaybeFilled::new_unfilled(4096);
+            c.read(0, 8192, &mut buf).await.map(|b| b.len())
         })
         .expect_err("transient read error propagates");
         assert!(matches!(
@@ -569,7 +569,7 @@ fn inflight_guard_never_leaks_on_cancellation_and_errors_record_exact_metadata()
     raw.push_fault(DevOp::Flush, FaultAction::ErrIo { transient: false });
     let m_shared = Rc::clone(&shared);
     drive(&mut ex, async move {
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = UnfilledBuf::new(4096);
         assert!(metered.read_at(4096, &mut rbuf).await.is_err());
         let snap1 = m_shared.get();
         assert_eq!(snap1.intent_reads, 1);

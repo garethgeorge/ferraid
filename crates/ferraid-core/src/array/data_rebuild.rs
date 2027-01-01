@@ -211,8 +211,10 @@ impl<D: BlockDev> ArrayCore<D> {
 
         // Write the reconstructed chunk directly (no staging copy), clamped to
         // the device end for a ragged data disk's tail.
-        let content = &mut bufs.members[data_idx];
-        content.set_len(write_len);
+        let content = bufs.members[data_idx]
+            .as_filled_mut()
+            .expect("reconstructed rebuild target must be filled");
+        content.truncate(write_len);
         let write_res = target.write_rebuilding(off, content).await;
         tok.ensure_current()?;
         write_res?;
@@ -445,7 +447,7 @@ mod tests {
             self.inner.io_align()
         }
 
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut crate::blockdev::UnfilledBuf) -> DevResult<()> {
             Self::wait_gate(Rc::clone(&self.gate_reads)).await;
             self.inner.read_at(off, buf).await
         }

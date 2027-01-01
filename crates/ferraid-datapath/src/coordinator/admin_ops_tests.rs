@@ -948,7 +948,7 @@ fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_swee
     use crate::disk::member_format::generate_guid;
     use crate::io::uring_dev::UringReactor;
     use crate::test_support::make_sparse;
-    use ferraid_core::blockdev::AlignedBuf;
+    use ferraid_core::blockdev::MaybeFilled;
     use ferraid_core::config_store::ReplicaId;
     use ferraid_core::meta::{MetaPartUuid, PayloadPartUuid};
     use ferraid_proto::rpc::PlanAction;
@@ -971,7 +971,7 @@ fn admin_ops_reattach_drift_drain_inflight_zero_replicas_resumed_errors_and_swee
     {
         let state_io = Rc::clone(&state);
         let io_task = exe.spawn(async move {
-            let mut buf = AlignedBuf::new(4096);
+            let mut buf = MaybeFilled::new_unfilled(4096);
             let _ = state_io.core.read(0, 0, &mut buf).await;
         });
         while exe.try_tick() {}

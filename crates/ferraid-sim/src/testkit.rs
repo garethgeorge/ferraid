@@ -30,7 +30,7 @@ use std::rc::Rc;
 use ferraid_core::array::{
     ArrayCore, ArrayError, DataMemberInit, DiskHealth, IntentLocation, ParityMemberInit,
 };
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentError, IntentLog, IntentParams};
@@ -726,11 +726,12 @@ pub async fn verify_all(
         let mut off = 0u64;
         while off < vlen {
             let chunk = SWEEP_CHUNK_BYTES.min(vlen - off) as usize;
-            let mut buf = AlignedBuf::new(chunk);
-            core.read(v, off, &mut buf)
+            let mut buf = MaybeFilled::new_unfilled(chunk);
+            let filled = core
+                .read(v, off, &mut buf)
                 .await
                 .map_err(|e| format!("read vdev {v} off {off}: {e}"))?;
-            if buf.as_slice() != &shadow[v][off as usize..off as usize + chunk] {
+            if filled.as_slice() != &shadow[v][off as usize..off as usize + chunk] {
                 return Err(format!("content mismatch vdev {v} off {off}"));
             }
             off += chunk as u64;
@@ -1249,9 +1250,9 @@ mod tests {
         {
             let c = core2.clone();
             drive(&mut ex, async move {
-                let mut back = AlignedBuf::new(4096);
-                c.read(0, 16 * 1024, &mut back).await.unwrap();
-                assert!(back.as_slice().iter().all(|&b| b == 0xA2));
+                let mut back = MaybeFilled::new_unfilled(4096);
+                let filled = c.read(0, 16 * 1024, &mut back).await.unwrap();
+                assert!(filled.as_slice().iter().all(|&b| b == 0xA2));
             });
         }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::blockdev::AlignedBuf;
+use crate::blockdev::{AlignedBuf, MaybeFilled, UnfilledBuf};
 use crate::intent::IntentParams;
 use crate::meta::DEFAULT_IO_ALIGN;
 use crate::test_support::{MemDev, poll_once};
@@ -205,7 +205,7 @@ impl BlockDev for DropCountingDev {
     fn io_align(&self) -> u32 {
         4096
     }
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         if self.fatal_reads.get() {
             return Err(DevError::Io {
                 errno: 5,
@@ -215,7 +215,8 @@ impl BlockDev for DropCountingDev {
         let d = self.data.borrow();
         let off = off as usize;
         let len = buf.len();
-        buf.as_mut_slice().copy_from_slice(&d[off..off + len]);
+        buf.as_mut_slice_for_io()
+            .copy_from_slice(&d[off..off + len]);
         Ok(())
     }
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -389,9 +390,9 @@ fn failed_data_init_drops_handle_immediately_and_parity_is_authoritative_at_reco
     assert_eq!(step_done.unrecoverable_bytes, 0);
 
     // Parity is authoritative: degraded read returns 0x77, NOT stale 0x55 on d0.
-    let mut rbuf = AlignedBuf::new(4096);
-    smol::block_on(reopened.read(0, 0, &mut rbuf)).unwrap();
-    assert_eq!(rbuf.as_slice(), &[0x77; 4096]);
+    let mut rbuf = MaybeFilled::new_unfilled(4096);
+    let filled = smol::block_on(reopened.read(0, 0, &mut rbuf)).unwrap();
+    assert_eq!(filled.as_slice(), &[0x77; 4096]);
 }
 
 #[test]
@@ -439,9 +440,13 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
     // 1. Sticky fatal read error on Data(0): self-heal verify read fails,
     //    absorbs read via reconstruction, and drops D0 immediately.
     arr.data_probes[0].fatal_reads.set(true);
-    let mut rbuf = AlignedBuf::new(4096);
-    smol::block_on(arr.core.read(0, 0, &mut rbuf)).unwrap();
-    assert_eq!(rbuf.as_slice(), &[0x33; 4096]);
+    let mut rbuf = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(arr.core.read(0, 0, &mut rbuf))
+            .unwrap()
+            .as_slice(),
+        &[0x33; 4096]
+    );
     assert_eq!(arr.data_probes[0].live.get(), 0);
     assert!(!arr.core.data[0].has_dev());
     assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
@@ -460,10 +465,18 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
     assert_eq!(arr.data_probes[1].live.get(), 0);
     assert!(!arr.core.data[1].has_dev());
     assert_eq!(arr.core.data[1].health(), DiskHealth::Failed);
-    smol::block_on(arr.core.read(1, 0, &mut rbuf)).unwrap();
-    assert_eq!(rbuf.as_slice(), &[0x44; 4096]);
-    smol::block_on(arr.core.read(0, 0, &mut rbuf)).unwrap();
-    assert_eq!(rbuf.as_slice(), &[0x33; 4096]);
+    assert_eq!(
+        smol::block_on(arr.core.read(1, 0, &mut rbuf))
+            .unwrap()
+            .as_slice(),
+        &[0x44; 4096]
+    );
+    assert_eq!(
+        smol::block_on(arr.core.read(0, 0, &mut rbuf))
+            .unwrap()
+            .as_slice(),
+        &[0x33; 4096]
+    );
 
     // 2b. Fatal write error when parity cannot cover (P=1, Data(0) already
     //     failed): returns Err(eio) and drops D1 immediately.
@@ -584,12 +597,16 @@ fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
     // Fail 2 data disks and verify Q+R reconstructs both accurately.
     core.fail_disk(DiskRef::Data(0));
     core.fail_disk(DiskRef::Data(2));
-    let mut r0 = AlignedBuf::new(4096);
-    let mut r2 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    smol::block_on(core.read(2, 0, &mut r2)).unwrap();
-    assert_eq!(r0.as_slice(), &[0x11; 4096]);
-    assert_eq!(r2.as_slice(), &[0x33; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    let mut r2 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0x11; 4096]
+    );
+    assert_eq!(
+        smol::block_on(core.read(2, 0, &mut r2)).unwrap().as_slice(),
+        &[0x33; 4096]
+    );
 
     // Also verify Q-only single-parity does NOT take an XOR shortcut.
     let layout1 = ArrayLayout::new(16384, 1, 1).unwrap();
@@ -619,9 +636,13 @@ fn sparse_slots_q_only_and_p_plus_r_write_verify_scrub_degraded() {
     assert!(ver_q.progress.done);
     assert_eq!(ver_q.mismatched_bytes, 0);
     q_only.fail_disk(DiskRef::Data(0));
-    let mut rq = AlignedBuf::new(4096);
-    smol::block_on(q_only.read(0, 0, &mut rq)).unwrap();
-    assert_eq!(rq.as_slice(), &[0x55; 4096]);
+    let mut rq = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(q_only.read(0, 0, &mut rq))
+            .unwrap()
+            .as_slice(),
+        &[0x55; 4096]
+    );
 }
 
 #[test]
@@ -709,9 +730,13 @@ fn new_with_member_slots_reconstructs_absent_data_disk() {
     assert_eq!(reopened.vdev_io_align(1), Some(4096));
 
     // Reading the absent data disk reconstructs 0x5A from d0 + p0.
-    let mut r1 = AlignedBuf::new(4096);
-    smol::block_on(reopened.read(1, 0, &mut r1)).unwrap();
-    assert_eq!(r1.as_slice(), &[0x5A; 4096]);
+    let mut r1 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(reopened.read(1, 0, &mut r1))
+            .unwrap()
+            .as_slice(),
+        &[0x5A; 4096]
+    );
 
     // Booting with ParityMemberInit::Failed and ParityMemberInit::Absent carries zero handles.
     let layout2 = ArrayLayout::new(16384, 2, 2).unwrap();
@@ -853,9 +878,11 @@ fn replace_disk_discards_stale_rebuild_when_target_went_absent() {
     assert!(done.progress.done);
     assert_eq!(core.data[0].health(), DiskHealth::Healthy);
 
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0xA5; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0xA5; 4096]
+    );
 
     // Same check for a parity target that goes Absent mid-sync.
     let params = IntentParams::new([0x42; 16], [0x51; 16], 8192, 4);
@@ -918,9 +945,11 @@ fn recover_gather_codeword_reconstructs_rebuilding_disk_instead_of_reading_spare
     );
 
     // Degraded read of Data(0) must still yield original 0x5A bytes (NOT 0xEE).
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0x5A; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0x5A; 4096]
+    );
 
     // Completing rebuild restores Data(0) cleanly and verify reports 0 mismatches.
     let rb = smol::block_on(core.data_rebuild_step(u64::MAX)).unwrap();
@@ -952,7 +981,7 @@ impl BlockDev for GatedDev {
     fn io_align(&self) -> u32 {
         self.inner.io_align()
     }
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         struct WaitGate(Rc<Cell<bool>>);
         impl std::future::Future for WaitGate {
             type Output = ();
@@ -1182,9 +1211,11 @@ fn cancel_rebuild_mid_await_and_immediate_restart_aba_returns_cancelled_without_
     assert_eq!(core.data[0].health(), DiskHealth::Healthy);
     assert!(!core.data_rebuild.is_active());
 
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0xA5; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0xA5; 4096]
+    );
 }
 
 #[test]
@@ -1277,7 +1308,7 @@ impl BlockDev for RcTrackedDev {
     fn io_align(&self) -> u32 {
         self.inner.io_align()
     }
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         self.inner.read_at(off, buf).await
     }
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -1476,9 +1507,13 @@ fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_stripe() {
     assert!(rb_d1.progress.done);
     assert_eq!(deg.data[1].health(), DiskHealth::Healthy);
 
-    let mut read_d1_tail = AlignedBuf::new(4096);
-    smol::block_on(deg.read(1, base_off, &mut read_d1_tail)).unwrap();
-    assert_eq!(read_d1_tail.as_slice(), &[0xCD; 4096]);
+    let mut read_d1_tail = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(deg.read(1, base_off, &mut read_d1_tail))
+            .unwrap()
+            .as_slice(),
+        &[0xCD; 4096]
+    );
 
     // Step 4: Now fail 512 B p0 and replace it with a 4Kn parity spare!
     // Because parity_cover remained 64 KiB + 4096 B (never shrunk to +512 B),
@@ -1546,7 +1581,7 @@ fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_stripe() {
         fn io_align(&self) -> u32 {
             self.align
         }
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
             self.inner.read_at(off, buf).await
         }
         async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -1711,7 +1746,7 @@ impl BlockDev for CountdownWriteDev {
     fn io_align(&self) -> u32 {
         self.inner.io_align()
     }
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         self.inner.read_at(off, buf).await
     }
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -1791,9 +1826,13 @@ fn transient_rollback_write_failure_marks_affected_disk_failed() {
     assert_eq!(core_a.parity[1].health(), DiskHealth::Healthy);
     assert!(core_a.dirty.borrow().is_unsettled(0));
 
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core_a.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0x11; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core_a.read(0, 0, &mut r0))
+            .unwrap()
+            .as_slice(),
+        &[0x11; 4096]
+    );
 
     // Subcase B: Parity(0) rollback write fails transiently -> Parity(0) becomes Failed
     // (and drops handles); Data(0) rolls back cleanly and stays Healthy.
@@ -1813,9 +1852,13 @@ fn transient_rollback_write_failure_marks_affected_disk_failed() {
     assert_eq!(core_b.parity[1].health(), DiskHealth::Healthy);
     assert!(core_b.dirty.borrow().is_unsettled(0));
 
-    let mut r0_b = AlignedBuf::new(4096);
-    smol::block_on(core_b.read(0, 0, &mut r0_b)).unwrap();
-    assert_eq!(r0_b.as_slice(), &[0x11; 4096]);
+    let mut r0_b = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core_b.read(0, 0, &mut r0_b))
+            .unwrap()
+            .as_slice(),
+        &[0x11; 4096]
+    );
 }
 
 #[test]
@@ -1932,12 +1975,14 @@ fn write_parked_on_stripe_lock_reconstruct_writes_or_rejects_after_rebuilding_sw
 
     smol::block_on(w_fut).unwrap();
     // Spare received `0xAA` and degraded read reconstructs `0xAA` from P/Q + D1/D2.
-    let mut spare_after = AlignedBuf::new(4096);
-    smol::block_on(spare.read_at(0, &mut spare_after)).unwrap();
-    assert_eq!(spare_after.as_slice(), &[0xAA; 4096]);
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0xAA; 4096]);
+    let mut spare_after = MaybeFilled::new_unfilled(4096);
+    smol::block_on(spare_after.read_from(&spare, 0)).unwrap();
+    assert_eq!(spare_after.as_filled().unwrap().as_slice(), &[0xAA; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0xAA; 4096]
+    );
 
     // 2. When parity does NOT cover Rebuilding Data(0) (both P and Q failed),
     //    the parked write rejects with DevError::Dead and leaves spare untouched.
@@ -1955,9 +2000,16 @@ fn write_parked_on_stripe_lock_reconstruct_writes_or_rejects_after_rebuilding_sw
 
     let err = smol::block_on(w_fut2).unwrap_err();
     assert!(matches!(err, ArrayError::Dev(DevError::Dead)), "{err:?}");
-    let mut spare2_after = AlignedBuf::new(4096);
-    smol::block_on(spare2.read_at(0, &mut spare2_after)).unwrap();
-    assert!(spare2_after.as_slice().iter().all(|&b| b == 0));
+    let mut spare2_after = MaybeFilled::new_unfilled(4096);
+    smol::block_on(spare2_after.read_from(&spare2, 0)).unwrap();
+    assert!(
+        spare2_after
+            .as_filled()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .all(|&b| b == 0)
+    );
 }
 
 #[test]
@@ -1977,7 +2029,7 @@ fn degraded_read_parked_on_stripe_lock_survives_rebuilding_to_healthy_promotion(
     // Hold block 0's lock so `read(0, 0, ...)` takes `degraded_read` and
     // parks before reconstructing.
     let lock_guard = smol::block_on(core.locks.lock(0..1));
-    let mut out = AlignedBuf::new(4096);
+    let mut out = MaybeFilled::new_unfilled(4096);
     let mut r_fut = Box::pin(core.read(0, 0, &mut out));
     assert!(poll_once(r_fut.as_mut()).is_pending());
 
@@ -1988,8 +2040,8 @@ fn degraded_read_parked_on_stripe_lock_survives_rebuilding_to_healthy_promotion(
     assert!(core.data[0].promote_rebuilding_to_healthy());
     drop(lock_guard);
 
-    smol::block_on(r_fut).unwrap();
-    assert_eq!(out.as_slice(), expected.as_slice());
+    let filled = smol::block_on(r_fut).unwrap();
+    assert_eq!(filled.as_slice(), expected.as_slice());
 }
 
 #[test]
@@ -1998,8 +2050,8 @@ fn scrub_step_parked_on_stripe_lock_aborts_on_fail_and_rebuilding_swap() {
     let mut init = AlignedBuf::new(4096);
     init.as_mut_slice().fill(0x3C);
     smol::block_on(core.write(0, 0, &init)).unwrap();
-    let mut p_before = AlignedBuf::new(4096);
-    let mut q_before = AlignedBuf::new(4096);
+    let mut p_before = MaybeFilled::new_unfilled(4096);
+    let mut q_before = MaybeFilled::new_unfilled(4096);
     smol::block_on(core.parity[0].as_healthy().unwrap().read(0, &mut p_before)).unwrap();
     smol::block_on(core.parity[1].as_healthy().unwrap().read(0, &mut q_before)).unwrap();
 
@@ -2018,12 +2070,18 @@ fn scrub_step_parked_on_stripe_lock_aborts_on_fail_and_rebuilding_swap() {
         "{err:?}"
     );
 
-    let mut p_after = AlignedBuf::new(4096);
-    let mut q_after = AlignedBuf::new(4096);
+    let mut p_after = MaybeFilled::new_unfilled(4096);
+    let mut q_after = MaybeFilled::new_unfilled(4096);
     smol::block_on(core.parity[0].as_healthy().unwrap().read(0, &mut p_after)).unwrap();
     smol::block_on(core.parity[1].as_healthy().unwrap().read(0, &mut q_after)).unwrap();
-    assert_eq!(p_after.as_slice(), p_before.as_slice());
-    assert_eq!(q_after.as_slice(), q_before.as_slice());
+    assert_eq!(
+        p_after.as_filled().unwrap().as_slice(),
+        p_before.as_filled().unwrap().as_slice()
+    );
+    assert_eq!(
+        q_after.as_filled().unwrap().as_slice(),
+        q_before.as_filled().unwrap().as_slice()
+    );
 }
 
 #[test]
@@ -2083,7 +2141,7 @@ fn retired_stats_keeps_array_stats_monotonic_across_data_and_parity_replace() {
         transient: true,
     };
     d0.fail_read.set(Some(eagain));
-    let mut rbuf = AlignedBuf::new(4096);
+    let mut rbuf = MaybeFilled::new_unfilled(4096);
     let err = smol::block_on(core.read(0, 0, &mut rbuf)).unwrap_err();
     assert!(
         matches!(err, ArrayError::Dev(e) if e == eagain),
@@ -2322,9 +2380,13 @@ fn wide_multi_wave_array_exceeding_data_io_batch_roundtrips_all_ops() {
     core.fail_disk(DiskRef::Data(0));
     core.fail_disk(DiskRef::Data((n_data - 1) as u32));
     for v in [0usize, n_data - 1] {
-        let mut rbuf = AlignedBuf::new(4096);
-        smol::block_on(core.read(v, 0, &mut rbuf)).unwrap();
-        assert_eq!(rbuf.as_slice(), &[(v as u8 + 1) ^ 0x5A; 4096]);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
+        assert_eq!(
+            smol::block_on(core.read(v, 0, &mut rbuf))
+                .unwrap()
+                .as_slice(),
+            &[(v as u8 + 1) ^ 0x5A; 4096]
+        );
     }
 
     // Rebuild wave-1 disk and verify content + full verify_step after rebuilding wave-0 disk.
@@ -2522,7 +2584,7 @@ fn guest_write_survives_ondisk_intent_eio_after_concurrent_parity_replace() {
             self.inner.io_align()
         }
 
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
             self.inner.read_at(off, buf).await
         }
 
@@ -2596,9 +2658,13 @@ fn guest_write_survives_ondisk_intent_eio_after_concurrent_parity_replace() {
     assert_eq!(pm.intent_errors, 0);
     assert!(pm.last_error.is_none());
 
-    let mut rbuf = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut rbuf)).unwrap();
-    assert_eq!(rbuf.as_slice(), &[0xA5; 4096]);
+    let mut rbuf = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut rbuf))
+            .unwrap()
+            .as_slice(),
+        &[0xA5; 4096]
+    );
 
     // Converse check: transient EAGAIN on External parity concurrently
     // admin-failed (without replacement) still propagates cleanly.
@@ -2791,9 +2857,13 @@ fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chu
     let p0_before = core.parity[0].metrics();
     let d0_before = core.data[0].metrics();
 
-    let mut r4k = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 4096, &mut r4k)).unwrap();
-    assert_eq!(r4k.as_slice(), &expected_d0[4096..8192]);
+    let mut r4k = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 4096, &mut r4k))
+            .unwrap()
+            .as_slice(),
+        &expected_d0[4096..8192]
+    );
 
     assert_eq!(
         core.data[1].metrics().dev_read_bytes - d1_before.dev_read_bytes,
@@ -2820,9 +2890,13 @@ fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chu
     let d1_mid = core.data[1].metrics();
     let p0_mid = core.parity[0].metrics();
     let large_len = (SWEEP_CHUNK_BYTES + 64 * 1024) as usize;
-    let mut r_large = AlignedBuf::new(large_len);
-    smol::block_on(core.read(0, 0, &mut r_large)).unwrap();
-    assert_eq!(r_large.as_slice(), &expected_d0[..large_len]);
+    let mut r_large = MaybeFilled::new_unfilled(large_len);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r_large))
+            .unwrap()
+            .as_slice(),
+        &expected_d0[..large_len]
+    );
     assert_eq!(
         core.data[1].metrics().dev_read_bytes - d1_mid.dev_read_bytes,
         large_len as u64
@@ -3283,9 +3357,11 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
     );
     assert_eq!(core.parity[0].metrics().dev_reads - p0_reads_before, 1);
     assert_eq!(core.parity[1].metrics().dev_reads - p1_reads_before, 0);
-    let mut r0 = AlignedBuf::new(4096);
-    smol::block_on(core.read(0, 0, &mut r0)).unwrap();
-    assert_eq!(r0.as_slice(), &[0x11; 4096]);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0x11; 4096]
+    );
 
     // 2. Fatal read error on a healthy data disk aborts degraded recovery
     //    under `AbortOnFatalData` even when spare parity Q could absorb it.
@@ -3427,7 +3503,7 @@ fn parity_sync_preserves_fatal_flush_io_and_handles_dead_targets_and_cancel_guar
         fn io_align(&self) -> u32 {
             self.inner.io_align()
         }
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
             self.inner.read_at(off, buf).await
         }
         async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -3674,7 +3750,7 @@ fn heal_vdev_transient_survivor_error_preserves_target_health() {
     d0.fail_read.set(Some(eio));
     d1.fail_read.set(Some(eagain));
 
-    let mut out = AlignedBuf::new(4096);
+    let mut out = MaybeFilled::new_unfilled(4096);
     let err = smol::block_on(core.read(0, 0, &mut out)).unwrap_err();
     assert!(
         matches!(err, ArrayError::Dev(e) if e == eagain),
@@ -3689,8 +3765,12 @@ fn heal_vdev_transient_survivor_error_preserves_target_health() {
 
     // Once the transient survivor error clears, retry reconstructs the exact bytes.
     d1.fail_read.set(None);
-    smol::block_on(core.read(0, 0, &mut out)).unwrap();
-    assert_eq!(out.as_slice(), &[0xAA; 4096]);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut out))
+            .unwrap()
+            .as_slice(),
+        &[0xAA; 4096]
+    );
 }
 
 #[test]
@@ -3710,9 +3790,11 @@ fn write_handles_data_lease_invalidation_mid_parity_read() {
     parity_devs1[0].gate_reads.set(false);
     smol::block_on(w_fut1).unwrap();
 
-    let mut r = AlignedBuf::new(4096);
-    smol::block_on(core1.read(0, 0, &mut r)).unwrap();
-    assert_eq!(r.as_slice(), &[0xCD; 4096]);
+    let mut r = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core1.read(0, 0, &mut r)).unwrap().as_slice(),
+        &[0xCD; 4096]
+    );
 
     // 2. Data lease invalidated mid-parity-read AND parity also lost before
     //    parity read returns: cannot cover missing data -> returns Dead.
@@ -3760,7 +3842,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .unwrap();
 
     let lock1 = smol::block_on(core1.locks.lock(0..1));
-    let mut out1 = AlignedBuf::new(4096);
+    let mut out1 = MaybeFilled::new_unfilled(4096);
     let mut r_fut1 = Box::pin(core1.read(0, 0, &mut out1));
     assert!(poll_once(r_fut1.as_mut()).is_pending());
 
@@ -3771,8 +3853,8 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
     sp1.inner.fail_read.set(Some(eio));
     drop(lock1);
 
-    smol::block_on(r_fut1).unwrap();
-    assert_eq!(out1.as_slice(), expected.as_slice());
+    let filled1 = smol::block_on(r_fut1).unwrap();
+    assert_eq!(filled1.as_slice(), expected.as_slice());
 
     // 2. Fatal read on promoted spare whose lease is invalidated mid-read
     //    falls through to degraded reconstruction and returns reconstructed bytes.
@@ -3786,7 +3868,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .unwrap();
 
     let lock2 = smol::block_on(core2.locks.lock(0..1));
-    let mut out2 = AlignedBuf::new(4096);
+    let mut out2 = MaybeFilled::new_unfilled(4096);
     let mut r_fut2 = Box::pin(core2.read(0, 0, &mut out2));
     assert!(poll_once(r_fut2.as_mut()).is_pending());
 
@@ -3801,8 +3883,8 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
     core2.fail_disk(DiskRef::Data(0));
     sp2.inner.fail_read.set(Some(eio));
     sp2.gate_reads.set(false);
-    smol::block_on(r_fut2).unwrap();
-    assert_eq!(out2.as_slice(), expected.as_slice());
+    let filled2 = smol::block_on(r_fut2).unwrap();
+    assert_eq!(filled2.as_slice(), expected.as_slice());
 
     // 3. Transient read error on promoted spare propagates and keeps disk Healthy.
     let (core3, _, _) = make_gated_array(2, 1);
@@ -3815,7 +3897,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .unwrap();
 
     let lock3 = smol::block_on(core3.locks.lock(0..1));
-    let mut out3 = AlignedBuf::new(4096);
+    let mut out3 = MaybeFilled::new_unfilled(4096);
     let mut r_fut3 = Box::pin(core3.read(0, 0, &mut out3));
     assert!(poll_once(r_fut3.as_mut()).is_pending());
 
@@ -3845,7 +3927,7 @@ fn array_core_new_and_validate_replacement_dev_reject_invalid_geometry() {
         fn io_align(&self) -> u32 {
             self.align
         }
-        async fn read_at(&self, _off: u64, _buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, _off: u64, _buf: &mut UnfilledBuf) -> DevResult<()> {
             Ok(())
         }
         async fn write_at(&self, _off: u64, _buf: &AlignedBuf) -> DevResult<()> {
@@ -4159,4 +4241,106 @@ fn disk_health_names_and_intent_degraded_count() {
     core.replace_parity_disk(0, MemDev::with_align(disk_len, 4096), fresh_log)
         .unwrap();
     assert_eq!(core.intent_degraded_count(), 1);
+}
+
+#[test]
+fn multi_chunk_degraded_read_failure_on_later_chunk_leaves_buffer_unfilled() {
+    #[derive(Clone)]
+    struct FailAtOffsetDev {
+        inner: MemDev,
+        fail_from_off: Rc<Cell<Option<(u64, DevError)>>>,
+        reads_succeeded: Rc<Cell<usize>>,
+    }
+
+    impl FailAtOffsetDev {
+        fn new(len: usize) -> Self {
+            Self {
+                inner: MemDev::with_align(len, 4096),
+                fail_from_off: Rc::new(Cell::new(None)),
+                reads_succeeded: Rc::new(Cell::new(0)),
+            }
+        }
+    }
+
+    impl BlockDev for FailAtOffsetDev {
+        fn len_bytes(&self) -> u64 {
+            self.inner.len_bytes()
+        }
+        fn io_align(&self) -> u32 {
+            self.inner.io_align()
+        }
+        async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
+            if let Some((min_off, err)) = self.fail_from_off.get()
+                && off >= min_off
+            {
+                return Err(err);
+            }
+            self.inner.read_at(off, buf).await?;
+            self.reads_succeeded.set(self.reads_succeeded.get() + 1);
+            Ok(())
+        }
+        async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+            self.inner.write_at(off, buf).await
+        }
+        async fn flush(&self) -> DevResult<()> {
+            self.inner.flush().await
+        }
+    }
+
+    let disk_len = (2 * SWEEP_CHUNK_BYTES) as usize; // 512 KiB = 2 sweep chunks
+    let region = SWEEP_CHUNK_BYTES;
+    let layout = ArrayLayout::new(region, 2, 1).unwrap();
+    let params = IntentParams::new([0x42; 16], [0x51; 16], region, 2);
+    let ilen = params.device_len_required() as usize;
+
+    let d0 = FailAtOffsetDev::new(disk_len);
+    let d1 = FailAtOffsetDev::new(disk_len);
+    let p0 = FailAtOffsetDev::new(disk_len);
+    let log0 = smol::block_on(IntentLog::create(FailAtOffsetDev::new(ilen), params)).unwrap();
+    let core = ArrayCore::new(
+        layout,
+        DEFAULT_IO_ALIGN,
+        dense_data(vec![d0, d1.clone()]),
+        dense_parity(vec![p0], vec![log0]),
+    )
+    .unwrap();
+
+    let mut w0 = AlignedBuf::new(disk_len);
+    w0.as_mut_slice().fill(0x11);
+    let mut w1 = AlignedBuf::new(disk_len);
+    w1.as_mut_slice().fill(0x22);
+    smol::block_on(core.write(0, 0, &w0)).unwrap();
+    smol::block_on(core.write(1, 0, &w1)).unwrap();
+    smol::block_on(core.settle()).unwrap();
+
+    core.fail_disk(DiskRef::Data(0));
+
+    // Pre-fill the caller's MaybeFilled buffer before invoking degraded read.
+    let mut rbuf = MaybeFilled::new_unfilled(disk_len);
+    rbuf.fill_from_slice(&vec![0xEE; disk_len]);
+    assert!(rbuf.is_filled());
+
+    // Succeed on chunk 0 (off == 0) and fail on chunk 1 (off >= SWEEP_CHUNK_BYTES).
+    let injected = DevError::Io {
+        errno: 5,
+        transient: true,
+    };
+    d1.reads_succeeded.set(0);
+    d1.fail_from_off.set(Some((SWEEP_CHUNK_BYTES, injected)));
+
+    let err = smol::block_on(core.read(0, 0, &mut rbuf)).unwrap_err();
+    assert!(
+        matches!(err, ArrayError::Dev(e) if e == injected),
+        "expected {injected:?}, got {err:?}"
+    );
+    assert_eq!(
+        d1.reads_succeeded.get(),
+        1,
+        "chunk 0 must succeed before chunk 1 fails"
+    );
+    assert!(
+        !rbuf.is_filled(),
+        "failed multi-chunk degraded read must leave MaybeFilled unfilled"
+    );
+    assert!(rbuf.as_filled().is_none());
 }

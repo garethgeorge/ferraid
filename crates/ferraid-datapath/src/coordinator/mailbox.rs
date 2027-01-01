@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use ferraid_core::array::OpKind;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled, UnfilledBuf};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_proto::rpc::{
     ActionPlan, ConfirmFlags, ConflictReason, EventKind, JobAction, PlanAction, RpcErrorCode,
@@ -299,12 +299,12 @@ impl<F: Future> Future for DoorbellWakeFuture<F> {
 }
 
 pub enum VdevOp {
-    /// Guest read carrying a caller-pooled staging buffer filled directly by
-    /// the coordinator and returned in [`IoReply::data`] on both success and
-    /// error for zero-alloc recycling.
+    /// Guest read carrying a caller-pooled write-only staging buffer filled
+    /// directly by the coordinator and returned in [`IoReply::data`] as a
+    /// [`MaybeFilled`] on both success and error for zero-alloc recycling.
     Read {
         off: u64,
-        buf: AlignedBuf,
+        buf: UnfilledBuf,
     },
     /// Guest write carrying a caller-pooled staging buffer returned in
     /// [`IoReply::data`] for immediate recycling.
@@ -319,9 +319,9 @@ pub struct IoReply {
     pub tag: u16,
     /// ublk result convention: bytes transferred, or negative errno.
     pub result: i32,
-    /// Returned caller-owned staging buffer for reads (filled on success; still
-    /// returned on error so the queue recycles it) and writes.
-    pub data: Option<AlignedBuf>,
+    /// Returned caller-owned staging buffer for reads (filled on success,
+    /// unfilled on error — still returned so the queue recycles it) and writes.
+    pub data: Option<MaybeFilled>,
 }
 
 /// Coordinator→queue completion channel built on `DoorbellChannel`. Owned

@@ -293,7 +293,7 @@ impl<D: BlockDev> ArrayCore<D> {
                         ReconstructOutcome::Ready(_) => {
                             let (shards, parity_out) = bufs.members.split_at_mut(n_data);
                             for p in parity_out.iter_mut() {
-                                p.set_len(span);
+                                p.reset_unfilled(span);
                             }
                             self.encode_parity(shards, parity_out)?;
                             // PARITY failure policy: degrade-and-continue. Write
@@ -308,8 +308,10 @@ impl<D: BlockDev> ArrayCore<D> {
                             // ground-truth data and stay valid throughout. A fatal
                             // write error marks that member Failed (self-marked)
                             // and recovery continues on survivors.
-                            self.join_writable_parity(|j, p| p.write(off, &parity_out[j]))
-                                .await?;
+                            self.join_writable_parity(|j, p| {
+                                p.write(off, parity_out[j].as_filled().expect("encoded parity"))
+                            })
+                            .await?;
                             report.bytes_rewritten += span as u64;
                         }
                         ReconstructOutcome::InsufficientParity => {

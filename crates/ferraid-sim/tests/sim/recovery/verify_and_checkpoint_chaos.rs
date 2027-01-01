@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, OpKind, ParityMemberInit};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::checkpoints::{
     DecodedTaskCheckpoints, ResumeDecision, TaskCheckpoint, TaskCheckpoints, TaskKind,
     compute_resume_plan,
@@ -451,9 +451,12 @@ fn assert_overlapping_writers_free_at_offset(
             let off = g_idx * CHUNK;
             let c = core.clone();
             let got = drive(ex, async move {
-                let mut buf = AlignedBuf::new(CHUNK as usize);
-                c.read(failed_v, off, &mut buf).await.unwrap();
-                buf.as_slice().to_vec()
+                let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
+                c.read(failed_v, off, &mut buf)
+                    .await
+                    .unwrap()
+                    .as_slice()
+                    .to_vec()
             });
             assert_eq!(
                 got.as_slice(),

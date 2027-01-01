@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, UnfilledBuf};
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -554,7 +554,7 @@ impl BlockDev for SimDev {
         self.state.borrow().atomic_unit
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         // Phase 1 (issue): validate and consume a fault under a short borrow.
         let fault = {
             let mut st = self.state.borrow_mut();
@@ -584,13 +584,13 @@ impl BlockDev for SimDev {
         if st.dead {
             return Err(DevError::Dead);
         }
-        st.read_into(self.base + off, buf.as_mut_slice());
+        st.read_into(self.base + off, buf.as_mut_slice_for_io());
         if matches!(fault, Some(FaultAction::SilentCorruptRead)) {
             let n = buf.len();
             if n > 0 {
                 let idx = st.rng.random_range(0..n);
                 let bit: u32 = st.rng.random_range(0..8);
-                buf.as_mut_slice()[idx] ^= 1u8 << bit;
+                buf.as_mut_slice_for_io()[idx] ^= 1u8 << bit;
             }
         }
         Ok(())
@@ -1014,7 +1014,7 @@ mod tests {
         let dev = SimDev::new(4096, substream(9, "dev"));
         assert_eq!(dev.io_align(), 512);
 
-        let mut buf = AlignedBuf::new(512);
+        let mut buf = UnfilledBuf::new(512);
         // Misaligned offset.
         assert_eq!(
             block_on(dev.read_at(100, &mut buf)),
@@ -1026,7 +1026,7 @@ mod tests {
             Err(DevError::InvalidRange)
         );
         // Misaligned length.
-        let mut odd = AlignedBuf::new(512);
+        let mut odd = UnfilledBuf::new(512);
         odd.set_len(500);
         assert_eq!(
             block_on(dev.read_at(0, &mut odd)),
@@ -1057,10 +1057,14 @@ mod tests {
         block_on(dev.flush()).unwrap(); // 0x11 now durable
         block_on(dev.write_at(0, &buf_of(0x22, 512))).unwrap(); // cache overrides
 
-        let mut buf = AlignedBuf::new(512);
-        block_on(dev.read_at(0, &mut buf)).unwrap();
+        let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
+        block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_slice().iter().all(|&b| b == 0x22),
+            buf.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0x22),
             "cache wins over durable"
         );
     }
@@ -1073,7 +1077,7 @@ mod tests {
         block_on(dev.flush()).unwrap();
 
         dev.push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
-        let mut buf = AlignedBuf::new(512);
+        let mut buf = UnfilledBuf::new(512);
         assert_eq!(
             block_on(dev.read_at(0, &mut buf)),
             Err(DevError::Io {
@@ -1084,10 +1088,14 @@ mod tests {
 
         // Silent corruption: returned data differs, durable image untouched.
         dev.push_fault(OpKind::Read, FaultAction::SilentCorruptRead);
-        let mut buf = AlignedBuf::new(512);
-        block_on(dev.read_at(0, &mut buf)).unwrap();
+        let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
+        block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_slice().iter().any(|&b| b != 0x33),
+            buf.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .any(|&b| b != 0x33),
             "read data was corrupted"
         );
         assert!(
@@ -1151,7 +1159,7 @@ mod tests {
         // A transient read EIO fires once when a read is issued.
         dev.clear_fault_all(OpKind::Write);
         dev.push_fault(OpKind::Read, FaultAction::ErrIo { transient: true });
-        let mut buf = AlignedBuf::new(512);
+        let mut buf = UnfilledBuf::new(512);
         assert!(block_on(dev.read_at(0, &mut buf)).is_err());
         assert_eq!(dev.fault_fires().transient_eio, 1);
 
@@ -1184,11 +1192,23 @@ mod tests {
         assert!(block_on(dev.write_at(512, &buf_of(0xDD, 512))).is_ok());
 
         // Immediate reads (no power cut!) still see the old bytes.
-        let mut buf = AlignedBuf::new(512);
-        block_on(dev.read_at(0, &mut buf)).unwrap();
-        assert!(buf.as_slice().iter().all(|&b| b == 0xAA));
-        block_on(dev.read_at(512, &mut buf)).unwrap();
-        assert!(buf.as_slice().iter().all(|&b| b == 0xCC));
+        let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
+        block_on(buf.read_from(&dev, 0)).unwrap();
+        assert!(
+            buf.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0xAA)
+        );
+        block_on(buf.read_from(&dev, 512)).unwrap();
+        assert!(
+            buf.as_filled()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .all(|&b| b == 0xCC)
+        );
 
         // Flush succeeds; durable image still has 0xAA at 0 and 0xCC at 512.
         assert!(block_on(dev.flush()).is_ok());

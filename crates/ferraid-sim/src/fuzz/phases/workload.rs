@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
@@ -86,11 +86,12 @@ pub(super) fn probe_stripe_locks(
             let got = h
                 .drive(
                     async move {
-                        let mut buf = AlignedBuf::new(len);
-                        core.read(v, off, &mut buf)
+                        let mut buf = MaybeFilled::new_unfilled(len);
+                        let filled = core
+                            .read(v, off, &mut buf)
                             .await
                             .map_err(|e| e.to_string())?;
-                        Ok::<_, String>(buf.as_slice().to_vec())
+                        Ok::<_, String>(filled.as_slice().to_vec())
                     },
                     what,
                 )?

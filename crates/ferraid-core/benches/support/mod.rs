@@ -14,7 +14,7 @@ use std::future::Future;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DataMemberInit, ParityMemberInit};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, UnfilledBuf};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::{IntentLog, IntentParams};
 use ferraid_core::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
@@ -70,14 +70,14 @@ impl BlockDev for MemDev {
     fn io_align(&self) -> u32 {
         self.align
     }
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         let d = self.data.borrow();
         let off = off as usize;
         let n = buf.len();
         if off + n > d.len() {
             return Err(DevError::InvalidRange);
         }
-        buf.as_mut_slice().copy_from_slice(&d[off..off + n]);
+        buf.as_mut_slice_for_io().copy_from_slice(&d[off..off + n]);
         Ok(())
     }
     async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {

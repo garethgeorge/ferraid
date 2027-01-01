@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayError, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use rand::Rng;
 use rand::seq::{IndexedRandom, SliceRandom};
@@ -134,10 +134,10 @@ fn cancel_rebuild_with_writers(
             for g_idx in 0..total_steps.min(4) {
                 let off = g_idx * step_unit;
                 let len = step_unit.min(vlen - off) as usize;
-                let mut buf = AlignedBuf::new(len);
+                let mut buf = MaybeFilled::new_unfilled(len);
                 match core.read(v, off, &mut buf).await {
-                    Ok(()) if buf.as_slice() == &sh[off as usize..off as usize + len] => {}
-                    Ok(()) => {
+                    Ok(filled) if filled.as_slice() == &sh[off as usize..off as usize + len] => {}
+                    Ok(_) => {
                         out = Err(format!("cancel-rebuild degraded read mismatch at {off}"));
                         break;
                     }

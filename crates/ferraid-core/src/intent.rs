@@ -890,7 +890,7 @@ fn check_alignment<D: BlockDev>(dev: &D) -> Result<(), IntentError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blockdev::DevError;
+    use crate::blockdev::{DevError, UnfilledBuf};
     use crate::format::sealed::CborError;
     use crate::test_support::{MemDev, block_on};
 
@@ -1145,7 +1145,7 @@ mod tests {
             fn io_align(&self) -> u32 {
                 self.0
             }
-            async fn read_at(&self, _off: u64, _buf: &mut AlignedBuf) -> Result<(), DevError> {
+            async fn read_at(&self, _off: u64, _buf: &mut UnfilledBuf) -> Result<(), DevError> {
                 unreachable!()
             }
             async fn write_at(&self, _off: u64, _buf: &AlignedBuf) -> Result<(), DevError> {

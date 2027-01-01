@@ -22,7 +22,7 @@
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth, IntentLocation};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{BlockDev, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::sealed::{FORMAT_VERSION, PAGE_SIZE};
 use ferraid_core::intent::{
@@ -48,11 +48,12 @@ async fn verify_all_exact(
         let mut off = 0u64;
         while off < vlen {
             let chunk = step.min(vlen - off) as usize;
-            let mut buf = AlignedBuf::new(chunk);
-            core.read(v, off, &mut buf)
+            let mut buf = MaybeFilled::new_unfilled(chunk);
+            let filled = core
+                .read(v, off, &mut buf)
                 .await
                 .map_err(|e| format!("read vdev {v} off {off} len {chunk}: {e}"))?;
-            if buf.as_slice() != &shadow[v][off as usize..off as usize + chunk] {
+            if filled.as_slice() != &shadow[v][off as usize..off as usize + chunk] {
                 return Err(format!("content mismatch vdev {v} off {off} len {chunk}"));
             }
             off += chunk as u64;
@@ -223,10 +224,13 @@ fn partial_final_tail_p1_4k_sweep() {
         })
         .unwrap();
         let c = rig.core.clone();
-        let mut straddle = AlignedBuf::new(8192);
+        let mut straddle = MaybeFilled::new_unfilled(8192);
         let got = drive(&mut ex, async move {
-            c.read(0, 124 * 1024, &mut straddle).await.unwrap();
-            straddle.as_slice().to_vec()
+            c.read(0, 124 * 1024, &mut straddle)
+                .await
+                .unwrap()
+                .as_slice()
+                .to_vec()
         });
         assert_eq!(got, shadow[0][124 * 1024..132 * 1024]);
     }

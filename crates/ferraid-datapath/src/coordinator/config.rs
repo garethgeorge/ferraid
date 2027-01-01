@@ -604,7 +604,7 @@ mod tests {
     use crate::disk::member_format::{commit_gpt_member, find_member_gpt_layout, plan_gpt_member};
     use crate::io::uring_dev::UringReactor;
     use crate::test_support::{make_sparse, tempdir};
-    use ferraid_core::blockdev::{AlignedBuf, DevError};
+    use ferraid_core::blockdev::{AlignedBuf, DevError, UnfilledBuf};
     use ferraid_core::config_store::read_best_with_slot;
     use ferraid_core::file_dev::FileDev;
     use ferraid_core::format::sealed::PAGE_SIZE;
@@ -922,7 +922,7 @@ mod tests {
         fn io_align(&self) -> u32 {
             self.inner.io_align()
         }
-        async fn read_at(&self, offset: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+        async fn read_at(&self, offset: u64, buf: &mut UnfilledBuf) -> Result<(), DevError> {
             self.inner.read_at(offset, buf).await
         }
         async fn write_at(&self, offset: u64, buf: &AlignedBuf) -> Result<(), DevError> {
@@ -1216,7 +1216,7 @@ mod tests {
             fn io_align(&self) -> u32 {
                 self.inner.io_align()
             }
-            async fn read_at(&self, offset: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+            async fn read_at(&self, offset: u64, buf: &mut UnfilledBuf) -> Result<(), DevError> {
                 self.inner.read_at(offset, buf).await
             }
             async fn write_at(&self, offset: u64, buf: &AlignedBuf) -> Result<(), DevError> {

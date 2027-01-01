@@ -15,7 +15,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use ferraid_sim::testkit::{self, RigParams, SimRig, drive};
@@ -148,12 +148,12 @@ fn degraded_reads_survive_p_failures() {
                 .await
                 .expect("dead vdev 2 reconstruct-write succeeds under P=2");
 
-            let mut r0 = AlignedBuf::new(4096);
-            let mut r2 = AlignedBuf::new(4096);
-            core.read(0, 0, &mut r0).await.unwrap();
-            core.read(2, 0, &mut r2).await.unwrap();
-            assert!(r0.as_slice().iter().all(|&b| b == 0xAA));
-            assert!(r2.as_slice().iter().all(|&b| b == 0xBB));
+            let mut r0 = MaybeFilled::new_unfilled(4096);
+            let mut r2 = MaybeFilled::new_unfilled(4096);
+            let f0 = core.read(0, 0, &mut r0).await.unwrap();
+            let f2 = core.read(2, 0, &mut r2).await.unwrap();
+            assert!(f0.as_slice().iter().all(|&b| b == 0xAA));
+            assert!(f2.as_slice().iter().all(|&b| b == 0xBB));
         });
     }
     let health = rig.core.health();
@@ -172,9 +172,9 @@ fn degraded_reads_survive_p_failures() {
             let mut buf = AlignedBuf::new(4096);
             buf.as_mut_slice().fill(0xEE);
             core.write(1, 8192, &buf).await.expect("healthy write");
-            let mut back = AlignedBuf::new(4096);
-            core.read(1, 8192, &mut back).await.expect("healthy read");
-            assert!(back.as_slice().iter().all(|&b| b == 0xEE));
+            let mut back = MaybeFilled::new_unfilled(4096);
+            let filled = core.read(1, 8192, &mut back).await.expect("healthy read");
+            assert!(filled.as_slice().iter().all(|&b| b == 0xEE));
 
             // Failing a parity disk drops healthy_parity (1) < missing_data (2):
             // writes to dead vdevs must now fail cleanly with Dead.
@@ -237,7 +237,7 @@ fn beyond_tolerance_fails_cleanly() {
     {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(4096);
+            let mut buf = MaybeFilled::new_unfilled(4096);
             // Dead vdev reads must error, never fabricate.
             assert!(
                 matches!(
@@ -491,11 +491,11 @@ fn replace_disk_with_inflight_read_no_panic() {
         let core = rig.core.clone();
         let out = read_res.clone();
         exe.spawn(async move {
-            let mut buf = AlignedBuf::new(LANE as usize);
+            let mut buf = MaybeFilled::new_unfilled(LANE as usize);
             let res = core
                 .read(0, 0, &mut buf)
                 .await
-                .map(|()| buf.as_slice().to_vec())
+                .map(|b| b.as_slice().to_vec())
                 .map_err(|e| e.to_string());
             *out.borrow_mut() = Some(res);
         });
@@ -952,8 +952,8 @@ fn sim_degraded_read_propagates_transient_fallback_parity_error() {
     {
         let core = rig.core.clone();
         let err = drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(4096);
-            core.read(0, 0, &mut buf).await
+            let mut buf = MaybeFilled::new_unfilled(4096);
+            core.read(0, 0, &mut buf).await.map(|b| b.len())
         })
         .unwrap_err();
         assert!(
@@ -976,9 +976,8 @@ fn sim_degraded_read_propagates_transient_fallback_parity_error() {
     let got = {
         let core = rig.core.clone();
         drive(&mut exe, async move {
-            let mut buf = AlignedBuf::new(4096);
-            core.read(0, 0, &mut buf).await.unwrap();
-            buf.as_slice().to_vec()
+            let mut buf = MaybeFilled::new_unfilled(4096);
+            core.read(0, 0, &mut buf).await.unwrap().as_slice().to_vec()
         })
     };
     assert_eq!(got, shadow[0][..4096]);

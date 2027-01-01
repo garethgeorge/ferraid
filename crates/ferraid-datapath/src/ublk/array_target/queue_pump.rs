@@ -160,21 +160,15 @@ pub(super) fn build_vdev_op_for_ublk(
 
     match op {
         libublk::sys::UBLK_IO_OP_READ => {
-            let pooled = ScratchPool::take_pooled(pool, bytes as usize);
-            Ok(VdevOp::Read {
-                off,
-                buf: pooled.into_inner(),
-            })
+            let buf = pool.borrow_mut().take_unfilled(bytes as usize);
+            Ok(VdevOp::Read { off, buf })
         }
         libublk::sys::UBLK_IO_OP_WRITE => {
-            let mut pooled = ScratchPool::take_pooled(pool, bytes as usize);
-            pooled
-                .as_mut_slice()
-                .copy_from_slice(&io_buf[..bytes as usize]);
-            Ok(VdevOp::Write {
-                off,
-                data: pooled.into_inner(),
-            })
+            let data = pool
+                .borrow_mut()
+                .take_unfilled(bytes as usize)
+                .fill_from_slice(&io_buf[..bytes as usize]);
+            Ok(VdevOp::Write { off, data })
         }
         libublk::sys::UBLK_IO_OP_FLUSH => Ok(VdevOp::Flush),
         _ => {
@@ -234,16 +228,45 @@ impl UblkIoHandler for VdQueueHandler {
             tag,
         }
         .await;
+        let mut result = reply.result;
         if let Some(data) = reply.data {
             // Guard guarantees immediate ScratchPool recycling on BOTH
             // READ and WRITE and across BOTH success and error replies.
-            let returned = PooledBuf::from_buf(&self.pool, data);
-            if is_read && reply.result > 0 {
-                let copy_len = (reply.result as usize)
-                    .min(io_buf.len())
-                    .min(returned.as_slice().len());
-                io_buf[..copy_len].copy_from_slice(&returned.as_slice()[..copy_len]);
+            let returned = PooledBuf::from_maybe_filled(&self.pool, data);
+            if is_read && result > 0 {
+                let want = result as usize;
+                if let Some(filled) = returned.as_filled()
+                    && filled.as_slice().len() >= want
+                    && io_buf.len() >= want
+                {
+                    io_buf[..want].copy_from_slice(&filled.as_slice()[..want]);
+                } else {
+                    debug_assert!(
+                        false,
+                        "ublk READ reply invariant violated: result={result}, filled={:?}, io_buf_len={}",
+                        returned
+                            .as_filled()
+                            .map(ferraid_core::blockdev::AlignedBuf::len),
+                        io_buf.len()
+                    );
+                    log::error!(
+                        "vdev {} READ reply invariant violated: result={result}, filled={:?}, io_buf_len={}",
+                        self.vdev,
+                        returned
+                            .as_filled()
+                            .map(ferraid_core::blockdev::AlignedBuf::len),
+                        io_buf.len()
+                    );
+                    result = -libc::EIO;
+                }
             }
+        } else if is_read && result > 0 {
+            debug_assert!(false, "ublk READ reply missing buffer: result={result}");
+            log::error!(
+                "vdev {} READ reply missing buffer: result={result}",
+                self.vdev
+            );
+            result = -libc::EIO;
         }
         let elapsed_us = t0.elapsed().as_micros() as u64;
         match op {
@@ -252,7 +275,7 @@ impl UblkIoHandler for VdQueueHandler {
             libublk::sys::UBLK_IO_OP_FLUSH => self.guest_telemetry.record_flush_us(elapsed_us),
             _ => {}
         }
-        reply.result
+        result
     }
 }
 

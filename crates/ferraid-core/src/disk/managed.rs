@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use crate::blockdev::{BlockDev, DevError, DevResult};
+use crate::blockdev::{BlockDev, DevError, DevResult, MaybeFilled};
 use crate::disk::metrics::{DiskMetrics, IoOpKind};
 
 /// Update a `Cell<DiskMetrics>` in place without `RefCell`.
@@ -18,6 +18,27 @@ pub(crate) fn update_metrics(metrics: &Cell<DiskMetrics>, f: impl FnOnce(&mut Di
     let mut m = metrics.get();
     f(&mut m);
     metrics.set(m);
+}
+
+fn record_pinned_io_error(
+    metrics: &Cell<DiskMetrics>,
+    op: IoOpKind,
+    offset: u64,
+    err: &DevError,
+    install_gen: u64,
+    current_install_gen: &Cell<u64>,
+    on_fatal: impl FnOnce(&DevError),
+) {
+    let replaced = current_install_gen.get() != install_gen;
+    if !replaced {
+        let mut fatal = false;
+        update_metrics(metrics, |m| {
+            fatal = m.record_io_error(op, offset, err).is_fatal();
+        });
+        if fatal {
+            on_fatal(err);
+        }
+    }
 }
 
 /// Execute one metered, self-failing physical device I/O operation against a
@@ -51,16 +72,51 @@ pub(crate) async fn run_metered_pinned_io<D: BlockDev>(
     });
     let res = io(&dev).await;
     if let Err(ref e) = res {
-        let replaced = current_install_gen.get() != install_gen;
-        if !replaced {
-            let mut fatal = false;
-            update_metrics(metrics, |m| {
-                fatal = m.record_io_error(op, offset, e).is_fatal();
-            });
-            if fatal {
-                on_fatal(e);
-            }
-        }
+        record_pinned_io_error(
+            metrics,
+            op,
+            offset,
+            e,
+            install_gen,
+            current_install_gen,
+            on_fatal,
+        );
+    }
+    res
+}
+
+/// Flattened single-future metered read into a [`MaybeFilled<M>`] that checks
+/// optional lease validity without wrapping an extra `async fn` frame around
+/// [`MaybeFilled::read_from_with`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_metered_pinned_read<D: BlockDev, M>(
+    metrics: &Cell<DiskMetrics>,
+    offset: u64,
+    dev: Option<Rc<D>>,
+    install_gen: u64,
+    current_install_gen: &Cell<u64>,
+    buf: &mut MaybeFilled<M>,
+    meta: M,
+    on_fatal: impl FnOnce(&DevError),
+) -> DevResult<()> {
+    let Some(dev) = dev else {
+        buf.reset_unfilled(buf.len());
+        return Err(DevError::Dead);
+    };
+    let len = buf.len() as u64;
+    let _inflight = InflightGuard::enter(metrics);
+    update_metrics(metrics, |m| m.record_dev_read(len));
+    let res = buf.read_from_with(&*dev, offset, meta).await;
+    if let Err(ref e) = res {
+        record_pinned_io_error(
+            metrics,
+            IoOpKind::Read,
+            offset,
+            e,
+            install_gen,
+            current_install_gen,
+            on_fatal,
+        );
     }
     res
 }
@@ -92,7 +148,7 @@ pub(crate) mod test_helpers {
     use std::rc::Rc;
     use std::task::{Poll, Waker};
 
-    use crate::blockdev::{AlignedBuf, BlockDev, DevResult};
+    use crate::blockdev::{AlignedBuf, BlockDev, DevResult, UnfilledBuf};
     use crate::test_support::TokenDev;
 
     /// Manual async gate allowing tests to park a single device I/O future and
@@ -159,7 +215,7 @@ pub(crate) mod test_helpers {
             self.inner.io_align()
         }
 
-        async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+        async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
             self.read_gate.wait().await?;
             self.inner.read_at(off, buf).await
         }

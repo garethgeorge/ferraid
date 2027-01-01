@@ -34,7 +34,7 @@
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, DiskHealth, ParityMemberInit};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::format::config_page::CONFIG_MIN_BYTES;
@@ -83,11 +83,12 @@ async fn verify_all_against_oracle(
         let mut off = 0u64;
         while off < vlen {
             let chunk = STEP.min(vlen - off) as usize;
-            let mut buf = AlignedBuf::new(chunk);
-            core.read(v, off, &mut buf)
+            let mut buf = MaybeFilled::new_unfilled(chunk);
+            let filled = core
+                .read(v, off, &mut buf)
                 .await
                 .map_err(|e| format!("read vdev {v} off {off} len {chunk}: {e}"))?;
-            if buf.as_slice() != &oracle[v][off as usize..off as usize + chunk] {
+            if filled.as_slice() != &oracle[v][off as usize..off as usize + chunk] {
                 return Err(format!("oracle mismatch on vdev {v} off {off} len {chunk}"));
             }
             off += chunk as u64;

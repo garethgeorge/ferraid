@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DataMemberInit, DiskHealth, ParityMemberInit};
-use ferraid_core::blockdev::{AlignedBuf, BlockDev};
+use ferraid_core::blockdev::{AlignedBuf, BlockDev, MaybeFilled};
 use ferraid_core::checkpoints::{
     DecodedTaskCheckpoints, TaskCheckpoint, TaskCheckpoints, TaskKind,
 };
@@ -85,14 +85,15 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
                 let core = rig.core.clone();
                 let res = drive(&mut ex, async move { core.write(v, off, &buf).await });
                 res.expect("initial write");
-                let mut check = AlignedBuf::new(len);
+                let mut check = MaybeFilled::new_unfilled(len);
                 let core2 = rig.core.clone();
                 let (r, got) = drive(&mut ex, async move {
-                    let r = core2.read(v, off, &mut check).await;
+                    let r = core2.read(v, off, &mut check).await.map(|_| ());
                     (r, check)
                 });
                 r.expect("readback");
-                shadow[v][off as usize..off as usize + len].copy_from_slice(got.as_slice());
+                shadow[v][off as usize..off as usize + len]
+                    .copy_from_slice(got.as_filled().unwrap().as_slice());
                 off += len as u64;
             }
         }
@@ -273,8 +274,8 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         for failed_v in 0..3usize {
             let core = rig.core.clone();
             let res = drive(&mut ex, async move {
-                let mut buf = AlignedBuf::new(CHUNK as usize);
-                core.read(failed_v, 0, &mut buf).await
+                let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
+                core.read(failed_v, 0, &mut buf).await.map(|_| ())
             });
             assert!(
                 res.is_err(),
@@ -285,13 +286,16 @@ fn p3_rs_three_disk_degraded_sequential_rebuild_and_beyond_tolerance() {
         // Reading a STILL-HEALTHY data disk (Data(3)) must still succeed cleanly!
         {
             let core = rig.core.clone();
-            let mut buf = AlignedBuf::new(CHUNK as usize);
+            let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
             let (res, got) = drive(&mut ex, async move {
-                let r = core.read(3, 0, &mut buf).await;
+                let r = core.read(3, 0, &mut buf).await.map(|_| ());
                 (r, buf)
             });
             res.expect("healthy Data(3) still readable even with 4 other disks failed");
-            assert_eq!(got.as_slice(), &shadow[3][..CHUNK as usize]);
+            assert_eq!(
+                got.as_filled().unwrap().as_slice(),
+                &shadow[3][..CHUNK as usize]
+            );
         }
     }
 }
@@ -601,10 +605,10 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
             let off = cpos * CHUNK;
             if off < data_lens[v] {
                 let d = data_devs[v].clone();
-                let mut buf = AlignedBuf::new(CHUNK as usize);
+                let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
                 let got = drive(&mut ex, async move {
-                    d.read_at(off, &mut buf).await.unwrap();
-                    buf
+                    buf.read_from(&d, off).await.unwrap();
+                    buf.into_aligned().unwrap()
                 });
                 shards.push(got.as_slice().to_vec());
             } else {
@@ -628,10 +632,10 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
 
         for j in 0..N_PARITY as usize {
             let p = parity_devs[j].clone();
-            let mut pbuf = AlignedBuf::new(CHUNK as usize);
+            let mut pbuf = MaybeFilled::new_unfilled(CHUNK as usize);
             let got = drive(&mut ex, async move {
-                p.read_at(cpos * CHUNK, &mut pbuf).await.unwrap();
-                pbuf
+                pbuf.read_from(&p, cpos * CHUNK).await.unwrap();
+                pbuf.into_aligned().unwrap()
             });
             assert_eq!(
                 got.as_slice(),
@@ -655,14 +659,14 @@ fn wide_n12_multipage_intent_bitmap_writes_clear_idle_crash_recovery() {
         // Check against durable state (all Phase 1 & Phase 2 writes were flushed by clear_idle!)
         if cpos == 0 || cpos == REGIONS_PER_PAGE + 10 {
             let c = recovered_core.clone();
-            let mut buf = AlignedBuf::new(CHUNK as usize);
+            let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
             let (r, got) = drive(&mut ex, async move {
-                let r = c.read(vdev, cpos * CHUNK, &mut buf).await;
+                let r = c.read(vdev, cpos * CHUNK, &mut buf).await.map(|_| ());
                 (r, buf)
             });
             r.unwrap_or_else(|e| panic!("wide degraded read vdev {vdev} cpos {cpos}: {e}"));
             assert_eq!(
-                got.as_slice(),
+                got.as_filled().unwrap().as_slice(),
                 expected.as_slice(),
                 "wide degraded mismatch vdev {vdev} cpos {cpos}"
             );
@@ -731,8 +735,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
             assert!(matches!(res, Err(ArrayError::InvalidRequest)));
             let c = core.clone();
             let res = drive(&mut ex, async move {
-                let mut rb = AlignedBuf::new(512);
-                c.read(1, 256, &mut rb).await
+                let mut rb = MaybeFilled::new_unfilled(512);
+                c.read(1, 256, &mut rb).await.map(|_| ())
             });
             assert!(matches!(res, Err(ArrayError::InvalidRequest)));
         }
@@ -760,8 +764,8 @@ fn mixed_512e_4kn_alignment_and_ragged_zero_extension() {
         {
             let c = core.clone();
             let res = drive(&mut ex, async move {
-                let mut b = AlignedBuf::new(512);
-                c.read(0, data_lens[0], &mut b).await
+                let mut b = MaybeFilled::new_unfilled(512);
+                c.read(0, data_lens[0], &mut b).await.map(|_| ())
             });
             assert!(matches!(res, Err(ArrayError::InvalidRequest)));
         }
@@ -1297,12 +1301,12 @@ fn simulated_coordinator_lifecycle_races_on_executor() {
                             }
                         }
                         6..=8 => {
-                            let mut buf = AlignedBuf::new(CHUNK as usize);
-                            if c.read(v, off, &mut buf).await.is_ok() {
+                            let mut buf = MaybeFilled::new_unfilled(CHUNK as usize);
+                            if let Ok(filled) = c.read(v, off, &mut buf).await {
                                 let exp =
                                     &sh.borrow()[v][off as usize..off as usize + CHUNK as usize];
                                 assert_eq!(
-                                    buf.as_slice(),
+                                    filled.as_slice(),
                                     exp,
                                     "seed {seed}: concurrent read mismatch v={v} off={off}"
                                 );

@@ -22,7 +22,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-use ferraid_core::blockdev::{AlignedBuf, DevError};
+use ferraid_core::blockdev::{AlignedBuf, DevError, MaybeFilled};
 use ferraid_core::disk::DiskMetrics;
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{
@@ -187,9 +187,12 @@ fn concurrent_write_parity0_transient_err_rolls_back_parity1_and_pins_unsettled(
     let read_back = {
         let core = rig.core.clone();
         drive(&mut ex, async move {
-            let mut rbuf = AlignedBuf::new(4096);
-            core.read(0, 0, &mut rbuf).await.expect("read");
-            rbuf.as_slice().to_vec()
+            let mut rbuf = MaybeFilled::new_unfilled(4096);
+            core.read(0, 0, &mut rbuf)
+                .await
+                .expect("read")
+                .as_slice()
+                .to_vec()
         })
     };
     assert_eq!(
@@ -287,9 +290,12 @@ fn concurrent_write_3p_mixed_transient_fatal_and_ok_rolls_back_higher_parity() {
     let read_back = drive(&mut ex, {
         let c = rig.core.clone();
         async move {
-            let mut rbuf = AlignedBuf::new(4096);
-            c.read(0, 0, &mut rbuf).await.expect("read");
-            rbuf.as_slice().to_vec()
+            let mut rbuf = MaybeFilled::new_unfilled(4096);
+            c.read(0, 0, &mut rbuf)
+                .await
+                .expect("read")
+                .as_slice()
+                .to_vec()
         }
     });
     assert_eq!(read_back, &shadows[0][..4096]);
@@ -348,11 +354,12 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     let got = drive(&mut ex, {
         let c = rig.core.clone();
         async move {
-            let mut rbuf = AlignedBuf::new(STEP as usize);
+            let mut rbuf = MaybeFilled::new_unfilled(STEP as usize);
             c.read(1, 0, &mut rbuf)
                 .await
-                .expect("degraded read with Q fallback");
-            rbuf.as_slice().to_vec()
+                .expect("degraded read with Q fallback")
+                .as_slice()
+                .to_vec()
         }
     });
     assert_eq!(got, &shadows[1][..STEP as usize]);
@@ -415,11 +422,12 @@ fn minimal_parity_decode_p_fatal_falls_back_to_q_preserving_survivors_and_skippi
     let got2 = drive(&mut ex, {
         let c = rig2.core.clone();
         async move {
-            let mut rbuf = AlignedBuf::new(STEP as usize);
+            let mut rbuf = MaybeFilled::new_unfilled(STEP as usize);
             c.read(0, STEP, &mut rbuf)
                 .await
-                .expect("2-erasure fallback read via P+Q");
-            rbuf.as_slice().to_vec()
+                .expect("2-erasure fallback read via P+Q")
+                .as_slice()
+                .to_vec()
         }
     });
     assert_eq!(got2, &shadows2[0][STEP as usize..(2 * STEP) as usize]);

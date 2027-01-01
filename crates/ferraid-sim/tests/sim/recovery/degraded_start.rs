@@ -15,7 +15,7 @@
 //! disk's frozen bytes — the opposite of the Absent policy pinned here.
 
 use ferraid_core::array::ArrayCore;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_sim::testkit::{RigParams, SimRig, drive};
 use ferraid_sim::{FaultAction, OpKind, SimDev, SimExecutor, sim_test_seed, substream};
@@ -101,17 +101,17 @@ fn absent_data_recover_reconstructs_from_survivors() {
         drive(&mut exe, async move {
             // The absent vdev reconstructs the ORIGINAL data — proof that
             // recovery reconstructed rather than folding the corrupt placeholder.
-            let mut back = AlignedBuf::new(CHUNK as usize);
-            core.read(0, 0, &mut back).await.expect("degraded read");
+            let mut back = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = core.read(0, 0, &mut back).await.expect("degraded read");
             assert_eq!(
-                back.as_slice(),
+                filled.as_slice(),
                 &p0[..],
                 "absent vdev must reconstruct original data, not the corrupt placeholder"
             );
             // Survivor is read directly.
-            let mut b1 = AlignedBuf::new(CHUNK as usize);
-            core.read(1, 0, &mut b1).await.expect("survivor read");
-            assert_eq!(b1.as_slice(), &p1[..]);
+            let mut b1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let f1 = core.read(1, 0, &mut b1).await.expect("survivor read");
+            assert_eq!(f1.as_slice(), &p1[..]);
         });
     }
 
@@ -168,9 +168,9 @@ fn absent_beyond_parity_is_unrecoverable_but_starts() {
         let core = rig.core.clone();
         let p2 = p2.clone();
         drive(&mut exe, async move {
-            let mut back = AlignedBuf::new(CHUNK as usize);
-            core.read(2, 0, &mut back).await.expect("survivor read");
-            assert_eq!(back.as_slice(), &p2[..]);
+            let mut back = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = core.read(2, 0, &mut back).await.expect("survivor read");
+            assert_eq!(filled.as_slice(), &p2[..]);
         });
     }
 }
@@ -245,16 +245,16 @@ fn degraded_start_failed_data_reconstructs_from_authoritative_parity() {
         let core = rig.core.clone();
         let (p0_deg, p1) = (p0_deg.clone(), p1.clone());
         drive(&mut exe, async move {
-            let mut back = AlignedBuf::new(CHUNK as usize);
-            core.read(0, 0, &mut back).await.expect("degraded read");
+            let mut back = MaybeFilled::new_unfilled(CHUNK as usize);
+            let filled = core.read(0, 0, &mut back).await.expect("degraded read");
             assert_eq!(
-                back.as_slice(),
+                filled.as_slice(),
                 &p0_deg[..],
                 "reconstructed read of Failed data[0] must preserve degraded write from parity"
             );
-            let mut b1 = AlignedBuf::new(CHUNK as usize);
-            core.read(1, 0, &mut b1).await.expect("survivor read");
-            assert_eq!(b1.as_slice(), &p1[..]);
+            let mut b1 = MaybeFilled::new_unfilled(CHUNK as usize);
+            let f1 = core.read(1, 0, &mut b1).await.expect("survivor read");
+            assert_eq!(f1.as_slice(), &p1[..]);
         });
     }
 }
@@ -264,7 +264,7 @@ mod degraded_param_fuzz {
     use std::rc::Rc;
 
     use ferraid_core::array::{ArrayCore, ArrayError, DiskHealth};
-    use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError};
+    use ferraid_core::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled};
     use ferraid_core::disk_ref::DiskRef;
     use ferraid_core::intent::IntentLog;
     use ferraid_core::layout::{align_down, align_up};
@@ -1275,7 +1275,7 @@ mod degraded_param_fuzz {
                 }
 
                 // Unrecoverable span on absent disk fails cleanly with Dead.
-                let mut dead_buf = AlignedBuf::new(g.io_align as usize);
+                let mut dead_buf = MaybeFilled::new_unfilled(g.io_align as usize);
                 let err = c
                     .read(g.tall_idx, 0, &mut dead_buf)
                     .await
@@ -1284,22 +1284,27 @@ mod degraded_param_fuzz {
 
                 // Tall absent disk's final partial tail (where P short absent
                 // disks zero-extend!) reconstructs exact shadow bytes!
-                let mut tail_buf = AlignedBuf::new(tall_last_len);
-                c.read(g.tall_idx, tall_last_off, &mut tail_buf)
+                let mut tail_buf = MaybeFilled::new_unfilled(tall_last_len);
+                let filled_tail = c
+                    .read(g.tall_idx, tall_last_off, &mut tail_buf)
                     .await
                     .expect("tall absent disk final partial tail must reconstruct");
-                assert_eq!(tail_buf.as_slice(), &sh_tall_tail[..]);
+                assert_eq!(filled_tail.as_slice(), &sh_tall_tail[..]);
 
                 // Healthy survivor serves every byte (including partial tail).
                 let vlen = g.data_lens[survivor_idx];
                 let mut off = 0u64;
                 while off < vlen {
                     let len = align_down((vlen - off).min(g.step_unit), g.io_align as u64) as usize;
-                    let mut buf = AlignedBuf::new(len);
-                    c.read(survivor_idx, off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(len);
+                    let filled = c
+                        .read(survivor_idx, off, &mut buf)
                         .await
                         .expect("healthy survivor read");
-                    assert_eq!(buf.as_slice(), &sh_surv[off as usize..off as usize + len]);
+                    assert_eq!(
+                        filled.as_slice(),
+                        &sh_surv[off as usize..off as usize + len]
+                    );
                     off += len as u64;
                 }
             });

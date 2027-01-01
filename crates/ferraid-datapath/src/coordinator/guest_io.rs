@@ -2,13 +2,13 @@
 //! `ferraid-coord`.
 //!
 //! Zero-allocation guest buffer contract:
-//! - Both `VdevOp::Read { off, buf }` and `VdevOp::Write { off, data }` arrive
-//!   carrying a caller-pooled `AlignedBuf` checked out from the ublk queue
-//!   thread's `ScratchPool`.
-//! - `handle_io` serves `VdevOp::Read` directly into `buf` (zero
-//!   `AlignedBuf::new` per guest READ) and ALWAYS returns `Some(buf)` in
-//!   `IoReply::data` on BOTH success and error so the queue recycles it
-//!   immediately.
+//! - `VdevOp::Read { off, buf }` carries a caller-pooled write-only
+//!   `UnfilledBuf` and `VdevOp::Write { off, data }` carries a filled
+//!   `AlignedBuf`, both checked out from the ublk queue thread's `ScratchPool`.
+//! - `handle_io` wraps `buf` into `MaybeFilled::from_unfilled(buf)`, serves
+//!   `VdevOp::Read` directly into it (zero `AlignedBuf::new` per guest READ),
+//!   and ALWAYS returns `Some(mf)` in `IoReply::data` on BOTH success and error
+//!   so the queue recycles it immediately.
 //! - Normal healthy reads/writes/flushes perform zero `CoreSnapshot`
 //!   publications; only rare fault/intent-degraded transitions, degraded-mode
 //!   reconstructions, errors, and explicit `Settle` barriers refresh the
@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 
 use ferraid_core::array::{ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 
 use super::mailbox::{IoReply, QueueBridge, VdevOp};
 use super::{CoordState, Core};
@@ -35,11 +35,11 @@ async fn exec_read(
     core: &Core,
     vdev: usize,
     off: u64,
-    mut buf: AlignedBuf,
-) -> (i32, Option<AlignedBuf>) {
+    mut buf: MaybeFilled,
+) -> (i32, Option<MaybeFilled>) {
     let len = buf.len() as i32;
     let result = match core.read(vdev, off, &mut buf).await {
-        Ok(()) => len,
+        Ok(_) => len,
         Err(e) => {
             log::warn!("read vdev {vdev} off {off}: {e}");
             err_to_result(&e)
@@ -53,7 +53,7 @@ async fn exec_write(
     vdev: usize,
     off: u64,
     data: AlignedBuf,
-) -> (i32, Option<AlignedBuf>) {
+) -> (i32, Option<MaybeFilled>) {
     let result = match core.write(vdev, off, &data).await {
         Ok(()) => data.len() as i32,
         Err(e) => {
@@ -61,7 +61,10 @@ async fn exec_write(
             err_to_result(&e)
         }
     };
-    (result, Some(data))
+    (
+        result,
+        Some(MaybeFilled::from_unfilled(data.into_unfilled())),
+    )
 }
 
 async fn exec_flush(core: &Core, vdev: usize) -> i32 {
@@ -75,9 +78,11 @@ async fn exec_flush(core: &Core, vdev: usize) -> i32 {
 }
 
 #[cfg(test)]
-pub(super) async fn handle_io(core: &Core, vdev: usize, op: VdevOp) -> (i32, Option<AlignedBuf>) {
+pub(super) async fn handle_io(core: &Core, vdev: usize, op: VdevOp) -> (i32, Option<MaybeFilled>) {
     match op {
-        VdevOp::Read { off, buf } => exec_read(core, vdev, off, buf).await,
+        VdevOp::Read { off, buf } => {
+            exec_read(core, vdev, off, MaybeFilled::from_unfilled(buf)).await
+        }
         VdevOp::Write { off, data } => exec_write(core, vdev, off, data).await,
         VdevOp::Flush => (exec_flush(core, vdev).await, None),
     }
@@ -88,7 +93,7 @@ impl CoordState {
         &self,
         tag: u16,
         result: i32,
-        data: Option<AlignedBuf>,
+        data: Option<MaybeFilled>,
         is_degraded_read: bool,
         reply: &QueueBridge,
     ) {
@@ -125,8 +130,10 @@ impl CoordState {
         if self.jobs.recovery.running() {
             debug_assert!(false, "guest IO during recovery (no vdevs should exist)");
             let data = match op {
-                VdevOp::Read { buf, .. } => Some(buf),
-                VdevOp::Write { data, .. } => Some(data),
+                VdevOp::Read { buf, .. } => Some(MaybeFilled::from_unfilled(buf)),
+                VdevOp::Write { data, .. } => {
+                    Some(MaybeFilled::from_unfilled(data.into_unfilled()))
+                }
                 VdevOp::Flush => None,
             };
             reply.complete(IoReply {
@@ -142,7 +149,7 @@ impl CoordState {
                     reply.complete(IoReply {
                         tag,
                         result: -libc::EROFS,
-                        data: Some(data),
+                        data: Some(MaybeFilled::from_unfilled(data.into_unfilled())),
                     });
                     return;
                 }
@@ -167,7 +174,8 @@ impl CoordState {
                     .is_some_and(|h| h != DiskHealth::Healthy);
                 self.spawn(async move {
                     let _guest_io_guard = guest_io_guard;
-                    let (result, data) = exec_read(&state.core, vdev, off, buf).await;
+                    let (result, data) =
+                        exec_read(&state.core, vdev, off, MaybeFilled::from_unfilled(buf)).await;
                     state.finish_guest_io(tag, result, data, is_degraded_read, &reply);
                 });
             }
@@ -229,7 +237,11 @@ mod tests {
         std::mem::size_of::<F>()
     }
 
-    fn read_fut_size<'a, F: Future>(_: fn(&'a Core, usize, u64, AlignedBuf) -> F) -> usize {
+    fn read_fut_size<'a, F: Future>(_: fn(&'a Core, usize, u64, MaybeFilled) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    fn write_fut_size<'a, F: Future>(_: fn(&'a Core, usize, u64, AlignedBuf) -> F) -> usize {
         std::mem::size_of::<F>()
     }
 
@@ -240,7 +252,7 @@ mod tests {
     #[test]
     fn guest_io_future_sizes_stay_compact() {
         let read_sz = read_fut_size(exec_read);
-        let write_sz = read_fut_size(exec_write);
+        let write_sz = write_fut_size(exec_write);
         let flush_sz = flush_fut_size(exec_flush);
         let handle_sz = future_size(handle_io);
         println!(

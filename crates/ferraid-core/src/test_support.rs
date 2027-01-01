@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, UnfilledBuf};
 
 /// Drive a `ferraid-core` future to completion in unit tests.
 pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
@@ -80,12 +80,12 @@ impl BlockDev for MemDev {
         self.align
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         if let Some(err) = self.fail_read.get() {
             return Err(err);
         }
         let (start, end) = self.check(off, buf.len())?;
-        buf.as_mut_slice()
+        buf.as_mut_slice_for_io()
             .copy_from_slice(&self.data.borrow()[start..end]);
         Ok(())
     }
@@ -133,7 +133,7 @@ impl BlockDev for TokenDev {
         self.inner.io_align()
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         self.inner.read_at(off, buf).await
     }
 

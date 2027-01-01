@@ -10,7 +10,7 @@ use crate::disk::probe::ScanConfig;
 use crate::test_support::{AttachedSet, make_sparse, tempdir};
 
 use ferraid_core::array::{DiskHealth, OpKind};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, UnfilledBuf};
 use ferraid_core::checkpoints::{TaskCheckpoint, TaskCheckpoints, TaskKind};
 use ferraid_core::config_store::{ConfigMirror, ReplicaId};
 use ferraid_core::file_dev::FileDev;
@@ -76,11 +76,15 @@ pub(super) fn read_vdev(
         vdev,
         VdevOp::Read {
             off,
-            buf: AlignedBuf::new(len as usize),
+            buf: UnfilledBuf::new(len as usize),
         },
     );
     let bytes = (reply.result >= 0)
-        .then(|| reply.data.map(|b| b.as_slice().to_vec()))
+        .then(|| {
+            reply
+                .data
+                .and_then(|b| b.as_filled().map(|a| a.as_slice().to_vec()))
+        })
         .flatten();
     (reply.result, bytes)
 }
@@ -329,10 +333,10 @@ fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
 
     assert_eq!(write_vdev(&boot.handle, 0, 0, 0xAB, 8192), 8192);
 
-    // 1. Success path: coordinator writes directly into caller's AlignedBuf
-    //    and returns the EXACT same allocation pointer.
-    let read_buf = AlignedBuf::new(8192);
-    let expected_ptr = read_buf.as_ptr();
+    // 1. Success path: coordinator writes directly into caller's UnfilledBuf
+    //    and returns the EXACT same allocation address.
+    let read_buf = UnfilledBuf::new(8192);
+    let expected_addr = read_buf.addr();
     let ok_reply = send_io(
         &boot.handle,
         0,
@@ -345,8 +349,8 @@ fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
     let returned_ok = ok_reply
         .data
         .expect("READ success must return caller buffer");
-    assert_eq!(returned_ok.as_ptr(), expected_ptr);
-    assert_eq!(returned_ok.as_slice(), &[0xAB; 8192]);
+    assert_eq!(returned_ok.addr(), expected_addr);
+    assert_eq!(returned_ok.as_filled().unwrap().as_slice(), &[0xAB; 8192]);
 
     // 2. Error path (out-of-range offset): coordinator MUST still return the
     //    exact same buffer so the ublk queue recycles it into ScratchPool.
@@ -355,14 +359,15 @@ fn guest_read_reuses_caller_buffer_on_both_success_and_error() {
         0,
         VdevOp::Read {
             off: fx.p1_len + 4096,
-            buf: returned_ok,
+            buf: returned_ok.into_unfilled(),
         },
     );
     assert!(err_reply.result < 0);
     let returned_err = err_reply
         .data
         .expect("READ error must STILL return caller buffer for recycling");
-    assert_eq!(returned_err.as_ptr(), expected_ptr);
+    assert_eq!(returned_err.addr(), expected_addr);
+    assert!(!returned_err.is_filled());
 
     stop_clean(boot);
 }

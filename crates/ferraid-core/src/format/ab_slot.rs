@@ -16,7 +16,7 @@
 
 use core::fmt;
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled};
 use crate::format::sealed::{
     Codec, FrameError, PAGE_SIZE, PageRole, SealedFrame, aligned_frame_len, is_all_zero,
 };
@@ -180,7 +180,7 @@ impl AbSlot {
     ) -> DevResult<[SlotRead<C::Value, C::Error>; 2]> {
         let dev_len = dev.len_bytes();
         let max_slot = usize::try_from(layout.slot_bytes).unwrap_or(usize::MAX);
-        let mut page0 = AlignedBuf::new(PAGE_SIZE);
+        let mut page0 = MaybeFilled::new_unfilled(PAGE_SIZE);
         let mut out = [SlotRead::OutOfRange, SlotRead::OutOfRange];
 
         for slot in Slot::ALL {
@@ -191,30 +191,27 @@ impl AbSlot {
             {
                 continue;
             }
-            dev.read_at(off, &mut page0).await?;
-            if is_all_zero(page0.as_slice()) {
+            page0.read_from(dev, off).await?;
+            let page0_bytes = page0.as_filled().expect("read_from returned Ok").as_slice();
+            if is_all_zero(page0_bytes) {
                 out[slot.index()] = SlotRead::Blank;
                 continue;
             }
-            let plen = match SealedFrame::inspect_header::<C::Error>(
-                page0.as_slice(),
-                layout.role,
-                max_slot,
-            ) {
-                Ok(n) => n,
-                Err(e) => {
-                    out[slot.index()] = SlotRead::Corrupt(e);
-                    continue;
-                }
-            };
+            let plen =
+                match SealedFrame::inspect_header::<C::Error>(page0_bytes, layout.role, max_slot) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        out[slot.index()] = SlotRead::Corrupt(e);
+                        continue;
+                    }
+                };
             let Some(aligned_len) = aligned_frame_len(plen) else {
                 out[slot.index()] = SlotRead::Corrupt(FrameError::PayloadTooLarge(plen as u32));
                 continue;
             };
             if aligned_len == PAGE_SIZE {
                 out[slot.index()] =
-                    match SealedFrame::decode_aligned::<C>(layout.role, page0.as_slice(), max_slot)
-                    {
+                    match SealedFrame::decode_aligned::<C>(layout.role, page0_bytes, max_slot) {
                         Ok(v) => SlotRead::Valid(v),
                         Err(e) => SlotRead::Corrupt(e),
                     };
@@ -228,11 +225,12 @@ impl AbSlot {
                 continue;
             }
             let tail_len = aligned_len - PAGE_SIZE;
-            let mut tail = AlignedBuf::new(tail_len);
-            dev.read_at(off + PAGE_SIZE as u64, &mut tail).await?;
+            let mut tail = MaybeFilled::new_unfilled(tail_len);
+            tail.read_from(dev, off + PAGE_SIZE as u64).await?;
+            let tail_bytes = tail.as_filled().expect("read_from returned Ok").as_slice();
             let mut full = Vec::with_capacity(aligned_len);
-            full.extend_from_slice(page0.as_slice());
-            full.extend_from_slice(tail.as_slice());
+            full.extend_from_slice(page0_bytes);
+            full.extend_from_slice(tail_bytes);
             out[slot.index()] = match SealedFrame::decode_aligned::<C>(layout.role, &full, max_slot)
             {
                 Ok(v) => SlotRead::Valid(v),

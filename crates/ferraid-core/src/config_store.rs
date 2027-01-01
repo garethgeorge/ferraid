@@ -1613,7 +1613,7 @@ impl<D: BlockDev, T> ConfigMirror<D, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blockdev::AlignedBuf;
+    use crate::blockdev::{AlignedBuf, UnfilledBuf};
     use crate::format::sealed::{PageRole, SealedFrame};
     use crate::meta::{
         ARRAY_META_FORMAT_VERSION, ConfigPlacement, DEFAULT_IO_ALIGN, MemberMeta, MemberRoleSpec,
@@ -2385,7 +2385,7 @@ mod tests {
             fn io_align(&self) -> u32 {
                 self.inner.io_align()
             }
-            async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> Result<(), DevError> {
+            async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> Result<(), DevError> {
                 self.inner.read_at(off, buf).await
             }
             async fn write_at(&self, off: u64, buf: &AlignedBuf) -> Result<(), DevError> {

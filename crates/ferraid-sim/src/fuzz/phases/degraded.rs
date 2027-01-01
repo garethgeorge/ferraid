@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::DiskHealth;
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentLog;
 use rand::Rng;
@@ -322,7 +322,7 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
         let abs = absent_data;
         testkit::try_drive(&mut exe, async move {
             for (v, pay) in pays.iter().enumerate() {
-                let mut buf = AlignedBuf::new(pay.len());
+                let mut buf = MaybeFilled::new_unfilled(pay.len());
                 if abs.contains(&v) {
                     if core.read(v, 0, &mut buf).await.is_ok() {
                         return Err(format!(
@@ -330,10 +330,11 @@ pub(in crate::fuzz) fn beyond_tolerance_scratch_check(h: &mut Harness) -> Result
                         ));
                     }
                 } else {
-                    core.read(v, 0, &mut buf)
+                    let filled = core
+                        .read(v, 0, &mut buf)
                         .await
                         .map_err(|e| format!("beyond-tolerance survivor read vdev {v}: {e}"))?;
-                    if buf.as_slice() != pay.as_slice() {
+                    if filled.as_slice() != pay.as_slice() {
                         return Err(format!("beyond-tolerance survivor vdev {v} data corrupted"));
                     }
                 }
@@ -600,10 +601,10 @@ pub(in crate::fuzz) fn degraded_crash_phase(
         let (dr, rerr) = (degraded_reads.clone(), read_err.clone());
         h.exe.spawn(async move {
             for (vd, off, len) in plan {
-                let mut buf = AlignedBuf::new(len);
+                let mut buf = MaybeFilled::new_unfilled(len);
                 match core.read(vd, off, &mut buf).await {
-                    Ok(()) => {
-                        if buf.as_slice() != &shadows[vd][off as usize..off as usize + len] {
+                    Ok(filled) => {
+                        if filled.as_slice() != &shadows[vd][off as usize..off as usize + len] {
                             *rerr.borrow_mut() = Some(format!(
                                 "degraded read of failed vdev {vd} off {off} diverged from \
                                  the frozen shadow under concurrent survivor writes"
@@ -846,11 +847,12 @@ pub(in crate::fuzz) fn degraded_crash_phase(
                 async move {
                     let mut out = Vec::new();
                     for l in lanes2.iter() {
-                        let mut buf = AlignedBuf::new(l.payload.len());
-                        core.read(l.vdev, l.off, &mut buf)
+                        let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                        let filled = core
+                            .read(l.vdev, l.off, &mut buf)
                             .await
                             .map_err(|e| format!("post-recovery read: {e}"))?;
-                        out.push(buf.as_slice().to_vec());
+                        out.push(filled.as_slice().to_vec());
                     }
                     Ok::<_, String>(out)
                 },

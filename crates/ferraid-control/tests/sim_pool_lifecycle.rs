@@ -52,7 +52,7 @@ use ferraid_control::control::pool_service::{
     cleanup_orphan_runtime_with_backend, udev_link_lookup,
 };
 use ferraid_core::array::{DiskHealth, OpKind};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled, UnfilledBuf};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::meta::{ConfigPlacement, Guid, MemberRole, MemberState};
 use ferraid_datapath::coordinator::{
@@ -99,7 +99,7 @@ fn make_sparse(path: &Path, len: u64) {
     f.set_len(len).unwrap();
 }
 
-fn io_roundtrip(handle: &CoordHandle, vdev: usize, op: VdevOp) -> (i32, Option<AlignedBuf>) {
+fn io_roundtrip(handle: &CoordHandle, vdev: usize, op: VdevOp) -> (i32, Option<MaybeFilled>) {
     let bridge = QueueBridge::new().unwrap();
     handle.send(CoordMsg::Io {
         vdev,
@@ -133,9 +133,12 @@ fn write_vdev(handle: &CoordHandle, vdev: usize, off: u64, fill: u8, len: usize)
 }
 
 fn read_vdev(handle: &CoordHandle, vdev: usize, off: u64, len: usize) -> (i32, Option<Vec<u8>>) {
-    let buf = AlignedBuf::new(len);
+    let buf = UnfilledBuf::new(len);
     let (rc, data) = io_roundtrip(handle, vdev, VdevOp::Read { off, buf });
-    (rc, data.map(|b| b.as_slice().to_vec()))
+    (
+        rc,
+        data.and_then(|b| b.as_filled().map(|a| a.as_slice().to_vec())),
+    )
 }
 
 fn flush_vdev(handle: &CoordHandle, vdev: usize) -> i32 {

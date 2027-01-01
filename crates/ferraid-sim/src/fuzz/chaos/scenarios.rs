@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ferraid_core::array::{ArrayError, DiskHealth};
-use ferraid_core::blockdev::AlignedBuf;
+use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 use ferraid_core::disk_ref::DiskRef;
 use ferraid_core::intent::IntentError;
 use rand::Rng;
@@ -186,11 +186,12 @@ pub(super) fn chaos_fault_storm_scenario(
             async move {
                 let mut out = Vec::new();
                 for l in lanes2.iter() {
-                    let mut buf = AlignedBuf::new(l.payload.len());
-                    core.read(l.vdev, l.off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                    let filled = core
+                        .read(l.vdev, l.off, &mut buf)
                         .await
                         .map_err(|e| format!("chaos storm read: {e}"))?;
-                    out.push(buf.as_slice().to_vec());
+                    out.push(filled.as_slice().to_vec());
                 }
                 Ok::<_, String>(out)
             },
@@ -377,11 +378,12 @@ pub(super) fn chaos_mid_rebuild_parity_scenario(
             async move {
                 let mut out = Vec::new();
                 for l in lanes2.iter() {
-                    let mut buf = AlignedBuf::new(l.payload.len());
-                    core.read(l.vdev, l.off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                    let filled = core
+                        .read(l.vdev, l.off, &mut buf)
                         .await
                         .map_err(|e| format!("chaos mid-rebuild read: {e}"))?;
-                    out.push(buf.as_slice().to_vec());
+                    out.push(filled.as_slice().to_vec());
                 }
                 Ok::<_, String>(out)
             },
@@ -746,11 +748,12 @@ pub(super) fn chaos_cascaded_rebuild_scenario(
             async move {
                 let mut out = Vec::new();
                 for l in lanes2.iter() {
-                    let mut buf = AlignedBuf::new(l.payload.len());
-                    core.read(l.vdev, l.off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                    let filled = core
+                        .read(l.vdev, l.off, &mut buf)
                         .await
                         .map_err(|e| format!("chaos cascade read: {e}"))?;
-                    out.push(buf.as_slice().to_vec());
+                    out.push(filled.as_slice().to_vec());
                 }
                 Ok::<_, String>(out)
             },
@@ -904,11 +907,12 @@ pub(super) fn chaos_reordered_cache_scenario(
             async move {
                 let mut out = Vec::new();
                 for l in lanes2.iter() {
-                    let mut buf = AlignedBuf::new(l.payload.len());
-                    core.read(l.vdev, l.off, &mut buf)
+                    let mut buf = MaybeFilled::new_unfilled(l.payload.len());
+                    let filled = core
+                        .read(l.vdev, l.off, &mut buf)
                         .await
                         .map_err(|e| format!("reordered-cache read: {e}"))?;
-                    out.push(buf.as_slice().to_vec());
+                    out.push(filled.as_slice().to_vec());
                 }
                 Ok::<_, String>(out)
             },

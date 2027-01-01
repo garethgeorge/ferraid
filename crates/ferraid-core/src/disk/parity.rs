@@ -30,8 +30,10 @@ use std::rc::Rc;
 
 use crate::array::DiskHealth;
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
-use crate::disk::managed::{InflightGuard, run_metered_pinned_io, update_metrics};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled, UnfilledBuf};
+use crate::disk::managed::{
+    InflightGuard, run_metered_pinned_io, run_metered_pinned_read, update_metrics,
+};
 use crate::disk::metrics::{DiskMetrics, IoOpKind};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
@@ -101,7 +103,7 @@ impl<D: BlockDev> BlockDev for IntentMeteredDev<D> {
         self.inner.io_align()
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    async fn read_at(&self, off: u64, buf: &mut UnfilledBuf) -> DevResult<()> {
         let _inflight = InflightGuard::enter(&self.metrics);
         let len = buf.len() as u64;
         self.bump(|m| m.record_intent_read(len));
@@ -307,13 +309,22 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         }
     }
 
-    pub(crate) async fn read(self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
-        let Some(dev) = self.dev_if_valid() else {
-            return Err(DevError::Dead);
-        };
+    pub(crate) fn read_with<M>(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         self.disk
-            .read_pinned_dev(self.install_gen, dev, off, buf)
-            .await
+            .read_pinned_dev(self.install_gen, self.dev_if_valid(), off, buf, meta)
+    }
+
+    pub(crate) fn read(
+        self,
+        off: u64,
+        buf: &mut MaybeFilled,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
+        self.read_with(off, buf, ())
     }
 
     pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
@@ -924,24 +935,23 @@ impl<D: BlockDev> ParityDiskManager<D> {
         self.flush_pinned_dev(install_gen, dev).await
     }
 
-    fn read_pinned_dev(
+    fn read_pinned_dev<M>(
         &self,
         install_gen: u64,
-        dev: Rc<D>,
+        dev: Option<Rc<D>>,
         off: u64,
-        buf: &mut AlignedBuf,
+        buf: &mut MaybeFilled<M>,
+        meta: M,
     ) -> impl std::future::Future<Output = DevResult<()>> {
-        let len = buf.len() as u64;
-        run_metered_pinned_io(
+        run_metered_pinned_read(
             &self.metrics,
-            IoOpKind::Read,
             off,
-            len,
             dev,
             install_gen,
             &self.install_gen,
+            buf,
+            meta,
             |e| self.mark_failed(e),
-            async move |d| d.read_at(off, buf).await,
         )
     }
 
@@ -1251,7 +1261,7 @@ mod tests {
         p_wg.arm();
         i_wg.arm();
         let lease_a = mgr.as_writable().expect("writable lease for A");
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let wbuf = AlignedBuf::new(4096);
         let mut r_fut = Box::pin(lease_a.read(0, &mut rbuf));
         let mut w_fut = Box::pin(lease_a.write(0, &wbuf));
@@ -1315,7 +1325,7 @@ mod tests {
         let h0 = mgr.as_healthy().expect("gen-0 healthy lease");
         let w0 = mgr.as_writable().expect("gen-0 writable lease");
 
-        let mut rbuf = AlignedBuf::new(4096);
+        let mut rbuf = MaybeFilled::new_unfilled(4096);
         let wbuf = AlignedBuf::new(4096);
 
         // 1. After fail(), read/write/flush all return DevError::Dead on both leases.
