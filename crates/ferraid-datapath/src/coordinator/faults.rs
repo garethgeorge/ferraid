@@ -184,7 +184,7 @@ impl CoordState {
         if record_runtime {
             self.record_runtime_disk_failures(&guids);
         }
-        match self.persist_failed_members(guids, true).await {
+        match Box::pin(self.persist_failed_members(guids, true)).await {
             Ok(_) => Ok(()),
             Err((named, e)) => {
                 let what = if record_runtime {

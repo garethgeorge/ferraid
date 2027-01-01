@@ -24,12 +24,14 @@ impl<D: BlockDev> ArrayCore<D> {
         self.data[vdev].note_guest_read(buf.len() as u64);
 
         let Some(lease) = self.data[vdev].as_healthy() else {
-            return self.degraded_read(vdev, off, buf).await;
+            return Box::pin(self.degraded_read(vdev, off, buf)).await;
         };
 
         match lease.read_no_fail(off, buf).await {
             Ok(()) => Ok(()),
-            Err(e) if e.is_fatal() => self.heal_or_degraded_read(vdev, lease, off, buf, e).await,
+            Err(e) if e.is_fatal() => {
+                Box::pin(self.heal_or_degraded_read(vdev, lease, off, buf, e)).await
+            }
             Err(e) => Err(e.into()),
         }
     }

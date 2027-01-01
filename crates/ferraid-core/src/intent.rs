@@ -753,7 +753,7 @@ impl<D: BlockDev> IntentLog<D> {
                 return Ok(());
             }
         }
-        self.persist_bit_op(regions, BitOp::Set).await?;
+        Box::pin(self.persist_bit_op(regions, BitOp::Set)).await?;
         Ok(())
     }
 

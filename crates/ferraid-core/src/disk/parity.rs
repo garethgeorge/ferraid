@@ -924,13 +924,13 @@ impl<D: BlockDev> ParityDiskManager<D> {
         self.flush_pinned_dev(install_gen, dev).await
     }
 
-    async fn read_pinned_dev(
+    fn read_pinned_dev(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &mut AlignedBuf,
-    ) -> DevResult<()> {
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         let len = buf.len() as u64;
         run_metered_pinned_io(
             &self.metrics,
@@ -941,18 +941,17 @@ impl<D: BlockDev> ParityDiskManager<D> {
             install_gen,
             &self.install_gen,
             |e| self.mark_failed(e),
-            async |d| d.read_at(off, buf).await,
+            async move |d| d.read_at(off, buf).await,
         )
-        .await
     }
 
-    async fn write_pinned_dev(
+    fn write_pinned_dev(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &AlignedBuf,
-    ) -> DevResult<()> {
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         run_metered_pinned_io(
             &self.metrics,
             IoOpKind::Write,
@@ -962,12 +961,15 @@ impl<D: BlockDev> ParityDiskManager<D> {
             install_gen,
             &self.install_gen,
             |e| self.mark_failed(e),
-            async |d| d.write_at(off, buf).await,
+            async move |d| d.write_at(off, buf).await,
         )
-        .await
     }
 
-    async fn flush_pinned_dev(&self, install_gen: u64, dev: Rc<D>) -> DevResult<()> {
+    fn flush_pinned_dev(
+        &self,
+        install_gen: u64,
+        dev: Rc<D>,
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         run_metered_pinned_io(
             &self.metrics,
             IoOpKind::Flush,
@@ -979,7 +981,6 @@ impl<D: BlockDev> ParityDiskManager<D> {
             |e| self.mark_failed(e),
             async |d| d.flush().await,
         )
-        .await
     }
 }
 

@@ -129,7 +129,7 @@ impl<D: BlockDev> ArrayCore<D> {
         match healthy_outcome {
             HealthyWriteOutcome::Committed => Ok(()),
             HealthyWriteOutcome::FailoverToDegraded => {
-                self.degraded_write_locked(vdev, off, data, regions).await
+                Box::pin(self.degraded_write_locked(vdev, off, data, regions)).await
             }
         }
     }
@@ -316,70 +316,100 @@ impl<D: BlockDev> ArrayCore<D> {
         }
         let batch = self.write_parities_concurrently(off, targets).await;
         if let Some(e) = batch.first_transient_err {
-            // Data write and EVERY parity slot `k in 0..MAX_PARITY` where
-            // `batch.wrote[k]` is true landed, while at least one parity write
-            // failed transiently. Because parity writes ran concurrently, a
-            // higher-index parity (e.g. `k = 1`) may have succeeded even when
-            // `k = 0` failed transiently — so iterate ALL `k in 0..MAX_PARITY`
-            // (never `..failed_j`), roll back data + every written parity
-            // concurrently (drain-all!) under the held stripe lock, and pin
-            // `regions` in `parity_unsettled` so `clear_idle` preserves dirty
-            // bits across crashes if rollback itself hits a fault.
-            {
-                let code = self.code.borrow();
-                let d_slot = disk.slot();
-                for (k, slot) in active_parity.iter_mut().enumerate() {
-                    if batch.wrote[k]
-                        && let Some((p_lease, buf)) = slot
-                    {
-                        let _ = code.apply_delta(
-                            d_slot,
-                            p_lease.kind(),
-                            delta.as_slice(),
-                            buf.as_mut_slice(),
-                        );
-                    }
-                }
-            }
-            let mut orig_data = delta;
-            crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
-
-            let (data_rb_res, parity_rb_res) = join2(
-                opt_future(
-                    data_lease
-                        .is_valid()
-                        .then(|| data_lease.write(off, &orig_data)),
-                ),
-                join_parity_opt(self.parity.len(), |k| {
-                    if !batch.wrote[k] {
-                        return None;
-                    }
-                    active_parity[k]
-                        .as_ref()
-                        .filter(|(p_lease, _)| p_lease.is_valid())
-                        .map(|(p_lease, buf)| p_lease.write(off, buf))
-                }),
-            )
+            return Box::pin(self.rollback_healthy_write(
+                vdev,
+                data_lease,
+                off,
+                data,
+                regions,
+                delta,
+                active_parity,
+                batch.wrote,
+                e,
+            ))
             .await;
-            if let Some(Err(de)) = data_rb_res {
-                // Fatal errors already self-marked `disk` Failed; transient
-                // rollback errors leave `disk` out of sync with parity, so fail
-                // it explicitly to prevent silent degraded-read / RMW corruption.
-                data_lease.mark_failed_if_valid(&de);
-            }
-            for (k, res) in parity_rb_res.into_iter().enumerate() {
-                if let Some(Err(pe)) = res
-                    && let Some((p_lease, _)) = &active_parity[k]
-                {
-                    p_lease.mark_failed_if_valid(&pe);
-                }
-            }
-            self.dirty.borrow_mut().pin_unsettled_range(regions);
-            return Err(e.into());
         }
         // `delta` and `active_parity` return to `self.scratch` automatically via `PooledBuf::drop`.
 
         Ok(HealthyWriteOutcome::Committed)
+    }
+
+    /// Cold rollback path after a transient parity write error on a healthy
+    /// RMW write. Kept out-of-line and boxed so healthy writes do not carry
+    /// rollback `join2`/`join_parity_opt` state in their async frame.
+    #[allow(clippy::too_many_arguments)]
+    async fn rollback_healthy_write<'a>(
+        &'a self,
+        vdev: usize,
+        data_lease: HealthyData<'a, D>,
+        off: u64,
+        data: &AlignedBuf,
+        regions: Range<u64>,
+        mut orig_data: PooledBuf<'a>,
+        mut active_parity: [Option<(WritableParity<'a, D>, PooledBuf<'a>)>; MAX_PARITY],
+        wrote: [bool; MAX_PARITY],
+        err: DevError,
+    ) -> Result<HealthyWriteOutcome, ArrayError> {
+        let disk = &self.data[vdev];
+        // Data write and EVERY parity slot `k in 0..MAX_PARITY` where
+        // `wrote[k]` is true landed, while at least one parity write failed
+        // transiently. Because parity writes ran concurrently, a higher-index
+        // parity (e.g. `k = 1`) may have succeeded even when `k = 0` failed
+        // transiently — so iterate ALL `k in 0..MAX_PARITY` (never `..failed_j`),
+        // roll back data + every written parity concurrently (drain-all!) under
+        // the held stripe lock, and pin `regions` in `parity_unsettled` so
+        // `clear_idle` preserves dirty bits across crashes if rollback itself
+        // hits a fault.
+        {
+            let code = self.code.borrow();
+            let d_slot = disk.slot();
+            for (k, slot) in active_parity.iter_mut().enumerate() {
+                if wrote[k]
+                    && let Some((p_lease, buf)) = slot
+                {
+                    let _ = code.apply_delta(
+                        d_slot,
+                        p_lease.kind(),
+                        orig_data.as_slice(),
+                        buf.as_mut_slice(),
+                    );
+                }
+            }
+        }
+        crate::parity::xor_into(orig_data.as_mut_slice(), data.as_slice());
+
+        let (data_rb_res, parity_rb_res) = join2(
+            opt_future(
+                data_lease
+                    .is_valid()
+                    .then(|| data_lease.write(off, &orig_data)),
+            ),
+            join_parity_opt(self.parity.len(), |k| {
+                if !wrote[k] {
+                    return None;
+                }
+                active_parity[k]
+                    .as_ref()
+                    .filter(|(p_lease, _)| p_lease.is_valid())
+                    .map(|(p_lease, buf)| p_lease.write(off, buf))
+            }),
+        )
+        .await;
+        if let Some(Err(de)) = data_rb_res {
+            // Fatal errors already self-marked `disk` Failed; transient
+            // rollback errors leave `disk` out of sync with parity, so fail
+            // it explicitly to prevent silent degraded-read / RMW corruption.
+            data_lease.mark_failed_if_valid(&de);
+        }
+        for (k, res) in parity_rb_res.into_iter().enumerate() {
+            if let Some(Err(pe)) = res
+                && let Some((p_lease, _)) = &active_parity[k]
+            {
+                p_lease.mark_failed_if_valid(&pe);
+            }
+        }
+        self.dirty.borrow_mut().pin_unsettled_range(regions);
+        Err(err.into())
     }
 
     /// Roll back every parity slot in `wrote_parity` to the old parity encoded

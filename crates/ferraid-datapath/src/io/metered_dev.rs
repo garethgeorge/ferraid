@@ -324,25 +324,22 @@ impl BlockDev for MeteredUringDev {
         self.inner.io_align()
     }
 
-    async fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> DevResult<()> {
+    fn read_at(&self, off: u64, buf: &mut AlignedBuf) -> impl Future<Output = DevResult<()>> {
         self.timed(
             AtomicIoClassHist::record_read_us,
             self.inner.read_at(off, buf),
         )
-        .await
     }
 
-    async fn write_at(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    fn write_at(&self, off: u64, buf: &AlignedBuf) -> impl Future<Output = DevResult<()>> {
         self.timed(
             AtomicIoClassHist::record_write_us,
             self.inner.write_at(off, buf),
         )
-        .await
     }
 
-    async fn flush(&self) -> DevResult<()> {
+    fn flush(&self) -> impl Future<Output = DevResult<()>> {
         self.timed(AtomicIoClassHist::record_flush_us, self.inner.flush())
-            .await
     }
 }
 

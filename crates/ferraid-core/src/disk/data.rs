@@ -717,14 +717,14 @@ impl<D: BlockDev> DataDiskManager<D> {
 
     // ---- private pinned I/O primitives ------------------------------------
 
-    async fn read_pinned_inner(
+    fn read_pinned_inner(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &mut AlignedBuf,
         fail_on_fatal: bool,
-    ) -> DevResult<()> {
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         let len = buf.len() as u64;
         run_metered_pinned_io(
             &self.metrics,
@@ -734,36 +734,33 @@ impl<D: BlockDev> DataDiskManager<D> {
             dev,
             install_gen,
             &self.install_gen,
-            |e| {
+            move |e| {
                 if fail_on_fatal {
                     self.mark_failed(e);
                 }
             },
-            async |d| d.read_at(off, buf).await,
+            async move |d| d.read_at(off, buf).await,
         )
-        .await
     }
 
-    async fn read_pinned(
+    fn read_pinned(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &mut AlignedBuf,
-    ) -> DevResult<()> {
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         self.read_pinned_inner(install_gen, dev, off, buf, true)
-            .await
     }
 
-    async fn read_pinned_no_fail(
+    fn read_pinned_no_fail(
         &self,
         install_gen: u64,
         dev: Rc<D>,
         off: u64,
         buf: &mut AlignedBuf,
-    ) -> DevResult<()> {
+    ) -> impl std::future::Future<Output = DevResult<()>> {
         self.read_pinned_inner(install_gen, dev, off, buf, false)
-            .await
     }
 
     async fn read_zero_extended_pinned(
