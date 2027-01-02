@@ -12,13 +12,16 @@
 
 use std::ops::Range;
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, PooledBuf, ScratchPool};
+use crate::blockdev::{
+    AlignedBuf, BlockDev, DevError, MaybeFilled, PooledBuf, parity_update_in_place,
+};
 use crate::disk::WritableParity;
 use crate::disk::data::HealthyData;
-use crate::parity::{MAX_DATA_DISKS, MAX_PARITY, Parities, UpdateRequest};
+use crate::disk::shard::{ShardKind, ShardMeta, ShardSlot, SlotId};
+use crate::parity::{MAX_PARITY, Parities};
 use crate::sync::join::{join2, opt_future};
 
-use super::reconstruct::{ParityMask, ParityReadState};
+use super::reconstruct::ParityMask;
 use super::{ArrayCore, ArrayError, join_parity_mut, join_parity_opt};
 
 /// RAII guard stamping `regions` on every exit path from a write (dropped
@@ -43,6 +46,12 @@ enum HealthyWriteOutcome {
     Committed,
     FailoverToDegraded,
 }
+
+/// Pooled stripe-scoped shard slot used by RMW and degraded writes.
+type PooledShardSlot<'a> = ShardSlot<PooledBuf<'a, ShardMeta>>;
+type ActiveParity<'a, D> = [Option<(WritableParity<'a, D>, PooledShardSlot<'a>)>; MAX_PARITY];
+type ParityWriteTargets<'a, D> =
+    [Option<(WritableParity<'a, D>, &'a PooledShardSlot<'a>)>; MAX_PARITY];
 
 /// Classified result of a concurrent parity write fan-out.
 struct ParityWriteBatch {
@@ -144,12 +153,12 @@ impl<D: BlockDev> ArrayCore<D> {
     async fn write_parities_concurrently<'a>(
         &'a self,
         off: u64,
-        targets: [Option<(WritableParity<'a, D>, &'a AlignedBuf)>; MAX_PARITY],
+        targets: ParityWriteTargets<'a, D>,
     ) -> ParityWriteBatch {
         let parity_write_res = join_parity_opt(self.parity.len(), |j| {
             targets[j]
                 .filter(|(p_lease, _)| p_lease.is_valid())
-                .map(|(p_lease, buf)| p_lease.write(off, buf))
+                .map(|(p_lease, slot)| p_lease.write_encoded(off, slot))
         })
         .await;
 
@@ -203,19 +212,20 @@ impl<D: BlockDev> ArrayCore<D> {
         // parity slots stay `None` and are never read, written, or rolled back.
         // Scratch buffers come from the recycle pool via RAII `PooledBuf`;
         // full reads overwrite any reused contents.
-        let mut old_data = ScratchPool::take_pooled(&self.scratch, len);
-        let mut active_parity: [Option<(WritableParity<'_, D>, PooledBuf<'_>)>; MAX_PARITY] =
-            [const { None }; MAX_PARITY];
+        let mut old_data = ShardSlot::new_data(disk.slot(), PooledBuf::take(&self.scratch, len));
+        let mut active_parity: ActiveParity<'_, D> = [const { None }; MAX_PARITY];
         for (j, p) in self.parity.iter().enumerate() {
             if let Some(p_lease) = p.as_writable() {
-                let buf = ScratchPool::take_pooled(&self.scratch, len);
+                let buf =
+                    ShardSlot::new_parity(p_lease.kind(), PooledBuf::take(&self.scratch, len));
                 active_parity[j] = Some((p_lease, buf));
             }
         }
         let (data_read_res, parity_read_res) = join2(
-            data_lease.read(off, &mut old_data),
+            old_data.read_data(data_lease, off, len),
             join_parity_mut(&mut active_parity[..self.parity.len()], |_, slot| {
-                slot.as_mut().map(|(p_lease, buf)| p_lease.read(off, buf))
+                slot.as_mut()
+                    .map(|(p_lease, buf)| buf.read_parity(*p_lease, off, len))
             }),
         )
         .await;
@@ -259,21 +269,27 @@ impl<D: BlockDev> ArrayCore<D> {
         // Fold `old ^ new` directly into every leased writable parity buffer
         // in one register-fused pass without mutating `old_data` (preserving
         // it intact for cold rollback if a parity write fails transiently).
-        let old = old_data.as_filled().expect("data read succeeded");
-        let mut parity_targets: Parities<Option<&mut [u8]>> = Parities::default();
-        for (p_lease, buf) in active_parity.iter_mut().flatten() {
-            parity_targets[p_lease.kind()] = Some(
-                buf.as_filled_mut()
-                    .expect("parity read succeeded")
-                    .as_mut_slice(),
-            );
+        let old = old_data
+            .survivor_buf(SlotId::Data(disk.slot()), off, len)
+            .expect("data read succeeded");
+        let mut parity_targets: Parities<Option<(&mut MaybeFilled<ShardMeta>, ShardMeta)>> =
+            Parities::default();
+        for (p_lease, p_slot) in active_parity.iter_mut().flatten() {
+            parity_targets[p_lease.kind()] = Some(p_slot.into_parity_update_target(
+                p_lease.kind(),
+                off,
+                len,
+                ShardKind::Survivor,
+                ShardKind::Encoded,
+            ));
         }
-        self.code.update(UpdateRequest {
-            slot: disk.slot(),
-            old: old.as_slice(),
-            new: data.as_slice(),
-            parity: parity_targets,
-        })?;
+        parity_update_in_place(
+            &self.code,
+            disk.slot(),
+            old.as_slice(),
+            data.as_slice(),
+            parity_targets,
+        )?;
         // Stamp regions BEFORE issuing `data_lease.write` and again on every
         // exit path (via `_stamp_guard`, which drops BEFORE `_guard` releases
         // the stripe lock and strictly before `_write_gate`): guarantees
@@ -308,11 +324,10 @@ impl<D: BlockDev> ArrayCore<D> {
         #[cfg(feature = "canary-ignore-write-error")]
         let _ = data_lease.write(off, data).await;
 
-        let mut targets: [Option<(WritableParity<'_, D>, &AlignedBuf)>; MAX_PARITY] =
-            [const { None }; MAX_PARITY];
+        let mut targets: ParityWriteTargets<'_, D> = [const { None }; MAX_PARITY];
         for (j, slot) in active_parity.iter().enumerate() {
-            if let Some((p_lease, buf)) = slot {
-                targets[j] = Some((*p_lease, buf.as_filled().expect("parity filled")));
+            if let Some((p_lease, p_slot)) = slot {
+                targets[j] = Some((*p_lease, p_slot));
             }
         }
         let batch = self.write_parities_concurrently(off, targets).await;
@@ -346,12 +361,13 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         data: &AlignedBuf,
         regions: Range<u64>,
-        orig_data: PooledBuf<'a>,
-        mut active_parity: [Option<(WritableParity<'a, D>, PooledBuf<'a>)>; MAX_PARITY],
+        orig_data: PooledShardSlot<'a>,
+        mut active_parity: ActiveParity<'a, D>,
         wrote: [bool; MAX_PARITY],
         err: DevError,
     ) -> Result<HealthyWriteOutcome, ArrayError> {
         let disk = &self.data[vdev];
+        let len = data.len();
         // Data write and EVERY parity slot `k in 0..MAX_PARITY` where
         // `wrote[k]` is true landed, while at least one parity write failed
         // transiently. Because parity writes ran concurrently, a higher-index
@@ -361,36 +377,58 @@ impl<D: BlockDev> ArrayCore<D> {
         // the held stripe lock, and pin `regions` in `parity_unsettled` so
         // `clear_idle` preserves dirty bits across crashes if rollback itself
         // hits a fault.
-        let orig = orig_data.as_filled().expect("orig_data filled");
-        let mut parity_targets: Parities<Option<&mut [u8]>> = Parities::default();
+        let orig = orig_data
+            .survivor_buf(SlotId::Data(disk.slot()), off, len)
+            .expect("orig_data filled");
+        let mut parity_targets: Parities<Option<(&mut MaybeFilled<ShardMeta>, ShardMeta)>> =
+            Parities::default();
         for (k, slot) in active_parity.iter_mut().enumerate() {
             if wrote[k]
-                && let Some((p_lease, buf)) = slot
+                && let Some((p_lease, p_slot)) = slot
             {
-                parity_targets[p_lease.kind()] =
-                    Some(buf.as_filled_mut().expect("parity filled").as_mut_slice());
+                parity_targets[p_lease.kind()] = Some(p_slot.into_parity_update_target(
+                    p_lease.kind(),
+                    off,
+                    len,
+                    ShardKind::Encoded,
+                    ShardKind::Survivor,
+                ));
             }
         }
-        let res = self.code.update(UpdateRequest {
-            slot: disk.slot(),
-            old: data.as_slice(),
-            new: orig.as_slice(),
-            parity: parity_targets,
-        });
-        debug_assert_eq!(res, Ok(()));
+        let rb_update_res = parity_update_in_place(
+            &self.code,
+            disk.slot(),
+            data.as_slice(),
+            orig.as_slice(),
+            parity_targets,
+        );
+        debug_assert_eq!(rb_update_res, Ok(()));
+        let parity_rb_ok = rb_update_res.is_ok();
+        if !parity_rb_ok {
+            log::error!("healthy write rollback parity update failed: {rb_update_res:?}");
+            for (k, slot) in active_parity.iter().enumerate() {
+                if wrote[k]
+                    && let Some((p_lease, _)) = slot
+                {
+                    p_lease.mark_failed_if_valid(&DevError::Dead);
+                }
+            }
+        }
 
         let (data_rb_res, parity_rb_res) = join2(
-            opt_future(data_lease.is_valid().then(|| data_lease.write(off, orig))),
+            opt_future(
+                data_lease
+                    .is_valid()
+                    .then(|| data_lease.write_survivor(off, &orig_data)),
+            ),
             join_parity_opt(self.parity.len(), |k| {
-                if !wrote[k] {
+                if !wrote[k] || !parity_rb_ok {
                     return None;
                 }
                 active_parity[k]
                     .as_ref()
                     .filter(|(p_lease, _)| p_lease.is_valid())
-                    .map(|(p_lease, buf)| {
-                        p_lease.write(off, buf.as_filled().expect("parity filled"))
-                    })
+                    .map(|(p_lease, p_slot)| p_lease.write_survivor(off, p_slot))
             }),
         )
         .await;
@@ -412,19 +450,20 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Roll back every parity slot in `wrote_parity` to the old parity encoded
-    /// from `member_bufs[..n]`, failing any parity slot whose rollback write
+    /// from `member_slots[..n]`, failing any parity slot whose rollback write
     /// errors (fatal or transient) so surviving parities never diverge online.
     async fn rollback_degraded_parities(
         &self,
         off: u64,
-        member_bufs: &mut [PooledBuf<'_>],
+        span: usize,
+        member_slots: &mut [PooledShardSlot<'_>],
         writable_leases: &[Option<WritableParity<'_, D>>; MAX_PARITY],
         wrote_parity: &[bool; MAX_PARITY],
     ) {
         let n = self.data.len();
-        let (data_bufs, parity_bufs) = member_bufs.split_at_mut(n);
+        let (data_slots, parity_slots) = member_slots.split_at_mut(n);
         if self
-            .encode_parity_with_override(data_bufs, None, parity_bufs)
+            .encode_parity_with_override(off, span, data_slots, None, parity_slots)
             .is_err()
         {
             fail_parity_leases(writable_leases, &DevError::Dead, |k| wrote_parity[k]);
@@ -436,7 +475,7 @@ impl<D: BlockDev> ArrayCore<D> {
             }
             writable_leases[k]
                 .filter(|p_lease| p_lease.is_valid())
-                .map(|p_lease| p_lease.write(off, parity_bufs[k].as_filled().expect("encoded")))
+                .map(|p_lease| p_lease.write_encoded(off, &parity_slots[k]))
         })
         .await;
         for (k, res) in parity_rb_res.into_iter().enumerate() {
@@ -477,17 +516,13 @@ impl<D: BlockDev> ArrayCore<D> {
         let len = data.len();
         let n = self.data.len();
         let p = self.parity.len();
-        let total = n + p;
 
         // Capture a generation-pinned `WritableData` lease if `vdev` is
         // `Rebuilding` (returns `None` for `Failed` / `Absent`; preserved if
         // `data_rebuild_step` concurrently promotes `Rebuilding -> Healthy`).
         let spare_lease = self.data[vdev].as_writable();
 
-        let mut member_bufs: Vec<PooledBuf<'_>> = (0..total)
-            .map(|_| ScratchPool::take_pooled(&self.scratch, len))
-            .collect();
-        let mut reconstructed = [false; MAX_DATA_DISKS + MAX_PARITY];
+        let mut member_slots = self.take_pooled_member_slots(len);
         let reconstructed_count = self
             .reconstruct_span_into(
                 off,
@@ -495,8 +530,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ParityMask::NONE,
                 Some(vdev),
                 Some(vdev),
-                &mut member_bufs,
-                &mut reconstructed[..total],
+                &mut member_slots,
             )
             .await?;
 
@@ -505,11 +539,13 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         {
-            let (data_bufs, parity_bufs) = member_bufs.split_at_mut(n);
+            let (data_slots, parity_slots) = member_slots.split_at_mut(n);
             self.encode_parity_with_override(
-                data_bufs,
+                off,
+                len,
+                data_slots,
                 Some((vdev, data.as_slice())),
-                parity_bufs,
+                parity_slots,
             )?;
         }
 
@@ -523,12 +559,11 @@ impl<D: BlockDev> ArrayCore<D> {
 
         let mut writable_leases: [Option<WritableParity<'_, D>>; MAX_PARITY] =
             [const { None }; MAX_PARITY];
-        let mut targets: [Option<(WritableParity<'_, D>, &AlignedBuf)>; MAX_PARITY] =
-            [const { None }; MAX_PARITY];
+        let mut targets: ParityWriteTargets<'_, D> = [const { None }; MAX_PARITY];
         for (j, pm) in self.parity.iter().enumerate() {
             if let Some(p_lease) = pm.as_writable() {
                 writable_leases[j] = Some(p_lease);
-                targets[j] = Some((p_lease, member_bufs[n + j].as_filled().expect("encoded")));
+                targets[j] = Some((p_lease, &member_slots[n + j]));
             }
         }
         let batch = self.write_parities_concurrently(off, targets).await;
@@ -536,22 +571,23 @@ impl<D: BlockDev> ArrayCore<D> {
         if let Some(dev_err) = batch.first_transient_err {
             if batch.wrote.iter().any(|&w| w) {
                 if reconstructed_count > 0 {
-                    // `missing >= 2`: `member_bufs[..n]` still holds the complete
+                    // `missing >= 2`: `member_slots[..n]` still holds the complete
                     // reconstructed old data codeword; roll back every written
                     // parity so surviving parities stay mutually consistent.
                     self.rollback_degraded_parities(
                         off,
-                        &mut member_bufs,
+                        len,
+                        &mut member_slots,
                         &writable_leases,
                         &batch.wrote,
                     )
                     .await;
                 } else {
                     // `missing == 1`: we skipped parity reads on the fast path.
-                    // Try reading one unwritten strictly-Healthy parity `u` to
-                    // recover `old_vdev` and roll back every written parity so
-                    // surviving healthy parities (and any `Rebuilding` `vdev`)
-                    // never diverge online without a crash.
+                    // Try reading one unwritten strictly-Healthy parity `u`
+                    // (stamping `Survivor` while other parities remain `Encoded`,
+                    // which `into_parity_solve_role` treats as `Absent`) to
+                    // recover `old_vdev` and roll back every written parity.
                     let mut recovered_old = false;
                     for u in 0..p {
                         if batch.wrote[u] {
@@ -560,31 +596,28 @@ impl<D: BlockDev> ArrayCore<D> {
                         let Some(u_lease) = self.parity[u].as_healthy() else {
                             continue;
                         };
-                        if u_lease.read(off, member_bufs[n + u].as_mut()).await.is_ok() {
-                            let mut dp = [true; MAX_DATA_DISKS];
-                            dp[vdev] = false;
-                            let mut ps = [ParityReadState::Unread; MAX_PARITY];
-                            ps[u] = ParityReadState::Present;
-                            let mut rec = [false; MAX_DATA_DISKS + MAX_PARITY];
-                            rec[vdev] = true;
-                            if self
+                        if member_slots[n + u]
+                            .read_parity(u_lease, off, len)
+                            .await
+                            .is_ok()
+                            && self
                                 .reconstruct_codeword_sync(
-                                    &mut member_bufs,
-                                    &dp[..n],
-                                    &ps[..p],
-                                    &rec[..total],
+                                    off,
+                                    len,
+                                    &mut member_slots,
+                                    ParityMask::NONE,
                                 )
                                 .is_ok()
-                            {
-                                recovered_old = true;
-                                break;
-                            }
+                        {
+                            recovered_old = true;
+                            break;
                         }
                     }
                     if recovered_old {
                         self.rollback_degraded_parities(
                             off,
-                            &mut member_bufs,
+                            len,
+                            &mut member_slots,
                             &writable_leases,
                             &batch.wrote,
                         )
@@ -618,7 +651,8 @@ impl<D: BlockDev> ArrayCore<D> {
                 if reconstructed_count > 0 {
                     self.rollback_degraded_parities(
                         off,
-                        &mut member_bufs,
+                        len,
+                        &mut member_slots,
                         &writable_leases,
                         &batch.wrote,
                     )

@@ -1058,13 +1058,9 @@ mod tests {
         block_on(dev.write_at(0, &buf_of(0x22, 512))).unwrap(); // cache overrides
 
         let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
-        block_on(buf.read_from(&dev, 0)).unwrap();
+        let filled = block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0x22),
+            filled.as_slice().iter().all(|&b| b == 0x22),
             "cache wins over durable"
         );
     }
@@ -1089,13 +1085,9 @@ mod tests {
         // Silent corruption: returned data differs, durable image untouched.
         dev.push_fault(OpKind::Read, FaultAction::SilentCorruptRead);
         let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
-        block_on(buf.read_from(&dev, 0)).unwrap();
+        let filled = block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .any(|&b| b != 0x33),
+            filled.as_slice().iter().any(|&b| b != 0x33),
             "read data was corrupted"
         );
         assert!(
@@ -1193,22 +1185,10 @@ mod tests {
 
         // Immediate reads (no power cut!) still see the old bytes.
         let mut buf = ferraid_core::blockdev::MaybeFilled::new_unfilled(512);
-        block_on(buf.read_from(&dev, 0)).unwrap();
-        assert!(
-            buf.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0xAA)
-        );
-        block_on(buf.read_from(&dev, 512)).unwrap();
-        assert!(
-            buf.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0xCC)
-        );
+        let filled = block_on(buf.read_from(&dev, 0)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0xAA));
+        let filled = block_on(buf.read_from(&dev, 512)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0xCC));
 
         // Flush succeeds; durable image still has 0xAA at 0 and 0xCC at 512.
         assert!(block_on(dev.flush()).is_ok());

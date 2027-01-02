@@ -106,7 +106,7 @@ pub(crate) async fn run_metered_pinned_read<D: BlockDev, M>(
     let len = buf.len() as u64;
     let _inflight = InflightGuard::enter(metrics);
     update_metrics(metrics, |m| m.record_dev_read(len));
-    let res = buf.read_from_with(&*dev, offset, meta).await;
+    let res = buf.read_from_with(&*dev, offset, meta).await.map(|_| ());
     if let Err(ref e) = res {
         record_pinned_io_error(
             metrics,

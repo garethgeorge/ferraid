@@ -11,7 +11,6 @@ use crate::blockdev::BlockDev;
 use crate::layout::SWEEP_CHUNK_BYTES;
 
 use super::status::{OpKind, OpUnit, Progress};
-use super::sweep::MemberCodewordBufs;
 use super::{ArrayCore, ArrayError, ParityMask, ReconstructOutcome, SurvivorDataPolicy};
 
 /// Mid-region resume cursor when a byte-bounded recovery step pauses partway
@@ -171,7 +170,6 @@ impl<D: BlockDev> ArrayCore<D> {
     ) -> Result<RecoveryReport, ArrayError> {
         let buf_len = self.sweep_buf_len();
         let n_data = self.data.len();
-        let n_parity = self.parity.len();
         let has_budget = match budget {
             RecoverBudget::Regions(n) | RecoverBudget::Bytes(n) => n > 0,
         };
@@ -210,7 +208,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 },
                 |st| (st.in_progress_region, st.report),
                 |st, _| has_budget && st.report.progress.cursor < st.report.progress.total,
-                || MemberCodewordBufs::new(n_data + n_parity, buf_len),
+                || self.make_member_codeword_bufs(buf_len),
             )
             .await
         else {
@@ -285,17 +283,13 @@ impl<D: BlockDev> ArrayCore<D> {
                             SurvivorDataPolicy::AbortOnFatalData,
                             None,
                             None,
-                            &mut bufs.members,
-                            &mut bufs.reconstructed,
+                            &mut bufs.slots,
                         )
                         .await?
                     {
                         ReconstructOutcome::Ready(_) => {
-                            let (shards, parity_out) = bufs.members.split_at_mut(n_data);
-                            for p in parity_out.iter_mut() {
-                                p.reset_unfilled(span);
-                            }
-                            self.encode_parity(shards, parity_out)?;
+                            let (shards, parity_out) = bufs.slots.split_at_mut(n_data);
+                            self.encode_parity(off, span, shards, parity_out)?;
                             // PARITY failure policy: degrade-and-continue. Write
                             // EVERY writable parity member for every dirty-union
                             // region (not just members whose own bitmap marks
@@ -308,10 +302,8 @@ impl<D: BlockDev> ArrayCore<D> {
                             // ground-truth data and stay valid throughout. A fatal
                             // write error marks that member Failed (self-marked)
                             // and recovery continues on survivors.
-                            self.join_writable_parity(|j, p| {
-                                p.write(off, parity_out[j].as_filled().expect("encoded parity"))
-                            })
-                            .await?;
+                            self.join_writable_parity(|j, p| p.write_encoded(off, &parity_out[j]))
+                                .await?;
                             report.bytes_rewritten += span as u64;
                         }
                         ReconstructOutcome::InsufficientParity => {

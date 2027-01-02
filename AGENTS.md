@@ -84,8 +84,9 @@ crate.
   monomorphized; trait objects (`dyn Trait` / `Box<dyn ...>` / `Arc<dyn ...>`)
   are fine on cold control-plane, CLI, discovery, and test paths.
 - **Minimize hot-path allocations.** Reuse pooled, 4096-aligned `AlignedBuf`s
-  (`BufPool`, `ScratchPool`); their backing allocation must not move (`io_uring`
-  requirement).
+  via write-only `UnfilledBuf`, `MaybeFilled<M>` (no `as_filled_mut`), `BufPool`
+  + transactional `encode_sealed_page`, and `ScratchPool` / `PooledBuf`; their
+  backing allocation must not move (`io_uring` requirement).
 - **Never rewrite the proven async ublk internals** in
   `crates/ferraid-datapath/src/ublk/ramdisk.rs` (the ublk lifecycle ordering is
   thread-local-`io_uring`-sensitive). Add features by **wrapping** its public
@@ -177,9 +178,14 @@ crate.
 
 ## Crate ownership map
 
-- `ferraid-parity` — `GF(2^8)` P/Q/R positional parity codec (`ParityCode`),
-  SIMD kernels, and erasure reconstruction (`c_reference_compat` validated).
-- `ferraid-core` — pure core library: `BlockDev`/`AlignedBuf`, layout,
+- `ferraid-parity` — `GF(2^8)` P/Q/R positional parity codec
+  (`ParityCode::{solve, verify, update}`, `Parities<T>`, replacing `xor_into`
+  and legacy delta/subset helpers), SIMD kernels, and erasure reconstruction
+  (`c_reference_compat` validated).
+- `ferraid-core` — pure core library: `BlockDev`/`AlignedBuf`/`UnfilledBuf`/
+  `ZeroedBuf`/`MaybeFilled<M>`/`BufPool`/`encode_sealed_page`/
+  `parity_solve_into`/`parity_update_in_place`, `disk/shard.rs`
+  (`ShardSlot`/`ShardMeta`/`ShardKind`/`SlotId`), layout,
   `src/sync/{waiters,async_mutex,range_lock,join}.rs`, v2 (`FERRAID\0`)
   `SealedFrame`/`AbSlot` formats (`512 KiB` CBOR `Config` & `TaskCheckpoints`
   incl. `LastSweepSummary`, `4 KiB` CBOR `IntentHeader` + raw `zerocopy`

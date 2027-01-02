@@ -20,6 +20,7 @@ pub mod data;
 pub mod managed;
 pub mod metrics;
 pub mod parity;
+pub(crate) mod shard;
 
 pub(crate) use data::DataDiskManager;
 pub use metrics::{CoreDiskError, DevErrorClass, DiskMetrics, IoOpKind};

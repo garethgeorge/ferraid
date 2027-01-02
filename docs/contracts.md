@@ -7,14 +7,15 @@
 ## 1. `BlockDev`, `AlignedBuf` & `UringDev` Contract
 
 - **`BlockDev` (`crates/ferraid-core/src/blockdev.rs`):**
-  - Methods: `len_bytes() -> u64`, `io_align() -> u32`, `async fn read_at(&self, off, &mut AlignedBuf)`, `async fn write_at(&self, off, &AlignedBuf)`, `async fn flush(&self)`.
+  - Methods: `len_bytes() -> u64`, `io_align() -> u32`, `async fn read_at(&self, off, &mut UnfilledBuf)`, `async fn write_at(&self, off, &AlignedBuf)`, `async fn flush(&self)`.
   - `off` and `buf.len()` must be multiples of `io_align()` (`DevError::InvalidRange` otherwise).
   - `write_at` returning `Ok` means **accepted** (possibly in volatile write cache); durability requires a subsequent `flush()` completing.
   - `DevError::is_fatal()` is `true` strictly for `Dead | Io { transient: false, .. }`. Transient `Io { transient: true, .. }` (e.g., `EAGAIN`, `EINTR`) is retryable and never fails a disk.
-- **`AlignedBuf` / `BufPool` / `ScratchPool`:**
+- **`AlignedBuf` / `UnfilledBuf` / `MaybeFilled<M>` / `BufPool` / `ScratchPool`:**
   - `BLOCK_ALIGN = 4096`; backing allocation never reallocates or moves (stable pointer for `io_uring`).
-  - Reused buffers from `BufPool` / `ScratchPool` have **undefined** (previously initialized) contents — callers must fully overwrite before reading or submitting partial writes.
-  - `PooledBuf<'a>` returns buffers to `ScratchPool` on `Drop` via `try_borrow_mut()`.
+  - `AlignedBuf::set_len` is removed (only `truncate` / `resize_zeroed` / `UnfilledBuf::set_len`).
+  - Reused buffers from `BufPool` / `ScratchPool` are returned as write-only `UnfilledBuf` / unfilled `MaybeFilled<M>` (no `as_filled_mut`, zero stale readable bytes, no `assume_filled()` / `mark_filled*()`). `BufPool` pairs with transactional `encode_sealed_page`.
+  - `PooledBuf<'a, M>` returns buffers to `ScratchPool` on `Drop` via `try_borrow_mut()`.
 - **`UringDev` (`crates/ferraid-datapath/src/io/uring_dev.rs`):**
   - Constructible only from `AnyExclusiveBacking` (`UringDev::from_exclusive`, `open`, `open_exclusive`), making live `O_DIRECT | O_EXCL` + `flock` impossible to bypass.
   - `slice(base, len)` shares `Rc<File>` and `UringReactor` without reopening; validates `io_align` multiples and bounds.

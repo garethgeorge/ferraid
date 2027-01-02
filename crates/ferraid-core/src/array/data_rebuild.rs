@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::blockdev::{BlockDev, DevError};
+use crate::disk::shard::SlotId;
 use crate::disk_ref::DiskRef;
 use crate::layout::{SWEEP_CHUNK_BYTES, align_up};
 
@@ -102,9 +103,8 @@ impl<D: BlockDev> ArrayCore<D> {
 
         let evicted_metrics = target.install_rebuilding(new_dev);
         self.archive_retired_metrics(evicted_metrics);
-        let bufs = (start_bytes < total).then(|| {
-            MemberCodewordBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len())
-        });
+        let bufs =
+            (start_bytes < total).then(|| self.make_member_codeword_bufs(self.sweep_buf_len()));
         self.data_rebuild.install(
             DataRebuildState {
                 report: DataRebuildReport {
@@ -190,32 +190,25 @@ impl<D: BlockDev> ArrayCore<D> {
             return Err(ArrayError::Dev(DevError::Dead));
         }
         let rec_res = self
-            .reconstruct_span_into(
-                off,
-                rec_span,
-                ParityMask::NONE,
-                None,
-                None,
-                &mut bufs.members,
-                &mut bufs.reconstructed,
-            )
+            .reconstruct_span_into(off, rec_span, ParityMask::NONE, None, None, &mut bufs.slots)
             .await;
         tok.ensure_current()?;
         rec_res?;
         if target.health() != DiskHealth::Rebuilding {
             return Err(ArrayError::Dev(DevError::Dead));
         }
-        if !bufs.reconstructed[data_idx] {
+        if bufs.slots[data_idx]
+            .reconstructed_buf(SlotId::Data(target.slot()), off, rec_span)
+            .is_none()
+        {
             return Err(ArrayError::Geometry("rebuild target not missing"));
         }
 
         // Write the reconstructed chunk directly (no staging copy), clamped to
         // the device end for a ragged data disk's tail.
-        let content = bufs.members[data_idx]
-            .as_filled_mut()
-            .expect("reconstructed rebuild target must be filled");
-        content.truncate(write_len);
-        let write_res = target.write_rebuilding(off, content).await;
+        let write_res = target
+            .write_rebuilding(off, write_len, &mut bufs.slots[data_idx])
+            .await;
         tok.ensure_current()?;
         write_res?;
         Ok(())
@@ -232,12 +225,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no rebuild in progress"),
                 |st| *st,
                 |st, _| max_bytes > 0 && st.report.progress.cursor < st.report.progress.total,
-                || {
-                    MemberCodewordBufs::new(
-                        self.data.len() + self.parity.len(),
-                        self.sweep_buf_len(),
-                    )
-                },
+                || self.make_member_codeword_bufs(self.sweep_buf_len()),
             )
             .await?;
         let res = self.data_rebuild_step_inner(&mut step, st, max_bytes).await;
@@ -318,12 +306,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no rebuild in progress"),
                 |st| (st.data_idx, st.report.progress.cursor),
                 |st, _| !regions.is_empty() && st.report.progress.cursor > 0,
-                || {
-                    MemberCodewordBufs::new(
-                        self.data.len() + self.parity.len(),
-                        self.sweep_buf_len(),
-                    )
-                },
+                || self.make_member_codeword_bufs(self.sweep_buf_len()),
             )
             .await?;
         if regions.is_empty() {

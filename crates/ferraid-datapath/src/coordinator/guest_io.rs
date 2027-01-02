@@ -61,10 +61,7 @@ async fn exec_write(
             err_to_result(&e)
         }
     };
-    (
-        result,
-        Some(MaybeFilled::from_unfilled(data.into_unfilled())),
-    )
+    (result, Some(MaybeFilled::recycle(data)))
 }
 
 async fn exec_flush(core: &Core, vdev: usize) -> i32 {
@@ -131,9 +128,7 @@ impl CoordState {
             debug_assert!(false, "guest IO during recovery (no vdevs should exist)");
             let data = match op {
                 VdevOp::Read { buf, .. } => Some(MaybeFilled::from_unfilled(buf)),
-                VdevOp::Write { data, .. } => {
-                    Some(MaybeFilled::from_unfilled(data.into_unfilled()))
-                }
+                VdevOp::Write { data, .. } => Some(MaybeFilled::recycle(data)),
                 VdevOp::Flush => None,
             };
             reply.complete(IoReply {
@@ -149,7 +144,7 @@ impl CoordState {
                     reply.complete(IoReply {
                         tag,
                         result: -libc::EROFS,
-                        data: Some(MaybeFilled::from_unfilled(data.into_unfilled())),
+                        data: Some(MaybeFilled::recycle(data)),
                     });
                     return;
                 }

@@ -74,7 +74,7 @@ Ephemeral ticket/audit/doc prefixes (`p0_*`, `p1_10_*`, `f1_*`, `doc1_*`, etc.) 
 | `fuzz_array_meta` | Yes | `ArrayMeta` JSON deserialization, `validate()`, `canonical_meta_hash()` |
 | `fuzz_rpc_json` | Yes | `WireHeader`, `WireRequest`, `WireResponse`, `RpcRequest`, `RpcResponse`, `ArrayEvent` JSON |
 | `fuzz_config_slots` | No | `read_best`, `read_both_slots`, `ConfigMirror::read_agree` over 2 Disk + 1 Host `SimDev`s |
-| `fuzz_parity` | No | `ParityCode` & `xor_into` across dense/sparse topologies, unaligned offsets, shuffled orders, deltas, reconstruction |
+| `fuzz_parity` | No | `ParityCode::{solve, verify, update}` and `Parities<T>` across dense/sparse topologies, unaligned offsets, shuffled orders, delta updates, and reconstruction |
 | `fuzz_config_2pc` | No | 1-phase uniform `ConfigMirror` state machine under `SimDev` faults, power cuts, `InDoubt` barrier, and snapshot rollback |
 | `fuzz_sync_reentrant` | No | `RangeLockTable` & `AsyncMutex` under inline re-entrant waking & cancel-drop |
 | `fuzz_array_core` | No | Compact `ArrayCore<SimDev>` op interpreter (shadow + durable parity oracle) |

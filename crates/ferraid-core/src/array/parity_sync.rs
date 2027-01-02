@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::blockdev::{BlockDev, DevError, DevResult};
 use crate::disk::ParityDiskManager;
+use crate::disk::shard::SlotId;
 use crate::disk_ref::DiskRef;
 use crate::intent::IntentLog;
 use crate::layout::{SWEEP_CHUNK_BYTES, align_up};
@@ -311,9 +312,8 @@ impl<D: BlockDev> ArrayCore<D> {
             cursor: start_bytes,
             status: TargetStatus::Active,
         });
-        let bufs = (start_bytes < total).then(|| {
-            MemberCodewordBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len())
-        });
+        let bufs =
+            (start_bytes < total).then(|| self.make_member_codeword_bufs(self.sweep_buf_len()));
         self.parity_sync.install(
             ParitySyncState {
                 targets,
@@ -373,9 +373,8 @@ impl<D: BlockDev> ArrayCore<D> {
             is_replacement: false,
             read_errors_base: self.stats().read_errors,
         };
-        let bufs = (state.min_active_cursor() < total).then(|| {
-            MemberCodewordBufs::new(self.data.len() + self.parity.len(), self.sweep_buf_len())
-        });
+        let bufs = (state.min_active_cursor() < total)
+            .then(|| self.make_member_codeword_bufs(self.sweep_buf_len()));
         self.parity_sync.install(state, bufs);
         Ok(())
     }
@@ -528,8 +527,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ParityMask(live_mask),
                 None,
                 None,
-                &mut bufs.members,
-                &mut bufs.reconstructed,
+                &mut bufs.slots,
             )
             .await;
         tok.ensure_current()?;
@@ -544,7 +542,10 @@ impl<D: BlockDev> ArrayCore<D> {
             if (live_mask & bit) == 0 || !st.is_active(j) {
                 continue;
             }
-            if !bufs.reconstructed[n + j] {
+            if bufs.slots[n + j]
+                .reconstructed_buf(SlotId::Parity(self.parity[j].kind()), off, rec_span)
+                .is_none()
+            {
                 return Err(ArrayError::Geometry("sync parity target not missing"));
             }
             write_mask |= bit;
@@ -554,14 +555,8 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         let results = join_parity_opt(self.parity.len(), |j| {
-            ((write_mask & (1u8 << j)) != 0).then(|| {
-                self.parity[j].write_syncing(
-                    off,
-                    bufs.members[n + j]
-                        .as_filled()
-                        .expect("reconstructed parity target must be filled"),
-                )
-            })
+            ((write_mask & (1u8 << j)) != 0)
+                .then(|| self.parity[j].write_syncing(off, &bufs.slots[n + j]))
         })
         .await;
         tok.ensure_current()?;
@@ -642,12 +637,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no parity sync in progress"),
                 |st| *st,
                 |st, _| max_bytes > 0 && st.min_active_cursor() < st.total,
-                || {
-                    MemberCodewordBufs::new(
-                        self.data.len() + self.parity.len(),
-                        self.sweep_buf_len(),
-                    )
-                },
+                || self.make_member_codeword_bufs(self.sweep_buf_len()),
             )
             .await?;
         let res = self.parity_sync_step_inner(&mut step, st, max_bytes).await;
@@ -747,12 +737,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 ArrayError::Geometry("no parity sync in progress"),
                 |st| *st,
                 |st, _| !regions.is_empty() && st.max_active_cursor() > 0,
-                || {
-                    MemberCodewordBufs::new(
-                        self.data.len() + self.parity.len(),
-                        self.sweep_buf_len(),
-                    )
-                },
+                || self.make_member_codeword_bufs(self.sweep_buf_len()),
             )
             .await?;
         if regions.is_empty() {

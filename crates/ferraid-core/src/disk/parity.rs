@@ -30,11 +30,14 @@ use std::rc::Rc;
 
 use crate::array::DiskHealth;
 use crate::bitset::Bitset;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled, UnfilledBuf};
+use crate::blockdev::{
+    AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled, UnfilledBuf, ZeroedBuf,
+};
 use crate::disk::managed::{
     InflightGuard, run_metered_pinned_io, run_metered_pinned_read, update_metrics,
 };
 use crate::disk::metrics::{DiskMetrics, IoOpKind};
+use crate::disk::shard::{ShardMeta, ShardSlot, SlotId};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::parity::ParityKind;
@@ -309,7 +312,11 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         }
     }
 
-    pub(crate) fn read_with<M>(
+    pub(crate) fn kind(&self) -> ParityKind {
+        self.disk.kind
+    }
+
+    pub(super) fn read_with<M>(
         self,
         off: u64,
         buf: &mut MaybeFilled<M>,
@@ -319,6 +326,7 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
             .read_pinned_dev(self.install_gen, self.dev_if_valid(), off, buf, meta)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         self,
         off: u64,
@@ -327,13 +335,54 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
         self.read_with(off, buf, ())
     }
 
-    pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    async fn write_checked(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
         let Some(dev) = self.dev_if_valid() else {
             return Err(DevError::Dead);
         };
         self.disk
             .write_pinned_dev(self.install_gen, dev, off, buf)
             .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn write(self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+        self.write_checked(off, buf).await
+    }
+
+    pub(crate) async fn write_encoded<B: AsRef<MaybeFilled<ShardMeta>>>(
+        self,
+        off: u64,
+        slot: &ShardSlot<B>,
+    ) -> DevResult<()> {
+        let buf = slot
+            .encoded_buf(self.kind(), off, slot.len())
+            .unwrap_or_else(|| {
+                panic!(
+                    "write_encoded requires Encoded shard for {:?} at off {off}",
+                    self.kind()
+                )
+            });
+        self.write_checked(off, buf).await
+    }
+
+    pub(crate) async fn write_survivor<B: AsRef<MaybeFilled<ShardMeta>>>(
+        self,
+        off: u64,
+        slot: &ShardSlot<B>,
+    ) -> DevResult<()> {
+        let buf = slot
+            .survivor_buf(SlotId::Parity(self.kind()), off, slot.len())
+            .unwrap_or_else(|| {
+                panic!(
+                    "write_survivor requires Survivor shard for {:?} at off {off}",
+                    self.kind()
+                )
+            });
+        self.write_checked(off, buf).await
+    }
+
+    pub(crate) async fn write_zeros(self, off: u64, buf: &ZeroedBuf) -> DevResult<()> {
+        self.write_checked(off, buf.as_aligned()).await
     }
 
     pub(crate) async fn flush(self) -> DevResult<()> {
@@ -345,10 +394,6 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> ParityLease<'_, D, REQUIRE_HEALTH
 }
 
 impl<D: BlockDev> WritableParity<'_, D> {
-    pub(crate) fn kind(&self) -> ParityKind {
-        self.disk.kind
-    }
-
     /// Mark this parity disk `Failed` ONLY if this lease is still valid (never
     /// failing a replacement spare installed at a newer `install_gen`).
     pub(crate) fn mark_failed_if_valid(&self, err: &DevError) {
@@ -912,7 +957,19 @@ impl<D: BlockDev> ParityDiskManager<D> {
     }
 
     /// Write a synced chunk onto a `Syncing` parity slot.
-    pub(crate) async fn write_syncing(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn write_syncing<B: AsRef<MaybeFilled<ShardMeta>>>(
+        &self,
+        off: u64,
+        slot: &ShardSlot<B>,
+    ) -> DevResult<()> {
+        let buf = slot
+            .reconstructed_buf(SlotId::Parity(self.kind), off, slot.len())
+            .unwrap_or_else(|| {
+                panic!(
+                    "write_syncing requires Reconstructed shard for {:?} at off {off}",
+                    self.kind
+                )
+            });
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             ParitySlotState::Syncing { dev, .. } => Rc::clone(dev),
@@ -1481,5 +1538,14 @@ mod tests {
         assert_eq!(failed.io_align(), 512);
         assert!(!failed.is_absent());
         assert!(!failed.healthy());
+    }
+
+    #[test]
+    fn write_zeros_writes_zeroed_buf() {
+        let (p0, _, log0, _, _) = make_token_pair();
+        let mgr = ParityDiskManager::new_healthy(DiskRef::Parity(0), ParityKind::P, p0, log0);
+        let lease = mgr.as_writable().expect("writable lease");
+        let zeros = ZeroedBuf::new(4096);
+        block_on(lease.write_zeros(0, &zeros)).unwrap();
     }
 }

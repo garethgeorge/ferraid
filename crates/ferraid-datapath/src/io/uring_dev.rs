@@ -1018,25 +1018,35 @@ mod tests {
 
             // Write goes to physical offset 4096 + 8192 = 12288 on the backing file.
             let mut rbuf = MaybeFilled::new_unfilled(4096);
-            rbuf.read_from(&dev, 12288).await.unwrap();
-            assert_eq!(rbuf.as_filled().unwrap().as_slice(), wbuf.as_slice());
+            assert_eq!(
+                rbuf.read_from(&dev, 12288).await.unwrap().as_slice(),
+                wbuf.as_slice()
+            );
 
             // Neighboring pages remain zero.
-            rbuf.read_from(&dev, 8192).await.unwrap();
-            assert!(rbuf.as_filled().unwrap().as_slice().iter().all(|&b| b == 0));
+            assert!(
+                rbuf.read_from(&dev, 8192)
+                    .await
+                    .unwrap()
+                    .as_slice()
+                    .iter()
+                    .all(|&b| b == 0)
+            );
 
             // Out-of-bounds read on inner slice fails without corrupting parent.
             assert_eq!(
-                rbuf.read_from(&inner, 4096).await,
-                Err(DevError::InvalidRange)
+                rbuf.read_from(&inner, 4096).await.unwrap_err(),
+                DevError::InvalidRange
             );
 
             // Reads through inner see data written via outer at relative offset 8192.
             let mut wbuf2 = AlignedBuf::new(4096);
             wbuf2.as_mut_slice().fill(0x3C);
             outer.write_at(8192, &wbuf2).await.unwrap();
-            rbuf.read_from(&inner, 0).await.unwrap();
-            assert_eq!(rbuf.as_filled().unwrap().as_slice(), wbuf2.as_slice());
+            assert_eq!(
+                rbuf.read_from(&inner, 0).await.unwrap().as_slice(),
+                wbuf2.as_slice()
+            );
         });
     }
 

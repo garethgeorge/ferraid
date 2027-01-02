@@ -2036,7 +2036,16 @@ fn degraded_read_parked_on_stripe_lock_survives_rebuilding_to_healthy_promotion(
     // Promote Rebuilding -> Healthy after writing the rebuilt bytes to the
     // spare (simulating completion happening while the reader was parked on
     // the lock).
-    smol::block_on(core.data[0].write_rebuilding(0, &expected)).unwrap();
+    let mut rec_slot = crate::disk::shard::ShardSlot::new_data(
+        DataSlot::new(0).unwrap(),
+        MaybeFilled::new_unfilled(expected.len()),
+    );
+    rec_slot.fill_from_slice_with_kind(
+        0,
+        crate::disk::shard::ShardKind::Reconstructed,
+        expected.as_slice(),
+    );
+    smol::block_on(core.data[0].write_rebuilding(0, expected.len(), &mut rec_slot)).unwrap();
     assert!(core.data[0].promote_rebuilding_to_healthy());
     drop(lock_guard);
 
@@ -4343,4 +4352,73 @@ fn multi_chunk_degraded_read_failure_on_later_chunk_leaves_buffer_unfilled() {
         "failed multi-chunk degraded read must leave MaybeFilled unfilled"
     );
     assert!(rbuf.as_filled().is_none());
+}
+
+#[test]
+fn degraded_write_rollback_uses_survivor_parity_and_rejects_encoded_only() {
+    let region = 8192u64;
+    let disk_len = 32 * 1024u64;
+    let layout = ArrayLayout::new(region, 3, 2).unwrap();
+    let d0 = MemDev::with_align(disk_len as usize, 4096);
+    let d1 = MemDev::with_align(disk_len as usize, 4096);
+    let d2 = MemDev::with_align(disk_len as usize, 4096);
+    let p0 = MemDev::with_align(disk_len as usize, 4096);
+    let q0 = MemDev::with_align(disk_len as usize, 4096);
+    let params = IntentParams::new([0x42; 16], [0x51; 16], region, disk_len / region);
+    let ilen = params.device_len_required() as usize;
+    let intents = vec![
+        smol::block_on(IntentLog::create(MemDev::new(ilen), params.clone())).unwrap(),
+        smol::block_on(IntentLog::create(MemDev::new(ilen), params)).unwrap(),
+    ];
+    let core = ArrayCore::new(
+        layout,
+        DEFAULT_IO_ALIGN,
+        dense_data(vec![d0, d1, d2]),
+        dense_parity(vec![p0.clone(), q0.clone()], intents),
+    )
+    .unwrap();
+
+    let mut old_data = AlignedBuf::new(4096);
+    old_data.as_mut_slice().fill(0x11);
+    smol::block_on(core.write(0, 0, &old_data)).unwrap();
+    smol::block_on(core.settle()).unwrap();
+
+    core.fail_disk(DiskRef::Data(0));
+
+    let eagain = DevError::Io {
+        errno: 11,
+        transient: true,
+    };
+    let mut new_data = AlignedBuf::new(4096);
+    new_data.as_mut_slice().fill(0x22);
+
+    // 1. P write succeeds (Encoded), Q write fails transiently, Q read succeeds
+    //    (Survivor): rollback uses Q, ignores Encoded P, and restores P cleanly.
+    q0.set_fail_write(Some(eagain));
+    let err = smol::block_on(core.write(0, 0, &new_data)).unwrap_err();
+    assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+    q0.set_fail_write(None);
+    assert_eq!(core.parity[0].health(), DiskHealth::Healthy);
+    assert_eq!(core.parity[1].health(), DiskHealth::Healthy);
+    let mut r0 = MaybeFilled::new_unfilled(4096);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0x11; 4096]
+    );
+
+    // 2. P write succeeds (Encoded), Q write AND Q read fail transiently so only
+    //    Encoded parities remain: rollback refuses Encoded P, fails P, and
+    //    preserves old bytes on surviving healthy Q.
+    q0.set_fail_write(Some(eagain));
+    q0.fail_read.set(Some(eagain));
+    let err = smol::block_on(core.write(0, 0, &new_data)).unwrap_err();
+    assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
+    q0.set_fail_write(None);
+    q0.fail_read.set(None);
+    assert_eq!(core.parity[0].health(), DiskHealth::Failed);
+    assert_eq!(core.parity[1].health(), DiskHealth::Healthy);
+    assert_eq!(
+        smol::block_on(core.read(0, 0, &mut r0)).unwrap().as_slice(),
+        &[0x11; 4096]
+    );
 }

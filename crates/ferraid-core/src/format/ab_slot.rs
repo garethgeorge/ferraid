@@ -191,8 +191,7 @@ impl AbSlot {
             {
                 continue;
             }
-            page0.read_from(dev, off).await?;
-            let page0_bytes = page0.as_filled().expect("read_from returned Ok").as_slice();
+            let page0_bytes = page0.read_from(dev, off).await?.as_slice();
             if is_all_zero(page0_bytes) {
                 out[slot.index()] = SlotRead::Blank;
                 continue;
@@ -226,8 +225,10 @@ impl AbSlot {
             }
             let tail_len = aligned_len - PAGE_SIZE;
             let mut tail = MaybeFilled::new_unfilled(tail_len);
-            tail.read_from(dev, off + PAGE_SIZE as u64).await?;
-            let tail_bytes = tail.as_filled().expect("read_from returned Ok").as_slice();
+            let tail_bytes = tail
+                .read_from(dev, off + PAGE_SIZE as u64)
+                .await?
+                .as_slice();
             let mut full = Vec::with_capacity(aligned_len);
             full.extend_from_slice(page0_bytes);
             full.extend_from_slice(tail_bytes);

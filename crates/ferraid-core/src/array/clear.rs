@@ -2,7 +2,7 @@
 //! data disk(s) and any expanded parity tail `[existing_cover..target_cover)`.
 //!
 //! Contracts & invariants:
-//! - `ClearBufs` holds ONE zeroed 4096-aligned `AlignedBuf` (`SWEEP_CHUNK_BYTES`),
+//! - `ClearBufs` holds ONE zeroed 4096-aligned `ZeroedBuf` (`SWEEP_CHUNK_BYTES`),
 //!   shared read-only across concurrent waves of up to `DATA_IO_BATCH` (16)
 //!   clearing data disks without holding stripe locks.
 //! - `existing_cover` is derived directly from `ArrayCore::data` as
@@ -21,7 +21,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult};
+use crate::blockdev::{BlockDev, DevError, DevResult, ZeroedBuf};
 use crate::checkpoints::{CLEAR_PHASE_PARITY_TAIL, CLEAR_PHASE_PAYLOAD};
 use crate::disk_ref::DiskRef;
 use crate::layout::{align_down, align_up};
@@ -113,16 +113,16 @@ pub struct ClearReport {
     pub failed_disks: u32,
 }
 
-/// Single shared zeroed `AlignedBuf` retained across `clear_step` calls and
+/// Single shared zeroed `ZeroedBuf` retained across `clear_step` calls and
 /// released on completion or detach.
 pub(super) struct ClearBufs {
-    zeros: AlignedBuf,
+    zeros: ZeroedBuf,
 }
 
 impl ClearBufs {
     fn new(buf_len: usize) -> Self {
         Self {
-            zeros: AlignedBuf::new(buf_len),
+            zeros: ZeroedBuf::new(buf_len),
         }
     }
 
@@ -519,7 +519,7 @@ impl<D: BlockDev> ArrayCore<D> {
             let off = st.parity_tail_cursor;
             let span = self.clamp_step_span(target_tail_end - off, *remaining);
             let end = off + span as u64;
-            bufs.zeros.resize_zeroed(span);
+            bufs.zeros.resize(span);
             let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
 
             let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
@@ -531,7 +531,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 core: self,
                 regions,
             };
-            self.join_writable_parity(|_, p| p.write(off, &bufs.zeros))
+            self.join_writable_parity(|_, p| p.write_zeros(off, &bufs.zeros))
                 .await?;
 
             st.parity_tail_cursor = end;
@@ -596,7 +596,7 @@ impl<D: BlockDev> ArrayCore<D> {
             (payload_targets, span)
         };
 
-        bufs.zeros.resize_zeroed(wave_span);
+        bufs.zeros.resize(wave_span);
         let mut first_transient: Option<DevError> = None;
 
         for batch in wave_targets.chunks(DATA_IO_BATCH) {
@@ -826,6 +826,7 @@ mod tests {
 
     use super::*;
     use crate::array::{DataMemberInit, ParityMemberInit};
+    use crate::blockdev::AlignedBuf;
     use crate::intent::{IntentLog, IntentParams};
     use crate::layout::ArrayLayout;
     use crate::meta::DEFAULT_IO_ALIGN;
@@ -916,8 +917,9 @@ mod tests {
         }
 
         // write_clearing does NOT bump write_epoch!
+        let zbuf = ZeroedBuf::new(4096);
         let epoch_before = core.data[1].write_epoch();
-        block_on(core.data[1].write_clearing(0, &wbuf)).unwrap();
+        block_on(core.data[1].write_clearing(0, &zbuf)).unwrap();
         assert_eq!(core.data[1].write_epoch(), epoch_before);
 
         // Fatal error during write_clearing transitions Clearing -> ClearingFailed
@@ -926,7 +928,7 @@ mod tests {
             errno: 5,
             transient: false,
         }));
-        let err = block_on(core.data[1].write_clearing(4096, &wbuf)).unwrap_err();
+        let err = block_on(core.data[1].write_clearing(4096, &zbuf)).unwrap_err();
         assert!(err.is_fatal());
         assert_eq!(core.data[1].health(), DiskHealth::ClearingFailed);
         assert_eq!(

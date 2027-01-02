@@ -34,7 +34,7 @@ use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 use crate::bitset::{Bitset, bit_index};
-use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError};
+use crate::blockdev::{AlignedBuf, BlockDev, BufPool, DevError, encode_sealed_page};
 use crate::format::ab_slot::{AbLayout, AbSlot, AbSlotWriteError, Slot};
 use crate::format::sealed::{
     Cbor, Codec, PAGE_SIZE, PageRole, SEALED_HEADER_LEN, SealedFrame, is_all_zero,
@@ -499,24 +499,19 @@ impl State {
                     BitOp::Clear => body.bits[local_byte] &= !mask,
                 }
             }
-            let mut buf = bufs.get();
-            SealedFrame::encode_into_aligned::<IntentBitmapCodec>(
-                PageRole::IntentBitmap,
-                &body,
-                buf.as_mut_slice(),
-            )
-            .map_err(|_| IntentError::CorruptHeader)?;
+            let buf =
+                encode_sealed_page::<IntentBitmapCodec>(bufs.get(), PageRole::IntentBitmap, &body)
+                    .map_err(|_| IntentError::CorruptHeader)?;
             jobs.push((slot_off, buf));
             pair_updates.push((k_usize, slot, epoch));
         }
 
         let header_update = if let Some((slot, slot_off, epoch)) = header_plan {
             let doc = IntentHeaderDoc::try_from_params(params, epoch, false)?;
-            let mut buf = bufs.get();
-            SealedFrame::encode_into_aligned::<Cbor<IntentHeaderDoc>>(
+            let buf = encode_sealed_page::<Cbor<IntentHeaderDoc>>(
+                bufs.get(),
                 PageRole::IntentHeader,
                 &doc,
-                buf.as_mut_slice(),
             )
             .map_err(|_| IntentError::CorruptHeader)?;
             jobs.push((slot_off, buf));
@@ -826,11 +821,10 @@ impl<D: BlockDev> IntentLog<D> {
                     .next_write_slot()
                     .ok_or(IntentError::CorruptHeader)?;
                 let doc = IntentHeaderDoc::try_from_params(&self.params, epoch, true)?;
-                let mut buf = bufs.get();
-                SealedFrame::encode_into_aligned::<Cbor<IntentHeaderDoc>>(
+                let buf = encode_sealed_page::<Cbor<IntentHeaderDoc>>(
+                    bufs.get(),
                     PageRole::IntentHeader,
                     &doc,
-                    buf.as_mut_slice(),
                 )
                 .map_err(|_| IntentError::CorruptHeader)?;
                 Ok(Some((vec![(slot_off, buf)], (slot, epoch))))

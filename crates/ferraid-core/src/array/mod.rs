@@ -59,14 +59,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use crate::bitset::Bitset;
-use crate::blockdev::{BlockDev, DevError, DevResult, ScratchPool};
+use crate::blockdev::{BlockDev, DevError, DevResult, MaybeFilled, PooledBuf, ScratchPool};
 pub use crate::disk::parity::{IntentLocation, MarkDirtyOutcome};
+use crate::disk::shard::{ShardMeta, ShardSlot};
 use crate::disk::{DataDiskManager, DiskMetrics, ParityDiskManager, WritableParity};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
 use crate::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
 use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
-use crate::parity::{DataSlot, MAX_DATA_DISKS, MAX_PARITY, ParityCode, ParityError, ParityKind};
+use crate::parity::{DataSlot, MAX_PARITY, ParityCode, ParityError, ParityKind};
 use crate::sync::join::{JoinOptArray, join_opt_array};
 use crate::sync::range_lock::RangeLockTable;
 
@@ -760,6 +761,53 @@ impl<D: BlockDev> ArrayCore<D> {
     #[inline]
     pub(super) fn sweep_buf_len(&self) -> usize {
         SWEEP_CHUNK_BYTES.min(self.parity_cover.max(u64::from(self.io_align))) as usize
+    }
+
+    pub(in crate::array) fn make_member_codeword_bufs(&self, buf_len: usize) -> MemberCodewordBufs {
+        let slots = self
+            .data
+            .iter()
+            .map(|d| ShardSlot::new_data(d.slot(), MaybeFilled::new_unfilled(buf_len)))
+            .chain(
+                self.parity
+                    .iter()
+                    .map(|p| ShardSlot::new_parity(p.kind(), MaybeFilled::new_unfilled(buf_len))),
+            )
+            .collect();
+        MemberCodewordBufs { slots }
+    }
+
+    pub(in crate::array) fn make_consistency_bufs(
+        &self,
+        buf_len: usize,
+        with_repair_out: bool,
+    ) -> ConsistencyBufs {
+        ConsistencyBufs::from_slots(
+            self.data.iter().map(|d| d.slot()),
+            self.parity.iter().map(|p| p.kind()),
+            buf_len,
+            with_repair_out,
+        )
+    }
+
+    pub(in crate::array) fn take_pooled_member_slots(
+        &self,
+        len: usize,
+    ) -> Vec<ShardSlot<PooledBuf<'_, ShardMeta>>> {
+        let mut out = Vec::with_capacity(self.data.len() + self.parity.len());
+        for d in &self.data {
+            out.push(ShardSlot::new_data(
+                d.slot(),
+                PooledBuf::take(&self.scratch, len),
+            ));
+        }
+        for p in &self.parity {
+            out.push(ShardSlot::new_parity(
+                p.kind(),
+                PooledBuf::take(&self.scratch, len),
+            ));
+        }
+        out
     }
 
     /// Convert a non-empty byte range `[off, end)` into the covering exclusive

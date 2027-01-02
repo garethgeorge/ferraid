@@ -401,19 +401,13 @@ mod tests {
         block_on(dev.flush()).unwrap();
 
         let mut dst = MaybeFilled::new_unfilled(1024);
-        block_on(dst.read_from(&dev, 2048)).unwrap();
-        assert!(
-            dst.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0xAB)
-        );
+        let filled = block_on(dst.read_from(&dev, 2048)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0xAB));
 
         // Untouched region reads back zero.
         let mut zero = MaybeFilled::new_unfilled(512);
-        block_on(zero.read_from(&dev, 0)).unwrap();
-        assert!(zero.as_filled().unwrap().as_slice().iter().all(|&b| b == 0));
+        let filled = block_on(zero.read_from(&dev, 0)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -429,14 +423,8 @@ mod tests {
         let dev = FileDev::open(&path, false).unwrap();
         assert_eq!(dev.len_bytes(), 4096);
         let mut dst = MaybeFilled::new_unfilled(512);
-        block_on(dst.read_from(&dev, 0)).unwrap();
-        assert!(
-            dst.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0x5A)
-        );
+        let filled = block_on(dst.read_from(&dev, 0)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0x5A));
     }
 
     #[test]
@@ -457,14 +445,8 @@ mod tests {
         let dev2 = dev.clone();
         block_on(dev.write_at(0, &buf_of(0x11, 512))).unwrap();
         let mut dst = MaybeFilled::new_unfilled(512);
-        block_on(dst.read_from(&dev2, 0)).unwrap();
-        assert!(
-            dst.as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0x11)
-        );
+        let filled = block_on(dst.read_from(&dev2, 0)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0x11));
     }
 
     #[test]
@@ -653,8 +635,7 @@ mod tests {
         block_on(s2.flush()).unwrap();
 
         let mut full = MaybeFilled::new_unfilled(16 * 1024);
-        block_on(full.read_from(&dev, 0)).unwrap();
-        let full = full.as_filled().unwrap();
+        let full = block_on(full.read_from(&dev, 0)).unwrap();
         assert!(full.as_slice()[..8192].iter().all(|&b| b == 0));
         assert!(full.as_slice()[8192..12288].iter().all(|&b| b == 0xA5));
         assert!(full.as_slice()[12288..].iter().all(|&b| b == 0));
@@ -729,15 +710,8 @@ mod tests {
         let src = buf_of(0x7E, 4096);
         block_on(s.write_at(4096, &src)).unwrap();
         block_on(s.flush()).unwrap();
-        block_on(buf4k.read_from(&dev, 8192)).unwrap();
-        assert!(
-            buf4k
-                .as_filled()
-                .unwrap()
-                .as_slice()
-                .iter()
-                .all(|&b| b == 0x7E)
-        );
+        let filled = block_on(buf4k.read_from(&dev, 8192)).unwrap();
+        assert!(filled.as_slice().iter().all(|&b| b == 0x7E));
     }
 
     #[test]
@@ -774,9 +748,9 @@ mod tests {
         let dev = FileDev::create_sized(&path, 4096).unwrap();
         assert_eq!(dev.len_bytes(), 4096);
         let mut buf = MaybeFilled::new_unfilled(4096);
-        block_on(buf.read_from(&dev, 0)).unwrap();
+        let filled = block_on(buf.read_from(&dev, 0)).unwrap();
         assert!(
-            buf.as_filled().unwrap().as_slice().iter().all(|&b| b == 0),
+            filled.as_slice().iter().all(|&b| b == 0),
             "create_sized must truncate and zero pre-existing content"
         );
 

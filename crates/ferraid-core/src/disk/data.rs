@@ -28,9 +28,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::array::DiskHealth;
-use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled};
+use crate::blockdev::{AlignedBuf, BlockDev, DevError, DevResult, MaybeFilled, ZeroedBuf};
 use crate::disk::managed::{run_metered_pinned_io, run_metered_pinned_read, update_metrics};
 use crate::disk::metrics::{DiskMetrics, IoOpKind};
+use crate::disk::shard::{ShardMeta, ShardSlot, SlotId};
 use crate::disk_ref::DiskRef;
 use crate::parity::DataSlot;
 
@@ -195,7 +196,27 @@ impl<D: BlockDev, const REQUIRE_HEALTHY: bool> DataLease<'_, D, REQUIRE_HEALTHY>
 }
 
 impl<D: BlockDev> HealthyData<'_, D> {
-    pub(crate) fn read_with<M>(
+    pub(crate) fn slot(&self) -> DataSlot {
+        self.disk.slot
+    }
+
+    pub(crate) async fn write_survivor<B: AsRef<MaybeFilled<ShardMeta>>>(
+        self,
+        off: u64,
+        slot: &ShardSlot<B>,
+    ) -> DevResult<()> {
+        let buf = slot
+            .survivor_buf(SlotId::Data(self.slot()), off, slot.len())
+            .unwrap_or_else(|| {
+                panic!(
+                    "write_survivor requires Survivor shard for {:?} at off {off}",
+                    self.slot()
+                )
+            });
+        self.write(off, buf).await
+    }
+
+    pub(super) fn read_with<M>(
         self,
         off: u64,
         buf: &mut MaybeFilled<M>,
@@ -205,6 +226,7 @@ impl<D: BlockDev> HealthyData<'_, D> {
             .read_pinned_inner(self.install_gen, self.dev_if_valid(), off, buf, meta, true)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(
         self,
         off: u64,
@@ -216,7 +238,7 @@ impl<D: BlockDev> HealthyData<'_, D> {
     /// Read from this healthy data disk while recording all error metrics,
     /// WITHOUT auto-failing the disk on fatal errors so the caller can attempt
     /// parity-backed sector self-healing before failing the slot.
-    pub(crate) fn read_no_fail_with<M>(
+    fn read_no_fail_with<M>(
         self,
         off: u64,
         buf: &mut MaybeFilled<M>,
@@ -234,7 +256,7 @@ impl<D: BlockDev> HealthyData<'_, D> {
         self.read_no_fail_with(off, buf, ())
     }
 
-    pub(crate) async fn read_zero_extended_with<M>(
+    pub(super) async fn read_zero_extended_with<M>(
         self,
         off: u64,
         buf: &mut MaybeFilled<M>,
@@ -249,6 +271,7 @@ impl<D: BlockDev> HealthyData<'_, D> {
             .await
     }
 
+    #[cfg(test)]
     pub(crate) fn read_zero_extended(
         self,
         off: u64,
@@ -652,7 +675,8 @@ impl<D: BlockDev> DataDiskManager<D> {
     /// of guest-writable flush tracking and must never freeze `clear_idle()` or
     /// `settle()`). Fatal errors transition strictly `Clearing -> ClearingFailed`
     /// and drop the backing handle.
-    pub(crate) async fn write_clearing(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    pub(crate) async fn write_clearing(&self, off: u64, buf: &ZeroedBuf) -> DevResult<()> {
+        let buf = buf.as_aligned();
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::Clearing { dev } => Rc::clone(dev),
@@ -703,8 +727,34 @@ impl<D: BlockDev> DataDiskManager<D> {
         .await
     }
 
-    /// Write a reconstructed chunk onto a strictly `Rebuilding` data spare.
-    pub(crate) async fn write_rebuilding(&self, off: u64, buf: &AlignedBuf) -> DevResult<()> {
+    /// Write a reconstructed chunk onto a strictly `Rebuilding` data spare,
+    /// truncating the `Reconstructed` shard buffer internally to `write_len`
+    /// when clamping to a ragged data disk's tail.
+    pub(crate) async fn write_rebuilding<B>(
+        &self,
+        off: u64,
+        write_len: usize,
+        slot: &mut ShardSlot<B>,
+    ) -> DevResult<()>
+    where
+        B: AsRef<MaybeFilled<ShardMeta>> + AsMut<MaybeFilled<ShardMeta>>,
+    {
+        let cur_len = slot.len();
+        assert!(
+            write_len <= cur_len,
+            "write_rebuilding write_len {write_len} exceeds shard len {cur_len}"
+        );
+        if write_len < cur_len {
+            slot.truncate_filled(write_len);
+        }
+        let buf = slot
+            .reconstructed_buf(SlotId::Data(self.slot), off, write_len)
+            .unwrap_or_else(|| {
+                panic!(
+                    "write_rebuilding requires Reconstructed shard for {:?} at off {off}",
+                    self.slot
+                )
+            });
         let install_gen = self.install_gen.get();
         let dev = match &*self.state.borrow() {
             DataSlotState::Rebuilding { dev } => Rc::clone(dev),
@@ -815,9 +865,7 @@ impl<D: BlockDev> DataDiskManager<D> {
             buf.reset_unfilled(want);
             return Err(e);
         }
-        buf.as_filled_mut()
-            .expect("read_pinned returned Ok so buf is filled")
-            .resize_zeroed(want);
+        buf.resize_zeroed_filled(want);
         Ok(())
     }
 
@@ -1045,8 +1093,14 @@ mod tests {
         // Fresh gen-1 lease works and rebuilding-only ops reject Healthy slots.
         let lease1 = mgr.as_healthy().expect("gen-1 lease");
         assert!(lease1.is_valid());
+        let mut rec_slot = ShardSlot::new_data(slot0(), MaybeFilled::new_unfilled(4096));
+        rec_slot.fill_from_slice_with_kind(
+            0,
+            crate::disk::shard::ShardKind::Reconstructed,
+            &[0u8; 4096],
+        );
         assert_eq!(
-            block_on(mgr.write_rebuilding(0, &AlignedBuf::new(4096))),
+            block_on(mgr.write_rebuilding(0, 4096, &mut rec_slot)),
             Err(DevError::Dead)
         );
         assert_eq!(block_on(mgr.flush_rebuilding()), Err(DevError::Dead));
@@ -1206,7 +1260,7 @@ mod tests {
         // Subsequent clearing ops on ClearingFailed return DevError::Dead.
         assert_eq!(block_on(mgr.flush_clearing()), Err(DevError::Dead));
         assert_eq!(
-            block_on(mgr.write_clearing(0, &AlignedBuf::new(4096))),
+            block_on(mgr.write_clearing(0, &ZeroedBuf::new(4096))),
             Err(DevError::Dead)
         );
     }

@@ -10,8 +10,10 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 
+use crate::format::sealed::{Codec, FrameError, PageRole, SealedFrame};
 use crate::parity::{
-    DataShard, DataSlot, MAX_DATA_DISKS, Parities, ParityCode, ParityError, ShardRole, SolveRequest,
+    DataShard, DataSlot, MAX_DATA_DISKS, Parities, ParityCode, ParityError, ShardRole,
+    SolveRequest, UpdateRequest,
 };
 
 /// Alignment for all IO buffers. Matches the largest common logical block
@@ -297,6 +299,30 @@ impl fmt::Debug for UnfilledBuf {
     }
 }
 
+/// Fixed-address, `BLOCK_ALIGN`-aligned buffer whose contents are guaranteed
+/// all-zero by construction (exposes zero `&mut` byte access).
+#[repr(transparent)]
+pub(crate) struct ZeroedBuf(AlignedBuf);
+
+impl ZeroedBuf {
+    pub(crate) fn new(len: usize) -> Self {
+        Self(AlignedBuf::new(len))
+    }
+
+    pub(crate) fn resize(&mut self, len: usize) {
+        self.0.resize_zeroed(len);
+    }
+
+    pub(crate) fn as_aligned(&self) -> &AlignedBuf {
+        &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+}
+
 enum FillState<M> {
     Unfilled,
     Filled(M),
@@ -329,6 +355,11 @@ impl<M> MaybeFilled<M> {
             buf,
             state: FillState::Unfilled,
         }
+    }
+
+    /// Demote an [`AlignedBuf`] to unfilled for reuse without re-zeroing.
+    pub fn recycle(buf: AlignedBuf) -> Self {
+        Self::from_unfilled(buf.into_unfilled())
     }
 
     /// Wrap an already-initialized [`AlignedBuf`] in the filled state with `meta`.
@@ -367,11 +398,24 @@ impl<M> MaybeFilled<M> {
         }
     }
 
-    pub fn as_filled_mut(&mut self) -> Option<&mut AlignedBuf> {
-        match self.state {
-            FillState::Filled(_) => Some(&mut self.buf.0),
-            FillState::Unfilled => None,
-        }
+    /// Shrink a filled buffer's visible length to `len` (`<= self.len()`),
+    /// preserving its filled metadata. Panics if unfilled or `len > self.len()`.
+    pub fn truncate_filled(&mut self, len: usize) {
+        assert!(
+            matches!(self.state, FillState::Filled(_)),
+            "truncate_filled called on unfilled MaybeFilled"
+        );
+        self.buf.0.truncate(len);
+    }
+
+    /// Resize a filled buffer to `len` (`<= capacity()`), zero-filling any
+    /// grown tail and preserving its filled metadata. Panics if unfilled.
+    pub(crate) fn resize_zeroed_filled(&mut self, len: usize) {
+        assert!(
+            matches!(self.state, FillState::Filled(_)),
+            "resize_zeroed_filled called on unfilled MaybeFilled"
+        );
+        self.buf.0.resize_zeroed(len);
     }
 
     pub fn filled_meta(&self) -> Option<(&AlignedBuf, &M)> {
@@ -417,17 +461,17 @@ impl<M> MaybeFilled<M> {
     }
 
     /// Demote strictly BEFORE calling `dev.read_at`, and promote with `meta`
-    /// strictly on `Ok(())`.
-    pub async fn read_from_with<D: BlockDev>(
-        &mut self,
+    /// strictly on `Ok(())`, returning a shared view of the filled buffer.
+    pub async fn read_from_with<'a, D: BlockDev>(
+        &'a mut self,
         dev: &D,
         off: u64,
         meta: M,
-    ) -> DevResult<()> {
+    ) -> DevResult<&'a AlignedBuf> {
         self.state = FillState::Unfilled;
         dev.read_at(off, &mut self.buf).await?;
         self.state = FillState::Filled(meta);
-        Ok(())
+        Ok(&self.buf.0)
     }
 
     /// Demote and begin a sequential total-fill cursor that only promotes
@@ -456,11 +500,11 @@ impl MaybeFilled<()> {
         self.fill_from_slice_with(src, ())
     }
 
-    pub fn read_from<D: BlockDev>(
-        &mut self,
+    pub fn read_from<'a, D: BlockDev>(
+        &'a mut self,
         dev: &D,
         off: u64,
-    ) -> impl std::future::Future<Output = DevResult<()>> {
+    ) -> impl std::future::Future<Output = DevResult<&'a AlignedBuf>> {
         self.read_from_with(dev, off, ())
     }
 
@@ -507,7 +551,7 @@ pub struct FillCursor<'a, M = ()> {
     meta: M,
 }
 
-impl<M> FillCursor<'_, M> {
+impl<'a, M> FillCursor<'a, M> {
     /// Append `src` at the current write position, panicking if it would
     /// exceed `target.len()`.
     pub fn write_next(&mut self, src: &[u8]) {
@@ -526,8 +570,8 @@ impl<M> FillCursor<'_, M> {
     }
 
     /// Promote the target [`MaybeFilled`] to `Filled(meta)` iff every byte was
-    /// written (`self.written == target.len()`).
-    pub fn finish(self) {
+    /// written (`self.written == target.len()`), returning a shared view.
+    pub fn finish(self) -> &'a AlignedBuf {
         let target_len = self.target.buf.len();
         assert_eq!(
             self.written, target_len,
@@ -535,6 +579,7 @@ impl<M> FillCursor<'_, M> {
             self.written
         );
         self.target.state = FillState::Filled(self.meta);
+        &self.target.buf.0
     }
 }
 
@@ -646,14 +691,73 @@ fn parity_solve_with_cap<const CAP: usize, M: Copy>(
     })
 }
 
-/// Free-list of uniform-capacity [`AlignedBuf`]s for a single thread's IO
-/// path. Not thread-safe by design — each IO thread owns its own pool.
-/// Excess buffers returned during a burst beyond `max_held` are dropped so
-/// retained memory stays bounded.
+/// Transactional in-place parity delta update bridge over [`MaybeFilled`].
+///
+/// Asserts every `Some` parity target is currently `Filled`, demotes all `Some`
+/// targets to `Unfilled` strictly before calling [`ParityCode::update`] (keeping
+/// `old` immutable), and promotes every `Some` target to `Filled(new_meta)`
+/// strictly on `Ok(())` (leaving all `Some` targets `Unfilled` on `Err` or
+/// unwind).
+pub(crate) fn parity_update_in_place<M: Copy>(
+    code: &ParityCode,
+    slot: DataSlot,
+    old: &[u8],
+    new: &[u8],
+    mut parity: Parities<Option<(&mut MaybeFilled<M>, M)>>,
+) -> Result<(), ParityError> {
+    for (_, entry) in parity.iter_mut() {
+        if let Some((mf, _)) = entry {
+            assert!(
+                matches!(mf.state, FillState::Filled(_)),
+                "parity_update_in_place target must be filled"
+            );
+            mf.state = FillState::Unfilled;
+        }
+    }
+    let targets = Parities {
+        p: parity.p.as_mut().map(|(mf, _)| mf.buf.0.as_mut_slice()),
+        q: parity.q.as_mut().map(|(mf, _)| mf.buf.0.as_mut_slice()),
+        r: parity.r.as_mut().map(|(mf, _)| mf.buf.0.as_mut_slice()),
+    };
+    let res = code.update(UpdateRequest {
+        slot,
+        old,
+        new,
+        parity: targets,
+    });
+    if res.is_ok() {
+        for (_, entry) in parity.iter_mut() {
+            if let Some((mf, new_meta)) = entry {
+                mf.state = FillState::Filled(*new_meta);
+            }
+        }
+    }
+    res
+}
+
+/// Transactional sealed-page encoder into a write-only [`UnfilledBuf`].
+///
+/// Encodes directly into `buf` with zero extra memset, truncates to the exact
+/// 4 KiB-aligned frame length written, and promotes to [`AlignedBuf`] strictly
+/// on `Ok(())`.
+pub(crate) fn encode_sealed_page<C: Codec>(
+    mut buf: UnfilledBuf,
+    role: PageRole,
+    val: &C::Value,
+) -> Result<AlignedBuf, FrameError<C::Error>> {
+    let aligned_len = SealedFrame::encode_into_aligned::<C>(role, val, buf.0.as_mut_slice())?;
+    buf.0.truncate(aligned_len);
+    Ok(buf.0)
+}
+
+/// Free-list of uniform-capacity write-only [`UnfilledBuf`]s for a single
+/// thread's IO path. Not thread-safe by design — each IO thread owns its own
+/// pool. Excess buffers returned during a burst beyond `max_held` are dropped
+/// so retained memory stays bounded.
 pub(crate) struct BufPool {
     buf_size: usize,
     max_held: usize,
-    free: Vec<AlignedBuf>,
+    free: Vec<UnfilledBuf>,
 }
 
 impl BufPool {
@@ -664,7 +768,7 @@ impl BufPool {
     }
 
     pub(crate) fn with_max_held(buf_size: usize, prealloc: usize, max_held: usize) -> Self {
-        let free = (0..prealloc).map(|_| AlignedBuf::new(buf_size)).collect();
+        let free = (0..prealloc).map(|_| UnfilledBuf::new(buf_size)).collect();
         Self {
             buf_size,
             max_held,
@@ -672,21 +776,21 @@ impl BufPool {
         }
     }
 
-    /// Take a uniform-size buffer from the free-list.
-    pub(crate) fn get(&mut self) -> AlignedBuf {
+    /// Take a uniform-size write-only buffer from the free-list.
+    pub(crate) fn get(&mut self) -> UnfilledBuf {
         match self.free.pop() {
-            Some(buf) => {
-                debug_assert_eq!(buf.len(), self.buf_size);
+            Some(mut buf) => {
+                buf.set_len(self.buf_size);
                 buf
             }
-            None => AlignedBuf::new(self.buf_size),
+            None => UnfilledBuf::new(self.buf_size),
         }
     }
 
     pub(crate) fn put(&mut self, buf: AlignedBuf) {
         debug_assert_eq!(buf.capacity() % self.buf_size.max(1), 0);
         if self.free.len() < self.max_held {
-            self.free.push(buf);
+            self.free.push(buf.into_unfilled());
         }
     }
 }
@@ -1024,9 +1128,9 @@ mod tests {
         let c = pool.get(); // beyond prealloc — freshly allocated
         assert_eq!(a.len(), 4096);
         assert_eq!(c.len(), 4096);
-        pool.put(a);
-        pool.put(b);
-        pool.put(c);
+        pool.put(a.fill_zero());
+        pool.put(b.fill_zero());
+        pool.put(c.fill_zero());
         assert_eq!(pool.get().len(), 4096);
     }
 
@@ -1035,7 +1139,7 @@ mod tests {
         let mut pool = BufPool::with_max_held(4096, 0, 3);
         let burst: Vec<_> = (0..10).map(|_| pool.get()).collect();
         for buf in burst {
-            pool.put(buf);
+            pool.put(buf.fill_zero());
         }
         assert_eq!(pool.free.len(), 3);
 
@@ -1044,9 +1148,46 @@ mod tests {
             .map(|_| default_pool.get())
             .collect();
         for buf in default_burst {
-            default_pool.put(buf);
+            default_pool.put(buf.fill_zero());
         }
         assert_eq!(default_pool.free.len(), BufPool::DEFAULT_MAX_HELD);
+    }
+
+    #[test]
+    fn buf_pool_and_encode_sealed_page_roundtrip() {
+        use crate::format::sealed::{Cbor, PAGE_SIZE, PageRole, SealedFrame};
+        use serde::{Deserialize, Serialize};
+
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct Msg {
+            seq: u64,
+            tag: String,
+        }
+
+        let mut pool = BufPool::new(PAGE_SIZE, 1);
+        let buf = pool.get();
+        let addr = buf.addr();
+        let msg = Msg {
+            seq: 7,
+            tag: "ok".into(),
+        };
+        let encoded =
+            encode_sealed_page::<Cbor<Msg>>(buf, PageRole::Config, &msg).expect("encode ok");
+        assert_eq!(encoded.as_ptr() as usize, addr);
+        assert_eq!(encoded.len(), PAGE_SIZE);
+        let decoded =
+            SealedFrame::decode_aligned::<Cbor<Msg>>(PageRole::Config, &encoded, PAGE_SIZE)
+                .expect("decode ok");
+        assert_eq!(decoded, msg);
+
+        pool.put(encoded);
+        let reused = pool.get();
+        assert_eq!(reused.addr(), addr);
+        let huge = Msg {
+            seq: 8,
+            tag: "x".repeat(PAGE_SIZE),
+        };
+        assert!(encode_sealed_page::<Cbor<Msg>>(reused, PageRole::Config, &huge).is_err());
     }
 
     #[test]
@@ -1302,11 +1443,16 @@ mod tests {
 
     #[test]
     fn buffer_sizes_and_niche_layout() {
+        use crate::disk::shard::ShardMeta;
+
         assert_eq!(std::mem::size_of::<AlignedBuf>(), 24);
         assert_eq!(std::mem::size_of::<UnfilledBuf>(), 24);
         assert_eq!(std::mem::size_of::<MaybeFilled>(), 32);
         assert_eq!(std::mem::size_of::<Option<MaybeFilled>>(), 32);
         assert_eq!(std::mem::size_of::<PooledBuf<'_>>(), 40);
+        assert_eq!(std::mem::size_of::<MaybeFilled<ShardMeta>>(), 40);
+        assert_eq!(std::mem::size_of::<Option<MaybeFilled<ShardMeta>>>(), 40);
+        assert_eq!(std::mem::size_of::<PooledBuf<'_, ShardMeta>>(), 48);
     }
 
     #[test]
@@ -1327,6 +1473,19 @@ mod tests {
         assert_eq!(un.capacity(), 8192);
         let zeroed = un.fill_zero();
         assert!(zeroed.as_slice().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn zeroed_buf_resize_preserves_zeros() {
+        let mut z = ZeroedBuf::new(4096);
+        assert_eq!(z.as_aligned().len(), 4096);
+        assert!(z.as_aligned().as_slice().iter().all(|&b| b == 0));
+        z.resize(1024);
+        assert_eq!(z.as_aligned().len(), 1024);
+        assert!(z.as_aligned().as_slice().iter().all(|&b| b == 0));
+        z.resize(4096);
+        assert_eq!(z.as_aligned().len(), 4096);
+        assert!(z.as_aligned().as_slice().iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -1402,14 +1561,62 @@ mod tests {
         assert!(short_res.is_err());
         assert!(!mf.is_filled());
 
-        // Completing every byte promotes to filled.
+        // Completing every byte promotes to filled and returns shared view.
         let mut cur = mf.start_fill();
         cur.write_next(&[0x44; 1500]);
         cur.write_next(&[0x55; 2596]);
-        cur.finish();
-        let filled = mf.as_filled().expect("cursor completed full length");
+        let filled = cur.finish();
         assert!(filled.as_slice()[..1500].iter().all(|&b| b == 0x44));
         assert!(filled.as_slice()[1500..].iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn parity_update_in_place_demotes_on_error_and_commits_meta_atomically() {
+        use crate::parity::{DataSlot, Parities, ParityCode};
+
+        let slot0 = DataSlot::new(0).unwrap();
+        let code = ParityCode::new(2, 2).unwrap();
+        let mut p = MaybeFilled::new_unfilled(4096);
+        let mut q = MaybeFilled::new_unfilled(4096);
+        p.fill_zero_with(4096, 1u8);
+        q.fill_zero_with(4096, 1u8);
+
+        // Mismatched `old`/`new` lengths return Err and demote all Some outputs.
+        let err = parity_update_in_place(
+            &code,
+            slot0,
+            &[0x11; 4096],
+            &[0x22; 2048],
+            Parities {
+                p: Some((&mut p, 2u8)),
+                q: Some((&mut q, 2u8)),
+                r: None,
+            },
+        )
+        .unwrap_err();
+        let _ = err;
+        assert!(!p.is_filled());
+        assert!(!q.is_filled());
+
+        // Refill and succeed: metadata transitions atomically to `2u8`.
+        p.fill_zero_with(4096, 1u8);
+        q.fill_zero_with(4096, 1u8);
+        let new = [0x22; 4096];
+        parity_update_in_place(
+            &code,
+            slot0,
+            &[0x11; 4096],
+            &new,
+            Parities {
+                p: Some((&mut p, 2u8)),
+                q: Some((&mut q, 2u8)),
+                r: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(p.filled_meta().map(|(_, &m)| m), Some(2u8));
+        assert_eq!(q.filled_meta().map(|(_, &m)| m), Some(2u8));
+        assert!(p.as_filled().unwrap().as_slice().iter().all(|&b| b == 0x33));
     }
 
     #[test]
