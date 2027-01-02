@@ -29,6 +29,7 @@ use ferraid_proto::status::{
     Severity, WindowedRate,
 };
 
+use super::faults::FailedDataPersistedProof;
 use super::mailbox::{CoordRpcError, EventfdDoorbell};
 use super::peek::PeekHandle;
 use super::{CoordState, Core};
@@ -644,10 +645,12 @@ fn apply_job_control_to(
     }
 }
 
-/// Drive one dwell-based lazy intent-clear pass (`core.clear_idle`) and return
-/// `(cleared_regions, terminal, duration_ms)`.
-pub(crate) async fn run_idle_clear(
+/// Drive one dwell-based lazy intent-clear pass (`core.clear_idle`) strictly
+/// after proving all runtime-failed data members are persisted in
+/// `ConfigMirror`, returning `(cleared_regions, terminal, duration_ms)`.
+pub(super) async fn run_idle_clear(
     core: &Core,
+    _proof: FailedDataPersistedProof,
     now_ms: u64,
     dwell_ms: u64,
 ) -> (u64, JobTerminalState, u64) {

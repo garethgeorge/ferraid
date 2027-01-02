@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bitset::Bitset;
 use crate::blockdev::BlockDev;
-use crate::layout::SWEEP_CHUNK_BYTES;
+use crate::layout::{RegionIdx, SWEEP_CHUNK_BYTES};
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::{ArrayCore, ArrayError, ParityMask, ReconstructOutcome, SurvivorDataPolicy};
@@ -340,9 +340,9 @@ impl<D: BlockDev> ArrayCore<D> {
                         // Pin unrecoverable region as unsettled so neither recovery
                         // settlement, clear_idle, nor a subsequent settle() clears
                         // its dirty bit or records clean_shutdown = 1.
-                        self.dirty.borrow_mut().pin_unsettled(region);
+                        self.dirty.borrow_mut().pin_unsettled(RegionIdx(region));
                     } else {
-                        self.dirty.borrow_mut().clear_unsettled(region);
+                        self.dirty.borrow_mut().clear_unsettled(RegionIdx(region));
                     }
                     report.progress.cursor += 1;
                     in_progress = None;

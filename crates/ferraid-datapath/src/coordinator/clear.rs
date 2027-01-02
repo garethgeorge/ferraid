@@ -48,12 +48,63 @@ use ferraid_proto::status::{EventKind, JobOutcome, JobTerminalState, LiveJobSnap
 
 use super::CoordState;
 use super::boot::{ClearTargetPlan, VdevSpec};
-use super::faults::{check_parity_epoch_overflow, unpersisted_failed_parity_pus};
+use super::faults::{
+    FailedParityFencedProof, check_parity_epoch_overflow, unpersisted_failed_parity_pus,
+};
 use super::jobs::{
     CheckpointFlushResult, CheckpointedStepper, JobTarget, StepJobOutcome, TargetResolution,
     reconcile_target_transitions, resolve_extra_replica, resolve_multi_target_terminal,
 };
 use super::mailbox::LateAttachRequest;
+
+mod checkpoint_spec {
+    use ferraid_core::array::ClearPhase;
+
+    use super::FailedParityFencedProof;
+
+    /// Checked checkpoint descriptor ensuring no `ClearPhase::ParityTail`
+    /// cursor advances past `existing_cover` without a
+    /// [`FailedParityFencedProof`]. Inner variants are private so callers can
+    /// only construct instances through the checked constructors below.
+    #[derive(Clone, Copy)]
+    pub(super) struct ClearCheckpointSpec(Inner);
+
+    #[derive(Clone, Copy)]
+    enum Inner {
+        Payload(u64),
+        ParityTailWithinCover(u64),
+        ParityTailFenced(u64, FailedParityFencedProof),
+    }
+
+    impl ClearCheckpointSpec {
+        pub(super) fn payload(cursor: u64) -> Self {
+            Self(Inner::Payload(cursor))
+        }
+
+        pub(super) fn parity_tail_within_cover(cursor: u64, existing_cover: u64) -> Self {
+            assert!(
+                cursor <= existing_cover,
+                "ParityTail checkpoint {cursor} exceeds existing_cover {existing_cover} \
+                 without FailedParityFencedProof"
+            );
+            Self(Inner::ParityTailWithinCover(cursor))
+        }
+
+        pub(super) fn parity_tail_fenced(cursor: u64, proof: FailedParityFencedProof) -> Self {
+            Self(Inner::ParityTailFenced(cursor, proof))
+        }
+
+        pub(super) fn into_phase_cursor(self) -> (ClearPhase, u64) {
+            match self.0 {
+                Inner::Payload(cursor) => (ClearPhase::Payload, cursor),
+                Inner::ParityTailWithinCover(cursor) => (ClearPhase::ParityTail, cursor),
+                Inner::ParityTailFenced(cursor, _proof) => (ClearPhase::ParityTail, cursor),
+            }
+        }
+    }
+}
+
+use checkpoint_spec::ClearCheckpointSpec;
 
 struct ClearTarget {
     plan: ClearTargetPlan,
@@ -127,10 +178,10 @@ impl ClearJob {
     fn build_checkpoint_entry(
         &self,
         t: &ClearTarget,
-        phase: ClearPhase,
-        cursor_bytes: u64,
+        spec: ClearCheckpointSpec,
         clean_pause: bool,
     ) -> TaskCheckpoint {
+        let (phase, cursor_bytes) = spec.into_phase_cursor();
         TaskCheckpoint {
             task_kind: TaskKind::ClearData,
             clean_pause,
@@ -141,6 +192,44 @@ impl ClearJob {
             new_intent_part_uuid: None,
             cursor_bytes,
             parity_epoch: 0,
+        }
+    }
+
+    fn parity_tail_spec(
+        &self,
+        cursor: u64,
+        proof: Option<FailedParityFencedProof>,
+    ) -> Option<ClearCheckpointSpec> {
+        if cursor <= self.existing_cover {
+            Some(ClearCheckpointSpec::parity_tail_within_cover(
+                cursor,
+                self.existing_cover,
+            ))
+        } else {
+            proof.map(|p| ClearCheckpointSpec::parity_tail_fenced(cursor, p))
+        }
+    }
+
+    fn max_persisted_parity_tail(&self) -> u64 {
+        self.targets
+            .iter()
+            .filter(|t| {
+                t.resolution.get() == TargetResolution::Active
+                    && t.persisted_phase.get() == ClearPhase::ParityTail
+            })
+            .map(|t| t.persisted_cursor.get())
+            .max()
+            .unwrap_or(self.existing_cover)
+    }
+
+    fn persisted_checkpoint_spec(
+        &self,
+        t: &ClearTarget,
+        proof: Option<FailedParityFencedProof>,
+    ) -> Option<ClearCheckpointSpec> {
+        match t.persisted_phase.get() {
+            ClearPhase::Payload => Some(ClearCheckpointSpec::payload(t.persisted_cursor.get())),
+            ClearPhase::ParityTail => self.parity_tail_spec(t.persisted_cursor.get(), proof),
         }
     }
 
@@ -167,19 +256,23 @@ impl ClearJob {
     /// `existing_cover`, synchronously persist `MemberState::Failed` +
     /// `parity_epoch += 1` for every runtime-failed `Ok | Syncing` parity so a
     /// power cut cannot let an unzeroed parity return `Ok` with a clean tail.
-    async fn ensure_parity_tail_fenced(&self, target_cursor: u64, context: &str) -> bool {
+    async fn ensure_parity_tail_fenced(
+        &self,
+        target_cursor: u64,
+        context: &str,
+    ) -> Result<Option<FailedParityFencedProof>, ()> {
         if target_cursor <= self.existing_cover {
-            return true;
+            return Ok(None);
         }
         match self.state.ensure_failed_parity_persisted().await {
-            Ok(()) => true,
+            Ok(proof) => Ok(Some(proof)),
             Err(e) => {
                 log::warn!(
                     "refusing to advance {context} checkpoint to {target_cursor} for {} \
                      until failed parity is persisted: {e}",
                     self.disk_label
                 );
-                false
+                Err(())
             }
         }
     }
@@ -389,9 +482,11 @@ impl ClearJob {
             })
             .max()
             .unwrap_or(self.existing_cover);
-        let parity_fenced = self
+        let parity_proof = self
             .ensure_parity_tail_fenced(max_transition_tail, "ParityTail transition")
-            .await;
+            .await
+            .ok()
+            .flatten();
 
         let mut entries = Vec::new();
         for (t, snap) in self.targets.iter().zip(snaps.iter()) {
@@ -402,19 +497,18 @@ impl ClearJob {
                 && snap.phase == ClearPhase::ParityTail
                 && t.persisted_phase.get() == ClearPhase::Payload
             {
-                let tail_cur = if parity_fenced {
-                    snap.flushed_tail_cursor
+                let spec = if let Some(proof) = parity_proof {
+                    ClearCheckpointSpec::parity_tail_fenced(snap.flushed_tail_cursor, proof)
                 } else {
-                    snap.flushed_tail_cursor.min(self.existing_cover)
+                    ClearCheckpointSpec::parity_tail_within_cover(
+                        snap.flushed_tail_cursor.min(self.existing_cover),
+                        self.existing_cover,
+                    )
                 };
-                t.persisted_phase.set(ClearPhase::ParityTail);
+                let (phase, tail_cur) = spec.into_phase_cursor();
+                t.persisted_phase.set(phase);
                 t.persisted_cursor.set(tail_cur);
-                entries.push(self.build_checkpoint_entry(
-                    t,
-                    ClearPhase::ParityTail,
-                    tail_cur,
-                    false,
-                ));
+                entries.push(self.build_checkpoint_entry(t, spec, false));
             }
         }
         let _ = self.write_entries(entries).await;
@@ -470,14 +564,32 @@ impl ClearJob {
             None
         };
 
-        if let Some(cur) = tail_flushed
-            && !self.ensure_parity_tail_fenced(cur, "ParityTail").await
-        {
-            tail_flushed = None;
+        let mut tail_fence_attempted = false;
+        let mut tail_proof: Option<FailedParityFencedProof> = None;
+        if let Some(cur) = tail_flushed {
+            tail_fence_attempted = true;
+            match self.ensure_parity_tail_fenced(cur, "ParityTail").await {
+                Ok(proof) => tail_proof = proof,
+                Err(()) => tail_flushed = None,
+            }
         }
 
         self.reconcile_target_transitions().await;
         let post_snaps = self.live_snapshots();
+
+        // If `clean_pause` needs to downgrade an already-fenced `ParityTail`
+        // checkpoint (`persisted_cursor > existing_cover`) after a parity flush
+        // error, attempt fencing once so the downgrade entry carries a fresh
+        // proof without ever advancing past `persisted_cursor`.
+        if clean_pause && tail_flushed.is_none() && !tail_fence_attempted {
+            let max_persisted_tail = self.max_persisted_parity_tail();
+            if let Ok(proof) = self
+                .ensure_parity_tail_fenced(max_persisted_tail, "ParityTail pause")
+                .await
+            {
+                tail_proof = proof;
+            }
+        }
 
         let mut all_flushed = true;
         let mut any_clean = false;
@@ -489,48 +601,29 @@ impl ClearJob {
             let Some(snap) = post_snaps[idx] else {
                 continue;
             };
-            let flushed_ok = match snap.phase {
-                ClearPhase::Payload => {
-                    if payload_flushes
-                        .iter()
-                        .find(|&&(d_idx, _)| d_idx == t.plan.data_idx)
-                        .is_some_and(|(_, r)| r.is_ok())
-                    {
+            let new_spec = match snap.phase {
+                ClearPhase::Payload => payload_flushes
+                    .iter()
+                    .find(|&&(d_idx, _)| d_idx == t.plan.data_idx)
+                    .is_some_and(|(_, r)| r.is_ok())
+                    .then(|| {
                         let cur = pre_snaps[idx].map_or(snap.cursor_bytes, |s| s.cursor_bytes);
-                        t.persisted_phase.set(ClearPhase::Payload);
-                        t.persisted_cursor.set(cur);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                ClearPhase::ParityTail => {
-                    if tail_flushed.is_some() {
-                        t.persisted_phase.set(ClearPhase::ParityTail);
-                        t.persisted_cursor.set(snap.flushed_tail_cursor);
-                        true
-                    } else {
-                        false
-                    }
-                }
+                        ClearCheckpointSpec::payload(cur)
+                    }),
+                ClearPhase::ParityTail => tail_flushed.and_then(|flushed_cur| {
+                    self.parity_tail_spec(snap.flushed_tail_cursor.min(flushed_cur), tail_proof)
+                }),
             };
-            if flushed_ok {
+            if let Some(spec) = new_spec {
+                let (phase, cur) = spec.into_phase_cursor();
+                t.persisted_phase.set(phase);
+                t.persisted_cursor.set(cur);
                 any_clean |= clean_pause;
-                entries.push(self.build_checkpoint_entry(
-                    t,
-                    t.persisted_phase.get(),
-                    t.persisted_cursor.get(),
-                    clean_pause,
-                ));
+                entries.push(self.build_checkpoint_entry(t, spec, clean_pause));
             } else {
                 all_flushed = false;
-                if clean_pause {
-                    entries.push(self.build_checkpoint_entry(
-                        t,
-                        t.persisted_phase.get(),
-                        t.persisted_cursor.get(),
-                        false,
-                    ));
+                if clean_pause && let Some(spec) = self.persisted_checkpoint_spec(t, tail_proof) {
+                    entries.push(self.build_checkpoint_entry(t, spec, false));
                 }
             }
         }
@@ -652,17 +745,22 @@ impl CheckpointedStepper for ClearJob {
     }
 
     async fn clear_clean_pause_on_resume(&self) {
+        // Intentionally fence failed parities eagerly before resuming a
+        // `ParityTail` cursor already past `existing_cover`.
+        let max_tail = self.max_persisted_parity_tail();
+        let tail_proof = self
+            .ensure_parity_tail_fenced(max_tail, "ParityTail resume")
+            .await
+            .ok()
+            .flatten();
+
         let entries = self
             .targets
             .iter()
             .filter(|t| t.resolution.get() == TargetResolution::Active)
-            .map(|t| {
-                self.build_checkpoint_entry(
-                    t,
-                    t.persisted_phase.get(),
-                    t.persisted_cursor.get(),
-                    false,
-                )
+            .filter_map(|t| {
+                let spec = self.persisted_checkpoint_spec(t, tail_proof)?;
+                Some(self.build_checkpoint_entry(t, spec, false))
             })
             .collect();
         let _ = self.write_entries(entries).await;

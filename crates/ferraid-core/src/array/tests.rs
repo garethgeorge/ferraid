@@ -1,7 +1,9 @@
 use super::*;
 use crate::blockdev::{AlignedBuf, MaybeFilled, UnfilledBuf};
 use crate::intent::IntentParams;
+use crate::layout::RegionIdx;
 use crate::meta::DEFAULT_IO_ALIGN;
+use crate::sync::range_lock::LockUnit;
 use crate::test_support::{MemDev, poll_once};
 
 fn dense_data<D>(devs: Vec<D>) -> Vec<DataMemberInit<D>> {
@@ -305,7 +307,7 @@ fn fail_disk_and_mark_absent_drop_handles_immediately() {
 
     arr.core.fail_disk(DiskRef::Data(0));
     assert_eq!(arr.data_probes[0].live.get(), 0);
-    assert!(!arr.core.data[0].has_dev());
+    assert!(!arr.core.data[VdevIdx(0)].has_dev());
     assert_eq!(arr.core.vdev_io_align(0), Some(4096));
     assert_eq!(arr.data_probes[1].live.get(), 1);
 
@@ -319,7 +321,7 @@ fn fail_disk_and_mark_absent_drop_handles_immediately() {
 
     arr.core.mark_absent(DiskRef::Data(1));
     assert_eq!(arr.data_probes[1].live.get(), 0);
-    assert!(!arr.core.data[1].has_dev());
+    assert!(!arr.core.data[VdevIdx(1)].has_dev());
 
     arr.core.mark_absent(DiskRef::Parity(1));
     assert_eq!(arr.parity_probes[1].live.get(), 0);
@@ -381,8 +383,8 @@ fn failed_data_init_drops_handle_immediately_and_parity_is_authoritative_at_reco
         }],
     )
     .unwrap();
-    assert!(!reopened.data[0].has_dev());
-    assert_eq!(reopened.data[0].health(), DiskHealth::Failed);
+    assert!(!reopened.data[VdevIdx(0)].has_dev());
+    assert_eq!(reopened.data[VdevIdx(0)].health(), DiskHealth::Failed);
 
     let step_done = smol::block_on(reopened.recover()).unwrap();
     assert!(!step_done.was_clean);
@@ -409,8 +411,8 @@ fn cancel_rebuild_immediately_drops_spare_handles() {
     assert_eq!(d_probe.live.get(), 1);
     assert!(arr.core.cancel_data_rebuild().is_some());
     assert_eq!(d_probe.live.get(), 0);
-    assert!(!arr.core.data[0].has_dev());
-    assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
+    assert!(!arr.core.data[VdevIdx(0)].has_dev());
+    assert_eq!(arr.core.data[VdevIdx(0)].health(), DiskHealth::Failed);
 
     // Parity spare cancel drops both D and M immediately.
     arr.core.fail_disk(DiskRef::Parity(0));
@@ -448,8 +450,8 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
         &[0x33; 4096]
     );
     assert_eq!(arr.data_probes[0].live.get(), 0);
-    assert!(!arr.core.data[0].has_dev());
-    assert_eq!(arr.core.data[0].health(), DiskHealth::Failed);
+    assert!(!arr.core.data[VdevIdx(0)].has_dev());
+    assert_eq!(arr.core.data[VdevIdx(0)].health(), DiskHealth::Failed);
 
     // 2a. Fatal write error on Data(1) with P=2 covering both failed data
     //     disks: seamlessly fails over to degraded reconstruct-write while
@@ -463,8 +465,8 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
     arr.data_probes[1].fatal_writes.set(true);
     smol::block_on(arr.core.write(1, 0, &wbuf2)).unwrap();
     assert_eq!(arr.data_probes[1].live.get(), 0);
-    assert!(!arr.core.data[1].has_dev());
-    assert_eq!(arr.core.data[1].health(), DiskHealth::Failed);
+    assert!(!arr.core.data[VdevIdx(1)].has_dev());
+    assert_eq!(arr.core.data[VdevIdx(1)].health(), DiskHealth::Failed);
     assert_eq!(
         smol::block_on(arr.core.read(1, 0, &mut rbuf))
             .unwrap()
@@ -489,8 +491,8 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
         "expected {eio:?}, got {err:?}"
     );
     assert_eq!(arr_p1.data_probes[1].live.get(), 0);
-    assert!(!arr_p1.core.data[1].has_dev());
-    assert_eq!(arr_p1.core.data[1].health(), DiskHealth::Failed);
+    assert!(!arr_p1.core.data[VdevIdx(1)].has_dev());
+    assert_eq!(arr_p1.core.data[VdevIdx(1)].health(), DiskHealth::Failed);
 
     // 3. Fatal payload write error on Parity(0) and fatal intent write error on Parity(1).
     let arr2 = make_tracked_array(2, 2);
@@ -541,8 +543,8 @@ fn fatal_io_errors_immediately_drop_data_and_parity_handles() {
         "expected {eio:?}, got {err:?}"
     );
     assert_eq!(d_probe.live.get(), 0);
-    assert!(!arr4.core.data[0].has_dev());
-    assert_eq!(arr4.core.data[0].health(), DiskHealth::Failed);
+    assert!(!arr4.core.data[VdevIdx(0)].has_dev());
+    assert_eq!(arr4.core.data[VdevIdx(0)].health(), DiskHealth::Failed);
 }
 
 #[test]
@@ -722,10 +724,10 @@ fn new_with_member_slots_reconstructs_absent_data_disk() {
     )
     .unwrap();
 
-    assert_eq!(reopened.data[0].health(), DiskHealth::Healthy);
-    assert_eq!(reopened.data[1].health(), DiskHealth::Absent);
-    assert!(!reopened.data[1].has_dev());
-    assert_eq!(reopened.data[1].metrics().failed, 1);
+    assert_eq!(reopened.data[VdevIdx(0)].health(), DiskHealth::Healthy);
+    assert_eq!(reopened.data[VdevIdx(1)].health(), DiskHealth::Absent);
+    assert!(!reopened.data[VdevIdx(1)].has_dev());
+    assert_eq!(reopened.data[VdevIdx(1)].metrics().failed, 1);
     assert_eq!(reopened.stats().disks_failed, 1);
     assert_eq!(reopened.vdev_io_align(1), Some(4096));
 
@@ -831,8 +833,8 @@ fn beyond_tolerance_recovery_pins_unrecoverable_regions_dirty_and_unclean() {
     assert!(core.dirty_region_union().get(0));
     assert!(core.dirty_region_union().get(1));
     assert!(!core.parity[0].was_clean_shutdown());
-    assert!(core.dirty.borrow().is_unsettled(0));
-    assert!(core.dirty.borrow().is_unsettled(1));
+    assert!(core.dirty.borrow().is_unsettled(RegionIdx(0)));
+    assert!(core.dirty.borrow().is_unsettled(RegionIdx(1)));
     assert_eq!(core.dirty.borrow().unsettled_count(), 2);
 
     // Neither `clear_idle` nor `settle` may clear pinned unrecoverable
@@ -842,8 +844,8 @@ fn beyond_tolerance_recovery_pins_unrecoverable_regions_dirty_and_unclean() {
     assert!(core.dirty_region_union().get(0));
     assert!(core.dirty_region_union().get(1));
     assert!(!core.parity[0].was_clean_shutdown());
-    assert!(core.dirty.borrow().is_unsettled(0));
-    assert!(core.dirty.borrow().is_unsettled(1));
+    assert!(core.dirty.borrow().is_unsettled(RegionIdx(0)));
+    assert!(core.dirty.borrow().is_unsettled(RegionIdx(1)));
     assert_eq!(core.dirty.borrow().tracked_stamps_len(), 0);
 }
 
@@ -868,7 +870,7 @@ fn replace_disk_discards_stale_rebuild_when_target_went_absent() {
 
     // Target vanishes mid-rebuild -> Absent.
     core.mark_absent(DiskRef::Data(0));
-    assert_eq!(core.data[0].health(), DiskHealth::Absent);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Absent);
 
     // Replacing the now-Absent target must discard the stale rebuild state
     // and succeed instead of failing with "another rebuild or parity sync is in progress".
@@ -876,7 +878,7 @@ fn replace_disk_discards_stale_rebuild_when_target_went_absent() {
         .unwrap();
     let done = smol::block_on(core.data_rebuild_step(u64::MAX)).unwrap();
     assert!(done.progress.done);
-    assert_eq!(core.data[0].health(), DiskHealth::Healthy);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Healthy);
 
     let mut r0 = MaybeFilled::new_unfilled(4096);
     assert_eq!(
@@ -929,9 +931,9 @@ fn recover_gather_codeword_reconstructs_rebuilding_disk_instead_of_reading_spare
     garbage.as_mut_slice().fill(0xEE);
     smol::block_on(poisoned_spare.write_at(0, &garbage)).unwrap();
     core.replace_data_disk(0, poisoned_spare).unwrap();
-    assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Rebuilding);
 
-    let reads_before = core.data[0].metrics().dev_reads;
+    let reads_before = core.data[VdevIdx(0)].metrics().dev_reads;
     let rep = smol::block_on(core.recover()).unwrap();
     assert!(rep.progress.done);
     assert_eq!(rep.unrecoverable_bytes, 0);
@@ -939,7 +941,7 @@ fn recover_gather_codeword_reconstructs_rebuilding_disk_instead_of_reading_spare
 
     // Recovery must NEVER have read the unfilled Rebuilding spare as ground truth.
     assert_eq!(
-        core.data[0].metrics().dev_reads,
+        core.data[VdevIdx(0)].metrics().dev_reads,
         reads_before,
         "recover must reconstruct Rebuilding data disk rather than reading unfilled spare"
     );
@@ -1168,12 +1170,12 @@ fn cancel_rebuild_mid_await_and_immediate_restart_aba_returns_cancelled_without_
     assert_eq!(cancelled.progress.cursor, 8192);
     let spare2 = GatedDev::new(32 * 1024);
     core.replace_data_disk(0, spare2).unwrap();
-    assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Rebuilding);
     let run2_buf_ptrs = core
         .data_rebuild
         .with_bufs(MemberCodewordBufs::buf_ptrs)
         .unwrap();
-    let spare2_writes_before = core.data[0].metrics().dev_writes;
+    let spare2_writes_before = core.data[VdevIdx(0)].metrics().dev_writes;
 
     let mut fresh_fut = Box::pin(core.data_rebuild_step(u64::MAX));
     assert!(poll_once(fresh_fut.as_mut()).is_pending());
@@ -1186,9 +1188,9 @@ fn cancel_rebuild_mid_await_and_immediate_restart_aba_returns_cancelled_without_
         std::task::Poll::Ready(Err(ArrayError::Cancelled)) => {}
         other => panic!("expected Cancelled from stale rebuild, got {other:?}"),
     }
-    assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Rebuilding);
     assert_eq!(
-        core.data[0].metrics().dev_writes,
+        core.data[VdevIdx(0)].metrics().dev_writes,
         spare2_writes_before,
         "cancelled rebuild must not write into restarted rebuild's spare"
     );
@@ -1208,7 +1210,7 @@ fn cancel_rebuild_mid_await_and_immediate_restart_aba_returns_cancelled_without_
     };
     assert!(done.progress.done);
     assert_eq!(done.progress.cursor, 32 * 1024);
-    assert_eq!(core.data[0].health(), DiskHealth::Healthy);
+    assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Healthy);
     assert!(!core.data_rebuild.is_active());
 
     let mut r0 = MaybeFilled::new_unfilled(4096);
@@ -1505,7 +1507,7 @@ fn degraded_512b_boot_with_persisted_4k_io_align_rebuilds_4k_tail_stripe() {
     deg.replace_data_disk(1, d1_spare).unwrap();
     let rb_d1 = smol::block_on(deg.data_rebuild_step(u64::MAX)).unwrap();
     assert!(rb_d1.progress.done);
-    assert_eq!(deg.data[1].health(), DiskHealth::Healthy);
+    assert_eq!(deg.data[VdevIdx(1)].health(), DiskHealth::Healthy);
 
     let mut read_d1_tail = MaybeFilled::new_unfilled(4096);
     assert_eq!(
@@ -1820,11 +1822,11 @@ fn transient_rollback_write_failure_marks_affected_disk_failed() {
             ..
         }))
     ));
-    assert_eq!(core_a.data[0].health(), DiskHealth::Failed);
-    assert!(!core_a.data[0].has_dev());
+    assert_eq!(core_a.data[VdevIdx(0)].health(), DiskHealth::Failed);
+    assert!(!core_a.data[VdevIdx(0)].has_dev());
     assert_eq!(core_a.parity[0].health(), DiskHealth::Healthy);
     assert_eq!(core_a.parity[1].health(), DiskHealth::Healthy);
-    assert!(core_a.dirty.borrow().is_unsettled(0));
+    assert!(core_a.dirty.borrow().is_unsettled(RegionIdx(0)));
 
     let mut r0 = MaybeFilled::new_unfilled(4096);
     assert_eq!(
@@ -1846,11 +1848,11 @@ fn transient_rollback_write_failure_marks_affected_disk_failed() {
             ..
         }))
     ));
-    assert_eq!(core_b.data[0].health(), DiskHealth::Healthy);
+    assert_eq!(core_b.data[VdevIdx(0)].health(), DiskHealth::Healthy);
     assert_eq!(core_b.parity[0].health(), DiskHealth::Failed);
     assert!(!core_b.parity[0].has_dev() && !core_b.parity[0].has_intent());
     assert_eq!(core_b.parity[1].health(), DiskHealth::Healthy);
-    assert!(core_b.dirty.borrow().is_unsettled(0));
+    assert!(core_b.dirty.borrow().is_unsettled(RegionIdx(0)));
 
     let mut r0_b = MaybeFilled::new_unfilled(4096);
     assert_eq!(
@@ -1962,7 +1964,7 @@ fn write_parked_on_stripe_lock_reconstruct_writes_or_rejects_after_rebuilding_sw
     d1_init.as_mut_slice().fill(0x11);
     smol::block_on(core.write(1, 0, &d1_init)).unwrap();
 
-    let lock_guard = smol::block_on(core.locks.lock(0..1));
+    let lock_guard = smol::block_on(core.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut new_data = AlignedBuf::new(4096);
     new_data.as_mut_slice().fill(0xAA);
     let mut w_fut = Box::pin(core.write(0, 0, &new_data));
@@ -1988,7 +1990,7 @@ fn write_parked_on_stripe_lock_reconstruct_writes_or_rejects_after_rebuilding_sw
     //    the parked write rejects with DevError::Dead and leaves spare untouched.
     let (core2, _) = make_array(3, 2);
     smol::block_on(core2.write(0, 0, &init)).unwrap();
-    let lock_guard2 = smol::block_on(core2.locks.lock(0..1));
+    let lock_guard2 = smol::block_on(core2.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut w_fut2 = Box::pin(core2.write(0, 0, &new_data));
     assert!(poll_once(w_fut2.as_mut()).is_pending());
     core2.fail_disk(DiskRef::Data(0));
@@ -2028,7 +2030,7 @@ fn degraded_read_parked_on_stripe_lock_survives_rebuilding_to_healthy_promotion(
 
     // Hold block 0's lock so `read(0, 0, ...)` takes `degraded_read` and
     // parks before reconstructing.
-    let lock_guard = smol::block_on(core.locks.lock(0..1));
+    let lock_guard = smol::block_on(core.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut out = MaybeFilled::new_unfilled(4096);
     let mut r_fut = Box::pin(core.read(0, 0, &mut out));
     assert!(poll_once(r_fut.as_mut()).is_pending());
@@ -2045,8 +2047,9 @@ fn degraded_read_parked_on_stripe_lock_survives_rebuilding_to_healthy_promotion(
         crate::disk::shard::ShardKind::Reconstructed,
         expected.as_slice(),
     );
-    smol::block_on(core.data[0].write_rebuilding(0, expected.len(), &mut rec_slot)).unwrap();
-    assert!(core.data[0].promote_rebuilding_to_healthy());
+    smol::block_on(core.data[VdevIdx(0)].write_rebuilding(0, expected.len(), &mut rec_slot))
+        .unwrap();
+    assert!(core.data[VdevIdx(0)].promote_rebuilding_to_healthy());
     drop(lock_guard);
 
     let filled = smol::block_on(r_fut).unwrap();
@@ -2064,7 +2067,7 @@ fn scrub_step_parked_on_stripe_lock_aborts_on_fail_and_rebuilding_swap() {
     smol::block_on(core.parity[0].as_healthy().unwrap().read(0, &mut p_before)).unwrap();
     smol::block_on(core.parity[1].as_healthy().unwrap().read(0, &mut q_before)).unwrap();
 
-    let lock_guard = smol::block_on(core.locks.lock(0..1));
+    let lock_guard = smol::block_on(core.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut s_fut = Box::pin(core.scrub_step(4096));
     assert!(poll_once(s_fut.as_mut()).is_pending());
 
@@ -2112,7 +2115,7 @@ fn set_now_ticks_stamps_writes_and_clear_idle_decoupled_from_range_lock() {
 
     // Hold a RangeLock inside region 0 (e.g. concurrent scrub/degraded_read):
     // decoupled `clear_idle` MUST STILL clear region 0 without blocking on `locks`!
-    let _stripe_lock = smol::block_on(core.locks.lock(0..1));
+    let _stripe_lock = smol::block_on(core.locks.lock(LockUnit(0)..LockUnit(1)));
     assert_eq!(smol::block_on(core.clear_idle(1100, 100)).unwrap(), 1);
     assert!(!core.dirty_region_union().get(0));
     drop(_stripe_lock);
@@ -2122,7 +2125,7 @@ fn set_now_ticks_stamps_writes_and_clear_idle_decoupled_from_range_lock() {
     // cleanly once the clear guard drops.
     let clear_guard = core
         .idle_clear_gate
-        .try_begin_clear(0)
+        .try_begin_clear(RegionIdx(0))
         .expect("region 0 idle for clear");
     let mut w_fut = Box::pin(core.write(0, 0, &w));
     assert!(poll_once(w_fut.as_mut()).is_pending());
@@ -2160,7 +2163,7 @@ fn retired_stats_keeps_array_stats_monotonic_across_data_and_parity_replace() {
 
     // Fail and replace Data(0).
     core.fail_disk(DiskRef::Data(0));
-    let d0_before = core.data[0].metrics();
+    let d0_before = core.data[VdevIdx(0)].metrics();
     assert!(d0_before.dev_writes > 0);
     assert_eq!(d0_before.read_errors, 1);
     assert_eq!(d0_before.failed, 1);
@@ -2169,7 +2172,7 @@ fn retired_stats_keeps_array_stats_monotonic_across_data_and_parity_replace() {
 
     core.replace_data_disk(0, MemDev::with_align(32 * 1024, 4096))
         .unwrap();
-    let d0_after = core.data[0].metrics();
+    let d0_after = core.data[VdevIdx(0)].metrics();
     assert_eq!(d0_after.dev_reads, 0);
     assert_eq!(d0_after.dev_writes, 0);
     assert_eq!(d0_after.read_errors, 0);
@@ -2345,7 +2348,7 @@ fn recover_step_bytes_reports_live_progress_and_preserves_unrecoverable_unsettle
     assert_eq!(b2.unrecoverable_bytes, 8192);
     assert_eq!(b2.total_bytes, 16384);
     assert!(
-        deg.dirty.borrow().is_unsettled(0),
+        deg.dirty.borrow().is_unsettled(RegionIdx(0)),
         "unrecoverable span in earlier batch must keep region pinned unsettled"
     );
     assert!(
@@ -2861,10 +2864,10 @@ fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chu
 
     // 1. Single 4 KiB degraded read at offset 4096 must read EXACTLY 4 KiB
     //    per healthy survivor (zero 64 KiB / 256 KiB read amplification).
-    let d1_before = core.data[1].metrics();
-    let d2_before = core.data[2].metrics();
+    let d1_before = core.data[VdevIdx(1)].metrics();
+    let d2_before = core.data[VdevIdx(2)].metrics();
     let p0_before = core.parity[0].metrics();
-    let d0_before = core.data[0].metrics();
+    let d0_before = core.data[VdevIdx(0)].metrics();
 
     let mut r4k = MaybeFilled::new_unfilled(4096);
     assert_eq!(
@@ -2875,28 +2878,34 @@ fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chu
     );
 
     assert_eq!(
-        core.data[1].metrics().dev_read_bytes - d1_before.dev_read_bytes,
+        core.data[VdevIdx(1)].metrics().dev_read_bytes - d1_before.dev_read_bytes,
         4096
     );
-    assert_eq!(core.data[1].metrics().dev_reads - d1_before.dev_reads, 1);
     assert_eq!(
-        core.data[2].metrics().dev_read_bytes - d2_before.dev_read_bytes,
+        core.data[VdevIdx(1)].metrics().dev_reads - d1_before.dev_reads,
+        1
+    );
+    assert_eq!(
+        core.data[VdevIdx(2)].metrics().dev_read_bytes - d2_before.dev_read_bytes,
         4096
     );
-    assert_eq!(core.data[2].metrics().dev_reads - d2_before.dev_reads, 1);
+    assert_eq!(
+        core.data[VdevIdx(2)].metrics().dev_reads - d2_before.dev_reads,
+        1
+    );
     assert_eq!(
         core.parity[0].metrics().dev_read_bytes - p0_before.dev_read_bytes,
         4096
     );
     assert_eq!(core.parity[0].metrics().dev_reads - p0_before.dev_reads, 1);
     assert_eq!(
-        core.data[0].metrics().reconstructed_bytes - d0_before.reconstructed_bytes,
+        core.data[VdevIdx(0)].metrics().reconstructed_bytes - d0_before.reconstructed_bytes,
         4096
     );
 
     // 2. Large degraded read (> SWEEP_CHUNK_BYTES = 256 KiB): 320 KiB chunks
     //    cleanly into 256 KiB + 64 KiB (2 reads per survivor, exact 320 KiB total).
-    let d1_mid = core.data[1].metrics();
+    let d1_mid = core.data[VdevIdx(1)].metrics();
     let p0_mid = core.parity[0].metrics();
     let large_len = (SWEEP_CHUNK_BYTES + 64 * 1024) as usize;
     let mut r_large = MaybeFilled::new_unfilled(large_len);
@@ -2907,10 +2916,13 @@ fn degraded_read_4k_avoids_read_amplification_and_large_read_chunks_at_sweep_chu
         &expected_d0[..large_len]
     );
     assert_eq!(
-        core.data[1].metrics().dev_read_bytes - d1_mid.dev_read_bytes,
+        core.data[VdevIdx(1)].metrics().dev_read_bytes - d1_mid.dev_read_bytes,
         large_len as u64
     );
-    assert_eq!(core.data[1].metrics().dev_reads - d1_mid.dev_reads, 2);
+    assert_eq!(
+        core.data[VdevIdx(1)].metrics().dev_reads - d1_mid.dev_reads,
+        2
+    );
     assert_eq!(
         core.parity[0].metrics().dev_read_bytes - p0_mid.dev_read_bytes,
         large_len as u64
@@ -3165,8 +3177,11 @@ fn clear_idle_batches_per_bitmap_page_and_preserves_eligibility_on_partial_trans
     for r in 0..4u64 {
         smol::block_on(core.write(0, r * region, &w)).unwrap();
     }
-    core.dirty.borrow_mut().pin_unsettled(2);
-    let write_gate_r1 = smol::block_on(core.idle_clear_gate.enter_write(1..2));
+    core.dirty.borrow_mut().pin_unsettled(RegionIdx(2));
+    let write_gate_r1 = smol::block_on(
+        core.idle_clear_gate
+            .enter_write(RegionRange::new(RegionIdx(1), RegionIdx(2))),
+    );
     let p0_flushes_part3 = p0_intent_dev.flushes.get();
     let p1_flushes_part3 = p1_intent_dev.flushes.get();
 
@@ -3344,8 +3359,8 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
     smol::block_on(core.write(1, 0, &w1)).unwrap();
     core.fail_disk(DiskRef::Data(0));
 
-    let d1_reads_before = core.data[1].metrics().dev_reads;
-    let d2_reads_before = core.data[2].metrics().dev_reads;
+    let d1_reads_before = core.data[VdevIdx(1)].metrics().dev_reads;
+    let d2_reads_before = core.data[VdevIdx(2)].metrics().dev_reads;
     let p0_reads_before = core.parity[0].metrics().dev_reads;
     let p1_reads_before = core.parity[1].metrics().dev_reads;
 
@@ -3355,12 +3370,12 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
     assert_eq!(rep.bytes_rewritten, 8192);
     // Region size (8192) <= SWEEP_CHUNK_BYTES => exactly 1 chunk read per survivor.
     assert_eq!(
-        core.data[1].metrics().dev_reads - d1_reads_before,
+        core.data[VdevIdx(1)].metrics().dev_reads - d1_reads_before,
         1,
         "healthy survivor Data(1) must be read once (no double-read)"
     );
     assert_eq!(
-        core.data[2].metrics().dev_reads - d2_reads_before,
+        core.data[VdevIdx(2)].metrics().dev_reads - d2_reads_before,
         1,
         "healthy survivor Data(2) must be read once (no double-read)"
     );
@@ -3386,7 +3401,7 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
         matches!(err, ArrayError::Dev(e) if e == eio),
         "fatal healthy-data read must abort recovery, got {err:?}"
     );
-    assert_eq!(core.data[1].health(), DiskHealth::Failed);
+    assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::Failed);
     assert!(core.dirty_region_union().get(0));
 
     // 3. Across N > DATA_IO_BATCH (19 data + 2 parity) waves:
@@ -3407,7 +3422,7 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
         "fatal read in wave 2 must abort recovery, got {err:?}"
     );
     assert_eq!(
-        wide_eio.data[DATA_IO_BATCH + 1].health(),
+        wide_eio.data[VdevIdx(DATA_IO_BATCH + 1)].health(),
         DiskHealth::Failed
     );
 
@@ -3423,7 +3438,7 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
     // Park wave 1 on Data(1) so Step 1 finishes with Data(17) Healthy,
     // then fail Data(17) externally before wave 2 begins.
     wide_dead_devs[1].gate_reads.set(true);
-    let d16_reads_before = wide_dead.data[DATA_IO_BATCH].metrics().dev_reads;
+    let d16_reads_before = wide_dead.data[VdevIdx(DATA_IO_BATCH)].metrics().dev_reads;
     let p0_reads_before = wide_dead.parity[0].metrics().dev_reads;
     let mut rec_fut = Box::pin(wide_dead.recover_step(1));
     assert!(poll_once(rec_fut.as_mut()).is_pending());
@@ -3437,7 +3452,7 @@ fn degraded_recovery_reads_healthy_data_once_and_aborts_on_fatal_healthy_data_ac
     );
     // Active wave-2 peer (Data(16)) and concurrent parity read (P0) both drained.
     assert_eq!(
-        wide_dead.data[DATA_IO_BATCH].metrics().dev_reads - d16_reads_before,
+        wide_dead.data[VdevIdx(DATA_IO_BATCH)].metrics().dev_reads - d16_reads_before,
         1
     );
     assert_eq!(wide_dead.parity[0].metrics().dev_reads - p0_reads_before, 1);
@@ -3766,11 +3781,11 @@ fn heal_vdev_transient_survivor_error_preserves_target_health() {
         "expected transient survivor error, got {err:?}"
     );
     assert_eq!(
-        core.data[0].health(),
+        core.data[VdevIdx(0)].health(),
         DiskHealth::Healthy,
         "transient survivor read error during self-heal must leave target Healthy"
     );
-    assert_eq!(core.data[1].health(), DiskHealth::Healthy);
+    assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::Healthy);
 
     // Once the transient survivor error clears, retry reconstructs the exact bytes.
     d1.fail_read.set(None);
@@ -3850,7 +3865,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .replace_data_disk_at_cursor(0, sp1.clone(), disk_len as u64)
         .unwrap();
 
-    let lock1 = smol::block_on(core1.locks.lock(0..1));
+    let lock1 = smol::block_on(core1.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut out1 = MaybeFilled::new_unfilled(4096);
     let mut r_fut1 = Box::pin(core1.read(0, 0, &mut out1));
     assert!(poll_once(r_fut1.as_mut()).is_pending());
@@ -3858,7 +3873,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
     // Promote Rebuilding -> Healthy while reader is parked on stripe lock.
     let rep1 = smol::block_on(core1.data_rebuild_step(0)).unwrap();
     assert!(rep1.progress.done);
-    assert_eq!(core1.data[0].health(), DiskHealth::Healthy);
+    assert_eq!(core1.data[VdevIdx(0)].health(), DiskHealth::Healthy);
     sp1.inner.fail_read.set(Some(eio));
     drop(lock1);
 
@@ -3876,7 +3891,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .replace_data_disk_at_cursor(0, sp2.clone(), disk_len as u64)
         .unwrap();
 
-    let lock2 = smol::block_on(core2.locks.lock(0..1));
+    let lock2 = smol::block_on(core2.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut out2 = MaybeFilled::new_unfilled(4096);
     let mut r_fut2 = Box::pin(core2.read(0, 0, &mut out2));
     assert!(poll_once(r_fut2.as_mut()).is_pending());
@@ -3905,7 +3920,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         .replace_data_disk_at_cursor(0, sp3.clone(), disk_len as u64)
         .unwrap();
 
-    let lock3 = smol::block_on(core3.locks.lock(0..1));
+    let lock3 = smol::block_on(core3.locks.lock(LockUnit(0)..LockUnit(1)));
     let mut out3 = MaybeFilled::new_unfilled(4096);
     let mut r_fut3 = Box::pin(core3.read(0, 0, &mut out3));
     assert!(poll_once(r_fut3.as_mut()).is_pending());
@@ -3920,7 +3935,7 @@ fn degraded_read_after_concurrent_rebuild_promotion_handles_fatal_and_transient_
         matches!(err, ArrayError::Dev(e) if e == eagain),
         "expected transient read error on promoted spare, got {err:?}"
     );
-    assert_eq!(core3.data[0].health(), DiskHealth::Healthy);
+    assert_eq!(core3.data[VdevIdx(0)].health(), DiskHealth::Healthy);
 }
 
 #[test]

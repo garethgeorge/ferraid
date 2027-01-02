@@ -723,6 +723,7 @@ impl<D: BlockDev> ArrayCore<D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::array::VdevIdx;
     use crate::blockdev::AlignedBuf;
     use crate::test_support::poll_once;
     use std::task::Poll;
@@ -1001,7 +1002,7 @@ mod tests {
         let (core, data_devs, _parity_devs, _params) = make_sweep_array(&lens, 1, 8192);
         block_on(core.settle()).unwrap();
 
-        let wave2_reads_before = core.data[DATA_IO_BATCH].metrics().dev_reads;
+        let wave2_reads_before = core.data[VdevIdx(DATA_IO_BATCH)].metrics().dev_reads;
         data_devs[0].gate_reads.set(true);
         let mut s_fut = Box::pin(core.scrub_step(4096));
         assert!(poll_once(s_fut.as_mut()).is_pending());
@@ -1014,7 +1015,7 @@ mod tests {
             "expected Cancelled between data read waves, got {err:?}"
         );
         assert_eq!(
-            core.data[DATA_IO_BATCH].metrics().dev_reads,
+            core.data[VdevIdx(DATA_IO_BATCH)].metrics().dev_reads,
             wave2_reads_before
         );
     }

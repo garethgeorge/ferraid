@@ -4,7 +4,7 @@
 use crate::blockdev::{AlignedBuf, BlockDev, DevError, MaybeFilled, ScratchPool};
 use crate::disk::data::HealthyData;
 
-use super::{ArrayCore, ArrayError};
+use super::{ArrayCore, ArrayError, VdevIdx};
 
 impl<D: BlockDev> ArrayCore<D> {
     /// Read `buf.len()` bytes at `off` on vdev. Healthy reads are plain
@@ -22,7 +22,7 @@ impl<D: BlockDev> ArrayCore<D> {
     ) -> Result<&'b AlignedBuf, ArrayError> {
         let len = buf.len();
         buf.reset_unfilled(len);
-        self.check_request(vdev, off, len)?;
+        let vdev = self.check_request(vdev, off, len)?;
         self.data[vdev].note_guest_read(len as u64);
 
         let Some(lease) = self.data[vdev].as_healthy() else {
@@ -46,7 +46,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// reconstruction succeeded, still returns the reconstructed bytes.
     async fn heal_or_degraded_read<'b>(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         lease: HealthyData<'_, D>,
         off: u64,
         buf: &'b mut MaybeFilled,
@@ -62,7 +62,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     async fn heal_vdev_locked<'b>(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         lease: HealthyData<'_, D>,
         off: u64,
         buf: &'b mut MaybeFilled,
@@ -132,7 +132,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// with a concurrent write's data-landed/parity-not-yet-landed window.
     async fn degraded_read<'b>(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         off: u64,
         buf: &'b mut MaybeFilled,
     ) -> Result<&'b AlignedBuf, ArrayError> {
@@ -144,7 +144,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Degraded read body; the caller holds the stripe lock for the range.
     async fn degraded_read_locked<'b>(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         off: u64,
         buf: &'b mut MaybeFilled,
     ) -> Result<&'b AlignedBuf, ArrayError> {

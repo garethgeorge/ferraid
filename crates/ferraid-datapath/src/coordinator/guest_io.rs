@@ -21,6 +21,7 @@ use std::sync::mpsc;
 use ferraid_core::array::{ArrayError, DiskHealth};
 use ferraid_core::blockdev::{AlignedBuf, MaybeFilled};
 
+use super::faults::FailedDataPersistedProof;
 use super::mailbox::{IoReply, QueueBridge, VdevOp};
 use super::{CoordState, Core};
 
@@ -117,6 +118,22 @@ impl CoordState {
         reply.complete(IoReply { tag, result, data });
     }
 
+    fn finish_rw_guest_flush_ok(
+        &self,
+        tag: u16,
+        _proof: FailedDataPersistedProof,
+        reply: &QueueBridge,
+    ) {
+        self.finish_guest_io(tag, 0, None, false, reply);
+    }
+
+    async fn settle_core_after_persist(
+        &self,
+        _proof: FailedDataPersistedProof,
+    ) -> Result<(), ArrayError> {
+        self.core.settle().await
+    }
+
     pub(super) fn on_io(
         self: &Rc<Self>,
         vdev: usize,
@@ -184,12 +201,21 @@ impl CoordState {
             VdevOp::Flush => {
                 self.spawn(async move {
                     let _guest_io_guard = guest_io_guard;
-                    let mut result = exec_flush(&state.core, vdev).await;
-                    if result == 0
-                        && let Err(e) = state.ensure_failed_data_persisted().await
-                    {
-                        log::warn!("flush vdev {vdev} failed-member persistence barrier: {e}");
-                        result = -libc::EIO;
+                    let result = exec_flush(&state.core, vdev).await;
+                    if result == 0 {
+                        match state.ensure_failed_data_persisted().await {
+                            Ok(proof) => {
+                                state.finish_rw_guest_flush_ok(tag, proof, &reply);
+                                return;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "flush vdev {vdev} failed-member persistence barrier: {e}"
+                                );
+                                state.finish_guest_io(tag, -libc::EIO, None, false, &reply);
+                                return;
+                            }
+                        }
                     }
                     state.finish_guest_io(tag, result, None, false, &reply);
                 });
@@ -213,7 +239,10 @@ impl CoordState {
             // so a clean reboot with the failed disk still attached cannot boot
             // "Healthy" with stale data and clean parity.
             let res = match state.ensure_failed_data_persisted().await {
-                Ok(()) => state.core.settle().await.map_err(|e| e.to_string()),
+                Ok(proof) => state
+                    .settle_core_after_persist(proof)
+                    .await
+                    .map_err(|e| e.to_string()),
                 Err(e) => Err(e),
             };
             state.publish_snapshot();

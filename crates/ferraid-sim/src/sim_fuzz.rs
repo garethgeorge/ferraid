@@ -25,7 +25,7 @@ use ferraid_core::meta::{
 };
 use ferraid_core::parity::{DataSlot, ParityKind};
 use ferraid_core::sync::async_mutex::AsyncMutex;
-use ferraid_core::sync::range_lock::RangeLockTable;
+use ferraid_core::sync::range_lock::{LockUnit, RangeLockTable};
 
 use crate::exec::yield_now;
 use crate::fuzz::Failure;
@@ -375,7 +375,7 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                         // later tasks queue behind us or wake us, then drop to test mid-queue
                         // and post-wake cancel-safety.
                         {
-                            let mut fut = pin!(table.lock(start..end));
+                            let mut fut = pin!(table.lock(LockUnit(start)..LockUnit(end)));
                             let mut cx = Context::from_waker(Waker::noop());
                             let maybe_guard = fut.as_mut().poll(&mut cx);
                             if maybe_guard.is_pending() {
@@ -386,7 +386,7 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                             drop(maybe_guard);
                         }
                     }
-                    let _guard = table.lock(start..end).await;
+                    let _guard = table.lock(LockUnit(start)..LockUnit(end)).await;
                     {
                         let mut cur = active_ranges.borrow_mut();
                         for &(s, e) in cur.iter() {
@@ -430,7 +430,7 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                     // queue behind it (or release ahead of it), then cancels
                     // without acquiring so `LockFuture::drop` must hand off wakeups.
                     {
-                        let mut fut = pin!(table.lock(start..end));
+                        let mut fut = pin!(table.lock(LockUnit(start)..LockUnit(end)));
                         let mut cx = Context::from_waker(Waker::noop());
                         let maybe_guard = fut.as_mut().poll(&mut cx);
                         for _ in 0..cancel_yields {
@@ -441,7 +441,7 @@ pub fn fuzz_sync_reentrant_bytes(data: &[u8]) {
                 }
                 _ => {
                     // Acquire RangeLock then AsyncMutex in consistent order.
-                    let _rg = table.lock(start..end).await;
+                    let _rg = table.lock(LockUnit(start)..LockUnit(end)).await;
                     let _mg = mutex.lock().await;
                     assert!(!*mutex_held.borrow(), "AsyncMutex overlap inside RangeLock");
                     *mutex_held.borrow_mut() = true;

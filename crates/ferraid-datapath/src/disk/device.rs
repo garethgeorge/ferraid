@@ -1398,92 +1398,175 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    fn visit_production_lines(
+        crates_dir: &Path,
+        dir: &Path,
+        skip_rel: &impl Fn(&str) -> bool,
+        on_line: &mut impl FnMut(&str, &Path, usize, &str),
+    ) {
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("failed to read source dir {}: {e}", dir.display()));
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit_production_lines(crates_dir, &path, skip_rel, on_line);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let file_name = path.file_name().and_then(|n| n.to_str());
+            if matches!(file_name, Some("tests.rs" | "test_support.rs"))
+                || file_name.is_some_and(|n| n.ends_with("_tests.rs"))
+            {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(crates_dir)
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or("");
+            if skip_rel(rel) {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut in_block_comment = 0usize;
+            for (lineno, line) in extract_production_lines(&src) {
+                let mut rest = line;
+                let mut code = String::new();
+                while !rest.is_empty() {
+                    if in_block_comment > 0 {
+                        match (rest.find("/*"), rest.find("*/")) {
+                            (Some(open), Some(close)) if open < close => {
+                                in_block_comment += 1;
+                                rest = &rest[open + 2..];
+                            }
+                            (_, Some(close)) => {
+                                in_block_comment -= 1;
+                                rest = &rest[close + 2..];
+                            }
+                            (Some(open), None) => {
+                                in_block_comment += 1;
+                                rest = &rest[open + 2..];
+                            }
+                            (None, None) => break,
+                        }
+                    } else if let Some(open) = rest.find("/*") {
+                        let line_comment = rest.find("//");
+                        if line_comment.is_some_and(|lc| lc < open) {
+                            code.push_str(&rest[..line_comment.unwrap()]);
+                            break;
+                        }
+                        code.push_str(&rest[..open]);
+                        code.push(' ');
+                        in_block_comment += 1;
+                        rest = &rest[open + 2..];
+                    } else {
+                        code.push_str(rest.split_once("//").map_or(rest, |(c, _)| c));
+                        break;
+                    }
+                }
+                let code = code.trim();
+                if code.is_empty() {
+                    continue;
+                }
+                on_line(rel, &path, lineno, code);
+            }
+        }
+    }
+
     #[test]
     fn no_unwrapped_file_dev_opens_in_production() {
-        fn is_raw_open_allowlisted(crates_dir: &Path, path: &Path) -> bool {
-            let Ok(rel) = path.strip_prefix(crates_dir) else {
-                return false;
-            };
-            matches!(
-                rel.to_str(),
-                Some(
-                    "ferraid-datapath/src/disk/fs_atomic.rs"
-                        | "ferraid-datapath/src/disk/pool_lock.rs"
-                        | "ferraid-datapath/src/ublk/passthrough.rs"
-                )
-            )
-        }
-
-        fn visit(crates_dir: &Path, dir: &Path, hits: &mut Vec<String>) {
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    visit(crates_dir, &path, hits);
-                    continue;
-                }
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let file_name = path.file_name().and_then(|n| n.to_str());
-                if matches!(file_name, Some("tests.rs" | "test_support.rs"))
-                    || file_name.is_some_and(|n| n.ends_with("_tests.rs"))
-                {
-                    continue;
-                }
-                let is_device_rs = path.strip_prefix(crates_dir).ok().and_then(Path::to_str)
-                    == Some("ferraid-datapath/src/disk/device.rs");
-                if is_device_rs {
-                    continue;
-                }
-                let allow_raw_open = is_raw_open_allowlisted(crates_dir, &path);
-                let Ok(src) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                for (lineno, line) in extract_production_lines(&src) {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("//") {
-                        continue;
-                    }
-                    if trimmed.contains("FileDev::open(")
-                        || trimmed.contains("FileDev::open_locked(")
-                    {
-                        hits.push(format!("{}:{lineno}: {trimmed}", path.display()));
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut hits = Vec::new();
+        for krate in ["ferraid-datapath", "ferraid-control"] {
+            let src_dir = crates_dir.join(krate).join("src");
+            assert!(
+                src_dir.is_dir(),
+                "expected crate source dir {}",
+                src_dir.display()
+            );
+            visit_production_lines(
+                crates_dir,
+                &src_dir,
+                &|rel| rel == "ferraid-datapath/src/disk/device.rs",
+                &mut |rel, path, lineno, code| {
+                    let allow_raw_open = matches!(
+                        rel,
+                        "ferraid-datapath/src/disk/fs_atomic.rs"
+                            | "ferraid-datapath/src/disk/pool_lock.rs"
+                            | "ferraid-datapath/src/ublk/passthrough.rs"
+                    );
+                    if code.contains("FileDev::open(") || code.contains("FileDev::open_locked(") {
+                        hits.push(format!("{}:{lineno}: {code}", path.display()));
                     }
                     if !allow_raw_open
-                        && (trimmed.contains("OpenOptions::new(")
-                            || trimmed.contains("File::open(")
-                            || trimmed.contains("File::create(")
-                            || trimmed.contains("File::create_new(")
-                            || trimmed.contains("File::options(")
-                            || trimmed.contains("fs::write("))
+                        && (code.contains("OpenOptions::new(")
+                            || code.contains("File::open(")
+                            || code.contains("File::create(")
+                            || code.contains("File::create_new(")
+                            || code.contains("File::options(")
+                            || code.contains("fs::write("))
                     {
                         hits.push(format!(
-                            "{}:{lineno}: disallowed raw file open/write: {trimmed}",
+                            "{}:{lineno}: disallowed raw file open/write: {code}",
                             path.display()
                         ));
                     }
-                }
-            }
+                },
+            );
         }
-
-        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut hits = Vec::new();
-        visit(
-            crates_dir,
-            &crates_dir.join("ferraid-datapath/src"),
-            &mut hits,
-        );
-        visit(
-            crates_dir,
-            &crates_dir.join("ferraid-control/src"),
-            &mut hits,
-        );
         assert!(
             hits.is_empty(),
             "found unwrapped FileDev::open / FileDev::open_locked or raw file opens/writes in production code:\n{}",
+            hits.join("\n")
+        );
+    }
+
+    #[test]
+    fn no_unwrapped_unfilled_buf_io_slice_in_production() {
+        let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mut hits = Vec::new();
+        for krate in [
+            "ferraid-parity",
+            "ferraid-core",
+            "ferraid-proto",
+            "ferraid-datapath",
+            "ferraid-control",
+            "ferraid-cli",
+            "ferraid-sim",
+        ] {
+            let src_dir = crates_dir.join(krate).join("src");
+            assert!(
+                src_dir.is_dir(),
+                "expected crate source dir {}",
+                src_dir.display()
+            );
+            visit_production_lines(
+                crates_dir,
+                &src_dir,
+                &|rel| {
+                    matches!(
+                        rel,
+                        "ferraid-core/src/file_dev.rs" | "ferraid-sim/src/dev.rs"
+                    )
+                },
+                &mut |_, path, lineno, code| {
+                    if code.contains(".as_mut_slice_for_io")
+                        || code.contains("::as_mut_slice_for_io")
+                    {
+                        hits.push(format!("{}:{lineno}: {code}", path.display()));
+                    }
+                },
+            );
+        }
+        assert!(
+            hits.is_empty(),
+            "found disallowed UnfilledBuf::as_mut_slice_for_io calls in production code \
+             (allowlisted only in BlockDev::read_at implementations: \
+             ferraid-core/src/file_dev.rs, ferraid-sim/src/dev.rs):\n{}",
             hits.join("\n")
         );
     }

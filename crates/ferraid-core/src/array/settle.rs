@@ -5,10 +5,11 @@
 use crate::bitset::Bitset;
 use crate::blockdev::{BlockDev, DevError};
 use crate::intent::{IntentError, REGIONS_PER_PAGE};
+use crate::layout::RegionIdx;
 use crate::sync::join::{join2, opt_future};
 
 use super::flush_proof::{AllWritableFlushedProof, ParityFlushedProof};
-use super::{ArrayCore, ArrayError, DiskHealth};
+use super::{ArrayCore, ArrayError, DiskHealth, VdevIdx};
 
 impl<D: BlockDev> ArrayCore<D> {
     /// Durability barrier for vdev: everything acked on it before this call
@@ -19,7 +20,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// during flush), succeeds iff parity flush succeeded and surviving
     /// healthy parities still cover all non-healthy data disks.
     pub async fn flush(&self, vdev: usize) -> Result<(), ArrayError> {
-        let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
+        let disk = self
+            .data
+            .get(VdevIdx(vdev))
+            .ok_or(ArrayError::NoSuchDevice)?;
         if disk.is_clearing_or_failed() {
             return Err(ArrayError::InvalidRequest);
         }
@@ -95,7 +99,7 @@ impl<D: BlockDev> ArrayCore<D> {
                     let tracker = self.dirty.borrow();
                     p.dirty_regions()
                         .into_iter()
-                        .filter(|&r| !tracker.is_unsettled(r) && should_clear(r))
+                        .filter(|&r| !tracker.is_unsettled(RegionIdx(r)) && should_clear(r))
                         .collect()
                 };
                 if !to_clear.is_empty() {
@@ -140,8 +144,9 @@ impl<D: BlockDev> ArrayCore<D> {
         self.settle_logs_inner(|r| recovered_clean.get(r)).await?;
         let mut tracker = self.dirty.borrow_mut();
         for r in recovered_clean.ones() {
-            if !tracker.is_unsettled(r) {
-                tracker.on_region_cleared(r);
+            let region = RegionIdx(r);
+            if !tracker.is_unsettled(region) {
+                tracker.on_region_cleared(region);
             }
         }
         Ok(())
@@ -180,7 +185,7 @@ impl<D: BlockDev> ArrayCore<D> {
     async fn clear_idle_page_on_parity(
         &self,
         _proof: &AllWritableFlushedProof,
-        page_regions: &[u64],
+        page_regions: &[RegionIdx],
         cleared_flags: &mut [bool],
         p_batch: &mut Vec<u64>,
         p_indices: &mut Vec<usize>,
@@ -202,8 +207,8 @@ impl<D: BlockDev> ArrayCore<D> {
             p_batch.clear();
             p_indices.clear();
             for (idx, &r) in page_regions.iter().enumerate() {
-                if p.is_dirty(r) {
-                    p_batch.push(r);
+                if p.is_dirty(r.0) {
+                    p_batch.push(r.0);
                     p_indices.push(idx);
                 }
             }
@@ -266,7 +271,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // no in-flight write or active clear on the region, not pinned
         // unsettled, and idle past the dwell. `Bitset::ones()` yields strictly
         // ascending indices, so regions sharing a bitmap page are contiguous.
-        let candidates: Vec<u64> = {
+        let candidates: Vec<RegionIdx> = {
             let tracker = self.dirty.borrow();
             #[cfg(not(feature = "canary-rebuilding-parity-clear"))]
             let dirty = self.healthy_dirty_region_union();
@@ -277,6 +282,7 @@ impl<D: BlockDev> ArrayCore<D> {
             let dirty = self.dirty_region_union();
             dirty
                 .ones()
+                .map(RegionIdx)
                 .filter(|&r| {
                     !self.idle_clear_gate.is_busy(r)
                         && tracker.is_candidate_for_clear(r, now, dwell_ticks)
@@ -311,7 +317,7 @@ impl<D: BlockDev> ArrayCore<D> {
         let mut p_indices = Vec::new();
 
         for page_candidates in
-            candidates.chunk_by(|a, b| a / REGIONS_PER_PAGE == b / REGIONS_PER_PAGE)
+            candidates.chunk_by(|a, b| a.0 / REGIONS_PER_PAGE == b.0 / REGIONS_PER_PAGE)
         {
             // Re-check all preconditions synchronously (zero `.await` between
             // checks and acquiring `clear_guards`): skip if recovery started,

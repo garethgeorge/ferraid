@@ -8,7 +8,7 @@
 //! and no borrow is held across an await.
 //!
 //! ## Submodule layout
-//! - `flush_proof` — unforgeable `ParityFlushedProof` / `AllWritableFlushedProof` tokens
+//! - `flush_proof` — unforgeable `DirtyRegionsProof` / `ParityFlushedProof` / `AllWritableFlushedProof` tokens
 //! - `read_heal` — guest reads, sector self-healing, and degraded reads
 //! - `write` — healthy RMW writes, degraded reconstruct-writes, and parity rollback
 //! - `settle` — `flush`, `flush_all`, clean-shutdown/recovery settlement, and `clear_idle`
@@ -55,7 +55,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
-use std::ops::Range;
 use std::rc::Rc;
 
 use crate::bitset::Bitset;
@@ -65,11 +64,11 @@ use crate::disk::shard::{ShardMeta, ShardSlot};
 use crate::disk::{DataDiskManager, DiskMetrics, ParityDiskManager, WritableParity};
 use crate::disk_ref::DiskRef;
 use crate::intent::{IntentError, IntentLog};
-use crate::layout::{ArrayLayout, SWEEP_CHUNK_BYTES, align_up};
+use crate::layout::{ArrayLayout, RegionRange, SWEEP_CHUNK_BYTES, align_up};
 use crate::meta::{MAX_IO_ALIGN, MIN_IO_ALIGN};
 use crate::parity::{DataSlot, MAX_PARITY, ParityCode, ParityError, ParityKind};
 use crate::sync::join::{JoinOptArray, join_opt_array};
-use crate::sync::range_lock::RangeLockTable;
+use crate::sync::range_lock::{LockUnit, RangeLockTable};
 
 // Core I/O paths and background sweeps live in focused child submodules;
 // child modules can reach `ArrayCore`'s private fields directly.
@@ -106,7 +105,69 @@ use parity_sync::ParitySyncState;
 use reconstruct::{ParityMask, ReconstructOutcome, SurvivorDataPolicy};
 use recover::RecoverState;
 use sweep::{ConsistencyBufs, MemberCodewordBufs, SweepSlot};
-use write::WriteStampGuard;
+
+/// Strongly typed index into [`ArrayCore::data`] (distinct from raw `usize`
+/// and `GF(2^8)` [`DataSlot`] wire coordinates).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(in crate::array) struct VdevIdx(pub(in crate::array) usize);
+
+impl VdevIdx {
+    #[inline]
+    pub(in crate::array) const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Wrapper around `Vec<DataDiskManager<D>>` permitting indexing ONLY by
+/// typed [`VdevIdx`] (no `Index<usize>`, no `Deref`).
+#[repr(transparent)]
+pub(in crate::array) struct DataMembers<D: BlockDev>(Vec<DataDiskManager<D>>);
+
+impl<D: BlockDev> DataMembers<D> {
+    pub(in crate::array) fn new(members: Vec<DataDiskManager<D>>) -> Self {
+        Self(members)
+    }
+
+    #[inline]
+    pub(in crate::array) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    pub(in crate::array) fn iter(&self) -> std::slice::Iter<'_, DataDiskManager<D>> {
+        self.0.iter()
+    }
+
+    #[inline]
+    pub(in crate::array) fn enumerated(
+        &self,
+    ) -> impl Iterator<Item = (VdevIdx, &DataDiskManager<D>)> {
+        self.0.iter().enumerate().map(|(i, d)| (VdevIdx(i), d))
+    }
+
+    #[inline]
+    pub(in crate::array) fn chunks(
+        &self,
+        chunk_size: usize,
+    ) -> std::slice::Chunks<'_, DataDiskManager<D>> {
+        self.0.chunks(chunk_size)
+    }
+
+    #[inline]
+    pub(in crate::array) fn get(&self, idx: VdevIdx) -> Option<&DataDiskManager<D>> {
+        self.0.get(idx.0)
+    }
+}
+
+impl<D: BlockDev> std::ops::Index<VdevIdx> for DataMembers<D> {
+    type Output = DataDiskManager<D>;
+
+    #[inline]
+    fn index(&self, idx: VdevIdx) -> &Self::Output {
+        &self.0[idx.0]
+    }
+}
 
 /// Stack-bounded concurrent per-disk I/O wave width for data-disk batches.
 ///
@@ -455,7 +516,7 @@ pub struct ArrayCore<D: BlockDev> {
     /// `parity_cover = align_up(max data len, io_align)` across degraded boots
     /// and hot replacements.
     io_align: u32,
-    data: Vec<DataDiskManager<D>>,
+    data: DataMembers<D>,
     /// Each parity disk owns its own algebraic state and write-intent log.
     parity: Vec<ParityDiskManager<D>>,
     /// IO-aligned parity coverage: `align_up(max data len, io_align)`.
@@ -687,7 +748,7 @@ impl<D: BlockDev> ArrayCore<D> {
         Ok(Rc::new(Self {
             layout,
             io_align,
-            data,
+            data: DataMembers::new(data),
             parity,
             parity_cover,
             code,
@@ -795,7 +856,7 @@ impl<D: BlockDev> ArrayCore<D> {
         len: usize,
     ) -> Vec<ShardSlot<PooledBuf<'_, ShardMeta>>> {
         let mut out = Vec::with_capacity(self.data.len() + self.parity.len());
-        for d in &self.data {
+        for d in self.data.iter() {
             out.push(ShardSlot::new_data(
                 d.slot(),
                 PooledBuf::take(&self.scratch, len),
@@ -813,10 +874,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// Convert a non-empty byte range `[off, end)` into the covering exclusive
     /// `RangeLockTable` index range quantized in `lock_unit = u64::from(self.io_align)`.
     #[inline]
-    pub(super) fn lock_range(&self, off: u64, end: u64) -> Range<u64> {
+    pub(super) fn lock_range(&self, off: u64, end: u64) -> std::ops::Range<LockUnit> {
         debug_assert!(off < end, "empty byte range for lock_range");
         let unit = u64::from(self.io_align);
-        (off / unit)..((end - 1) / unit + 1)
+        LockUnit(off / unit)..LockUnit((end - 1) / unit + 1)
     }
 
     /// Compute the next chunk span for a byte-budgeted background sweep,
@@ -887,7 +948,7 @@ impl<D: BlockDev> ArrayCore<D> {
     pub(super) fn clamp_to_unhealthy_data_boundary(&self, off: u64, span: usize) -> usize {
         let align = u64::from(self.io_align);
         let mut clamped_end = off + span as u64;
-        for d in &self.data {
+        for d in self.data.iter() {
             if d.is_missing() {
                 let d_end = align_up(d.len(), align);
                 if off < d_end && d_end < clamped_end {
@@ -913,7 +974,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// `io_align` (`ArrayMeta::io_align`), invariant across healthy boots,
     /// degraded boots, and 4Kn hot-replacements.
     pub fn vdev_io_align(&self, vdev: usize) -> Option<u32> {
-        self.data.get(vdev).map(|_| self.io_align)
+        self.data.get(VdevIdx(vdev)).map(|_| self.io_align)
     }
 
     /// Array-level activity totals, summed on demand from `Self::retired_stats`
@@ -1013,7 +1074,7 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Stamp `write_gen`, `region_write_gen`, and `last_write` for `regions`
     /// (caller holds the stripe lock and region write gate).
-    fn stamp_regions(&self, regions: Range<u64>) {
+    fn stamp_regions(&self, regions: RegionRange) {
         self.dirty
             .borrow_mut()
             .stamp_regions(regions, self.now_ticks.get());
@@ -1036,25 +1097,6 @@ impl<D: BlockDev> ArrayCore<D> {
             p.union_dirty_into(&mut acc);
         }
         acc
-    }
-
-    /// Durably mark `regions` dirty on every WRITABLE parity member's own
-    /// log, returning only when each mark is durable on its own disk. Fatal
-    /// `OnDisk` errors or concurrent parity replacement return
-    /// [`MarkDirtyOutcome::ParityFailedOrReplaced`], while fatal `External`
-    /// errors latch `intent_degraded` and return
-    /// [`MarkDirtyOutcome::ExternalDegraded`]; only transient errors and
-    /// out-of-range regions propagate. Zero writable parity members ⇒ nothing
-    /// to protect, no IO.
-    async fn mark_regions_dirty(&self, regions: Range<u64>) -> Result<(), ArrayError> {
-        for p in self.writable_parity() {
-            match p.mark_dirty(regions.clone()).await? {
-                MarkDirtyOutcome::Marked
-                | MarkDirtyOutcome::ParityFailedOrReplaced
-                | MarkDirtyOutcome::ExternalDegraded => {}
-            }
-        }
-        Ok(())
     }
 
     /// Run `make_op` concurrently against every WRITABLE parity member (strictly
@@ -1098,13 +1140,13 @@ impl<D: BlockDev> ArrayCore<D> {
 
     /// Current health of data disk `vdev`, with zero heap allocations.
     pub fn data_health(&self, vdev: usize) -> Option<DiskHealth> {
-        self.data.get(vdev).map(|d| d.health())
+        self.data.get(VdevIdx(vdev)).map(|d| d.health())
     }
 
     /// Current health of member `disk`, with zero heap allocations.
     pub fn disk_health(&self, disk: DiskRef) -> Option<DiskHealth> {
         match disk {
-            DiskRef::Data(i) => self.data.get(i as usize).map(|d| d.health()),
+            DiskRef::Data(i) => self.data.get(VdevIdx(i as usize)).map(|d| d.health()),
             DiskRef::Parity(j) => self.parity.get(j as usize).map(|p| p.health()),
         }
     }
@@ -1139,7 +1181,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// (plus intent log handle for parity).
     pub fn fail_disk(&self, disk: DiskRef) {
         match disk {
-            DiskRef::Data(i) => self.data[i as usize].fail(),
+            DiskRef::Data(i) => self.data[VdevIdx(i as usize)].fail(),
             DiskRef::Parity(j) => self.parity[j as usize].fail(),
         }
     }
@@ -1150,7 +1192,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// See [`DiskHealth::Absent`].
     pub fn mark_absent(&self, disk: DiskRef) {
         match disk {
-            DiskRef::Data(i) => self.data[i as usize].mark_absent(),
+            DiskRef::Data(i) => self.data[VdevIdx(i as usize)].mark_absent(),
             DiskRef::Parity(j) => self.parity[j as usize].mark_absent(),
         }
     }
@@ -1173,7 +1215,8 @@ impl<D: BlockDev> ArrayCore<D> {
         self.missing_data_count() <= self.healthy_parity_count()
     }
 
-    fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<(), ArrayError> {
+    fn check_request(&self, vdev: usize, off: u64, len: usize) -> Result<VdevIdx, ArrayError> {
+        let vdev = VdevIdx(vdev);
         let disk = self.data.get(vdev).ok_or(ArrayError::NoSuchDevice)?;
         if disk.is_clearing_or_failed() {
             return Err(ArrayError::InvalidRequest);
@@ -1188,6 +1231,6 @@ impl<D: BlockDev> ArrayCore<D> {
         {
             return Err(ArrayError::InvalidRequest);
         }
-        Ok(())
+        Ok(vdev)
     }
 }

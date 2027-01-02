@@ -112,7 +112,10 @@ crate.
   `O_RDONLY | O_CLOEXEC | O_DIRECT` on block devices). Direct
   `FileDev::open` / `FileDev::open_locked` calls in non-test
   `ferraid-datapath` / `ferraid-control` code are blocked by the
-  `no_unwrapped_file_dev_opens_in_production` unit test.
+  `no_unwrapped_file_dev_opens_in_production` unit test; direct
+  `as_mut_slice_for_io` calls in production code are guarded by
+  `no_unwrapped_unfilled_buf_io_slice_in_production` (see
+  `docs/invariants.md` §5 for allowlists).
 - **Typed error classification (no string matching):** error classification
   walks `anyhow::Error::chain` via `downcast_ref` only; enforced across
   `ferraid-proto`, `ferraid-datapath`, `ferraid-control`, and `ferraid-cli` by
@@ -186,7 +189,7 @@ crate.
   `ZeroedBuf`/`MaybeFilled<M>`/`BufPool`/`encode_sealed_page`/
   `parity_solve_into`/`parity_update_in_place`, `disk/shard.rs`
   (`ShardSlot`/`ShardMeta`/`ShardKind`/`SlotId`), layout,
-  `src/sync/{waiters,async_mutex,range_lock,join}.rs`, v2 (`FERRAID\0`)
+  `src/sync/{waiters,async_mutex,range_lock,join}.rs` (`LockUnit` / `RangeLockTable`), v2 (`FERRAID\0`)
   `SealedFrame`/`AbSlot` formats (`512 KiB` CBOR `Config` & `TaskCheckpoints`
   incl. `LastSweepSummary`, `4 KiB` CBOR `IntentHeader` + raw `zerocopy`
   `IntentBitmap`, `MAX_MEMBERS = 258`), `ConfigMirror`,
@@ -200,9 +203,9 @@ crate.
   pure `reconcile_boot_checkpoints` (`checkpoints.rs`),
   `OpKind::{Rebuild, SyncParity, Clear}` (`Rebuild` data-only, `SyncParity` all parity),
   `TaskKind::ReplaceParity` (serde alias `"rebuild_parity"`),
-  `io_align`/`parity_cover`, recovery, split
+  `io_align`/`parity_cover`, `RegionIdx`/`RegionRange`, recovery, split
   `array/{flush_proof,read_heal,write,settle,reconstruct,data_rebuild,parity_sync,clear,recover,scrub,verify,sweep,dirty_tracker,status}`
-  (`DataRebuildReport`, `ParitySyncReport`, parallel `OpKind::Clear`,
+  (`DirtyRegionsProof`, `VdevIdx`/`DataMembers<D>`, `DataRebuildReport`, `ParitySyncReport`, parallel `OpKind::Clear`,
   single-pass parallel `SyncParity`, scrub/verify, `ArrayCore` orchestrator),
   cold-path `FileDev`, and shared deterministic `test_seed` helpers (`test-utils`).
 - `ferraid-proto` — wire protocol (`RpcRequest`/`RpcResponse`, `WireRequest`/
@@ -226,7 +229,8 @@ crate.
   (with `PoolLockGuard` in `disk::pool_lock`, non-truncating `fallocate`
   preallocation in `disk::fs_atomic`, and crash-safe GPT writes in
   `disk::gpt::codec` syncing Backup GPT before Primary GPT), and
-  `coordinator/{boot/,guest_io,jobs/,recovery,sweep,faults,mailbox,peek,replace/,clear,sync_parity,admin_ops,config}`.
+  `coordinator/{boot/,guest_io,jobs/,recovery,sweep,faults,mailbox,peek,replace/,clear,sync_parity,admin_ops,config}`
+  (with `FailedDataPersistedProof` / `FailedParityFencedProof` barrier proofs in `coordinator/faults.rs`).
 - `ferraid-control` — daemon service orchestration: `admin/{member_plan,pool_create,pool_admin/}`,
   `control/{pool_service/,ipc/,errors,systemd}`, `serve <PoolGuid>` worker
   orchestration, `CliExitError`/`ExitClass`, Unix IPC server/roles, systemd

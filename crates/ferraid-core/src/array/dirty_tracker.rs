@@ -21,11 +21,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
 use crate::bitset::Bitset;
+use crate::layout::{RegionIdx, RegionRange};
 
 #[derive(Clone, Copy)]
 struct RegionStamp {
@@ -35,7 +35,7 @@ struct RegionStamp {
 
 pub(super) struct RegionDirtyTracker {
     write_gen: u64,
-    stamps: BTreeMap<u64, RegionStamp>,
+    stamps: BTreeMap<RegionIdx, RegionStamp>,
     unsettled: Bitset,
 }
 
@@ -54,13 +54,13 @@ impl RegionDirtyTracker {
 
     /// Bump the monotonic write generation and record `(write_gen, now_ticks)`
     /// for every region in `regions` (caller holds stripe lock).
-    pub(super) fn stamp_regions(&mut self, regions: Range<u64>, now_ticks: u64) {
+    pub(super) fn stamp_regions(&mut self, regions: RegionRange, now_ticks: u64) {
         self.write_gen = self.write_gen.wrapping_add(1);
         let stamp = RegionStamp {
             write_gen: self.write_gen,
             last_write: now_ticks,
         };
-        for r in regions {
+        for r in regions.iter() {
             self.stamps.insert(r, stamp);
         }
     }
@@ -73,36 +73,36 @@ impl RegionDirtyTracker {
 
     /// Pin `region` as unsettled so neither `clear_idle` nor `settle` clears
     /// its dirty bit or records `clean_shutdown = 1`.
-    pub(super) fn pin_unsettled(&mut self, region: u64) {
-        self.ensure_unsettled_capacity(region.checked_add(1).expect("region index overflow"));
-        self.unsettled.set(region);
+    pub(super) fn pin_unsettled(&mut self, region: RegionIdx) {
+        self.ensure_unsettled_capacity(region.0.checked_add(1).expect("region index overflow"));
+        self.unsettled.set(region.0);
     }
 
     /// Pin every region in `regions` as unsettled.
-    pub(super) fn pin_unsettled_range(&mut self, regions: Range<u64>) {
-        if regions.start < regions.end {
-            self.ensure_unsettled_capacity(regions.end);
-            self.unsettled.set_range(regions);
+    pub(super) fn pin_unsettled_range(&mut self, regions: RegionRange) {
+        if !regions.is_empty() {
+            self.ensure_unsettled_capacity(regions.end.0);
+            self.unsettled.set_range(regions.as_u64_range());
         }
     }
 
     /// Remove `region` from the unsettled pin set after recovery recomputes its
     /// parity cleanly.
-    pub(super) fn clear_unsettled(&mut self, region: u64) {
-        if region < self.unsettled.len() {
-            self.unsettled.clear(region);
+    pub(super) fn clear_unsettled(&mut self, region: RegionIdx) {
+        if region.0 < self.unsettled.len() {
+            self.unsettled.clear(region.0);
         }
     }
 
-    pub(super) fn is_unsettled(&self, region: u64) -> bool {
-        self.unsettled.get(region)
+    pub(super) fn is_unsettled(&self, region: RegionIdx) -> bool {
+        self.unsettled.get(region.0)
     }
 
     pub(super) fn has_any_unsettled(&self) -> bool {
         !self.unsettled.is_empty()
     }
 
-    pub(super) fn is_idle(&self, region: u64, now_ticks: u64, dwell_ticks: u64) -> bool {
+    pub(super) fn is_idle(&self, region: RegionIdx, now_ticks: u64, dwell_ticks: u64) -> bool {
         self.stamps
             .get(&region)
             .is_none_or(|s| now_ticks.saturating_sub(s.last_write) >= dwell_ticks)
@@ -111,7 +111,7 @@ impl RegionDirtyTracker {
     /// Whether `region` is eligible to enter `clear_idle`'s flush pass.
     pub(super) fn is_candidate_for_clear(
         &self,
-        region: u64,
+        region: RegionIdx,
         now_ticks: u64,
         dwell_ticks: u64,
     ) -> bool {
@@ -123,7 +123,7 @@ impl RegionDirtyTracker {
     /// idle past `dwell_ticks`.
     pub(super) fn can_clear_after_flush(
         &self,
-        region: u64,
+        region: RegionIdx,
         gen_before: u64,
         now_ticks: u64,
         dwell_ticks: u64,
@@ -136,7 +136,7 @@ impl RegionDirtyTracker {
 
     /// Evict per-region tracking state after `clear_idle` clears `region` on
     /// disk so `stamps` stays bounded to active dirty regions.
-    pub(super) fn on_region_cleared(&mut self, region: u64) {
+    pub(super) fn on_region_cleared(&mut self, region: RegionIdx) {
         self.stamps.remove(&region);
     }
 
@@ -158,7 +158,7 @@ impl RegionDirtyTracker {
 }
 
 struct ClearWaiter {
-    regions: Range<u64>,
+    regions: RegionRange,
     waker: Waker,
 }
 
@@ -167,9 +167,9 @@ struct IdleClearGateState {
     /// invariant `count > 0`, unique regions). Pre-allocated flat storage so
     /// the write hot path performs zero heap allocations regardless of total
     /// `region_count`.
-    in_flight_writes: Vec<(u64, u32)>,
+    in_flight_writes: Vec<(RegionIdx, u32)>,
     /// Regions currently executing `clear_idle_page_on_parity` (unique).
-    clearing: BTreeSet<u64>,
+    clearing: BTreeSet<RegionIdx>,
     /// Writers waiting for `!clearing[r]` for every `r` in `regions`.
     waiters: BTreeMap<u64, ClearWaiter>,
     next_id: u64,
@@ -185,19 +185,19 @@ impl IdleClearGateState {
         }
     }
 
-    fn has_in_flight(&self, region: u64) -> bool {
+    fn has_in_flight(&self, region: RegionIdx) -> bool {
         self.in_flight_writes.iter().any(|&(r, _)| r == region)
     }
 
-    fn is_clearing(&self, region: u64) -> bool {
+    fn is_clearing(&self, region: RegionIdx) -> bool {
         self.clearing.contains(&region)
     }
 
-    fn is_busy(&self, region: u64) -> bool {
+    fn is_busy(&self, region: RegionIdx) -> bool {
         self.has_in_flight(region) || self.is_clearing(region)
     }
 
-    fn any_clearing(&self, regions: &Range<u64>) -> bool {
+    fn any_clearing(&self, regions: RegionRange) -> bool {
         !self.clearing.is_empty()
             && self
                 .clearing
@@ -206,8 +206,8 @@ impl IdleClearGateState {
                 .is_some()
     }
 
-    fn inc_in_flight(&mut self, regions: Range<u64>) {
-        for r in regions {
+    fn inc_in_flight(&mut self, regions: RegionRange) {
+        for r in regions.iter() {
             if let Some((_, count)) = self.in_flight_writes.iter_mut().find(|(reg, _)| *reg == r) {
                 *count = count.checked_add(1).expect("in_flight_writes overflow");
             } else {
@@ -216,8 +216,8 @@ impl IdleClearGateState {
         }
     }
 
-    fn dec_in_flight(&mut self, regions: Range<u64>) {
-        for r in regions {
+    fn dec_in_flight(&mut self, regions: RegionRange) {
+        for r in regions.iter() {
             if let Some(pos) = self.in_flight_writes.iter().position(|&(reg, _)| reg == r) {
                 let count = &mut self.in_flight_writes[pos].1;
                 debug_assert!(*count > 0);
@@ -226,7 +226,7 @@ impl IdleClearGateState {
                     self.in_flight_writes.swap_remove(pos);
                 }
             } else {
-                debug_assert!(false, "in_flight_writes underflow for region {r}");
+                debug_assert!(false, "in_flight_writes underflow for region {}", r.0);
             }
         }
     }
@@ -241,7 +241,7 @@ impl IdleClearGateState {
         }
         let mut ready_ids = Vec::new();
         for (&id, w) in &self.waiters {
-            if !self.any_clearing(&w.regions) {
+            if !self.any_clearing(w.regions) {
                 ready_ids.push(id);
             }
         }
@@ -278,15 +278,15 @@ impl IdleClearGate {
 
     /// True if `region` currently has any in-flight guest write or an active
     /// `clear_idle` clear.
-    pub(super) fn is_busy(&self, region: u64) -> bool {
+    pub(super) fn is_busy(&self, region: RegionIdx) -> bool {
         self.state.borrow().is_busy(region)
     }
 
     /// Wait until no region in `regions` is currently being cleared, then
     /// atomically increment `in_flight_writes[r]` for every `r` in `regions`.
     /// Cancel-safe: dropping the future before acquisition removes its waiter.
-    pub(super) fn enter_write(&self, regions: Range<u64>) -> RegionWriteEnter<'_> {
-        assert!(regions.start < regions.end, "empty clear-gate region range");
+    pub(super) fn enter_write(&self, regions: RegionRange) -> RegionWriteEnter<'_> {
+        assert!(!regions.is_empty(), "empty clear-gate region range");
         RegionWriteEnter {
             gate: self,
             regions,
@@ -296,7 +296,7 @@ impl IdleClearGate {
 
     /// Synchronously enter the clearing phase for `region` iff
     /// `in_flight_writes[region] == 0 && !clearing[region]`.
-    pub(super) fn try_begin_clear(&self, region: u64) -> Option<IdleClearGuard<'_>> {
+    pub(super) fn try_begin_clear(&self, region: RegionIdx) -> Option<IdleClearGuard<'_>> {
         let mut state = self.state.borrow_mut();
         if state.is_busy(region) {
             return None;
@@ -312,7 +312,7 @@ impl IdleClearGate {
     }
 
     #[cfg(test)]
-    fn in_flight_count(&self, region: u64) -> u32 {
+    fn in_flight_count(&self, region: RegionIdx) -> u32 {
         self.state
             .borrow()
             .in_flight_writes
@@ -324,7 +324,7 @@ impl IdleClearGate {
 
 pub(super) struct RegionWriteEnter<'a> {
     gate: &'a IdleClearGate,
-    regions: Range<u64>,
+    regions: RegionRange,
     waiter_id: Option<u64>,
 }
 
@@ -334,14 +334,14 @@ impl<'a> Future for RegionWriteEnter<'a> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = &mut *self;
         let mut state = this.gate.state.borrow_mut();
-        if !state.any_clearing(&this.regions) {
+        if !state.any_clearing(this.regions) {
             if let Some(id) = this.waiter_id.take() {
                 state.waiters.remove(&id);
             }
-            state.inc_in_flight(this.regions.clone());
+            state.inc_in_flight(this.regions);
             Poll::Ready(RegionWriteGuard {
                 gate: this.gate,
-                regions: this.regions.clone(),
+                regions: this.regions,
             })
         } else {
             let id = *this.waiter_id.get_or_insert_with(|| {
@@ -355,7 +355,7 @@ impl<'a> Future for RegionWriteEnter<'a> {
             state.waiters.insert(
                 id,
                 ClearWaiter {
-                    regions: this.regions.clone(),
+                    regions: this.regions,
                     waker: cx.waker().clone(),
                 },
             );
@@ -375,15 +375,18 @@ impl Drop for RegionWriteEnter<'_> {
 /// RAII hold decrementing `in_flight_writes[r]` for all `r` in `regions` on drop.
 pub(super) struct RegionWriteGuard<'a> {
     gate: &'a IdleClearGate,
-    regions: Range<u64>,
+    regions: RegionRange,
+}
+
+impl RegionWriteGuard<'_> {
+    pub(super) fn regions(&self) -> RegionRange {
+        self.regions
+    }
 }
 
 impl Drop for RegionWriteGuard<'_> {
     fn drop(&mut self) {
-        self.gate
-            .state
-            .borrow_mut()
-            .dec_in_flight(self.regions.clone());
+        self.gate.state.borrow_mut().dec_in_flight(self.regions);
     }
 }
 
@@ -391,7 +394,7 @@ impl Drop for RegionWriteGuard<'_> {
 /// writers strictly after releasing the `RefCell` borrow.
 pub(super) struct IdleClearGuard<'a> {
     gate: &'a IdleClearGate,
-    region: u64,
+    region: RegionIdx,
 }
 
 impl Drop for IdleClearGuard<'_> {
@@ -402,7 +405,7 @@ impl Drop for IdleClearGuard<'_> {
             debug_assert!(
                 removed,
                 "clearing region {} missing on guard drop",
-                self.region
+                self.region.0
             );
             state.drain_unblocked_waiters()
         };
@@ -420,14 +423,18 @@ mod tests {
 
     use crate::sync::test_helpers::{WakeCb, counting_waker, set_slot_callbacks, slot_waker};
 
+    fn rr(start: u64, end: u64) -> RegionRange {
+        RegionRange::new(RegionIdx(start), RegionIdx(end))
+    }
+
     #[test]
     fn idle_clear_gate_serializes_clear_and_writes_cancel_safe_and_reentrant_safe() {
         let gate = IdleClearGate::new();
 
         // 1. Concurrent writes to the same region increment/decrement in_flight_writes
         //    and cause `try_begin_clear` to skip the region.
-        let mut w1 = Box::pin(gate.enter_write(1..3));
-        let mut w2 = Box::pin(gate.enter_write(2..4));
+        let mut w1 = Box::pin(gate.enter_write(rr(1, 3)));
+        let mut w2 = Box::pin(gate.enter_write(rr(2, 4)));
         let gw1 = match w1.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("uncontended enter_write must succeed"),
@@ -436,29 +443,31 @@ mod tests {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("concurrent enter_write must succeed"),
         };
-        assert_eq!(gate.in_flight_count(1), 1);
-        assert_eq!(gate.in_flight_count(2), 2);
-        assert_eq!(gate.in_flight_count(3), 1);
-        assert!(gate.is_busy(2));
-        assert!(gate.try_begin_clear(2).is_none());
+        assert_eq!(gate.in_flight_count(RegionIdx(1)), 1);
+        assert_eq!(gate.in_flight_count(RegionIdx(2)), 2);
+        assert_eq!(gate.in_flight_count(RegionIdx(3)), 1);
+        assert!(gate.is_busy(RegionIdx(2)));
+        assert!(gate.try_begin_clear(RegionIdx(2)).is_none());
         // Disjoint region 0 can clear concurrently.
-        let gc0 = gate.try_begin_clear(0).expect("region 0 is idle");
-        assert!(gate.is_busy(0));
-        assert!(gate.try_begin_clear(0).is_none());
+        let gc0 = gate
+            .try_begin_clear(RegionIdx(0))
+            .expect("region 0 is idle");
+        assert!(gate.is_busy(RegionIdx(0)));
+        assert!(gate.try_begin_clear(RegionIdx(0)).is_none());
         drop(gc0);
-        assert!(!gate.is_busy(0));
+        assert!(!gate.is_busy(RegionIdx(0)));
         drop(gw1);
         drop(gw2);
-        assert_eq!(gate.in_flight_count(2), 0);
+        assert_eq!(gate.in_flight_count(RegionIdx(2)), 0);
 
         // 2. While clearing[1] and clearing[2] are active, a multi-region writer
         //    on 1..3 waits until BOTH finish; cancelling a parked writer cleans up.
-        let gc1 = gate.try_begin_clear(1).expect("begin clear 1");
-        let gc2 = gate.try_begin_clear(2).expect("begin clear 2");
+        let gc1 = gate.try_begin_clear(RegionIdx(1)).expect("begin clear 1");
+        let gc2 = gate.try_begin_clear(RegionIdx(2)).expect("begin clear 2");
 
         let wakes_span = Arc::new(AtomicUsize::new(0));
         let w_span = counting_waker(Arc::clone(&wakes_span));
-        let mut span_fut = Box::pin(gate.enter_write(1..3));
+        let mut span_fut = Box::pin(gate.enter_write(rr(1, 3)));
         assert!(
             span_fut
                 .as_mut()
@@ -466,7 +475,7 @@ mod tests {
                 .is_pending()
         );
 
-        let mut cancelled_fut = Box::pin(gate.enter_write(1..2));
+        let mut cancelled_fut = Box::pin(gate.enter_write(rr(1, 2)));
         assert!(
             cancelled_fut
                 .as_mut()
@@ -490,16 +499,16 @@ mod tests {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("span writer must acquire after both clears finish"),
         };
-        assert_eq!(gate.in_flight_count(1), 1);
-        assert_eq!(gate.in_flight_count(2), 1);
+        assert_eq!(gate.in_flight_count(RegionIdx(1)), 1);
+        assert_eq!(gate.in_flight_count(RegionIdx(2)), 1);
         drop(g_span);
-        assert_eq!(gate.in_flight_count(1), 0);
-        assert_eq!(gate.in_flight_count(2), 0);
+        assert_eq!(gate.in_flight_count(RegionIdx(1)), 0);
+        assert_eq!(gate.in_flight_count(RegionIdx(2)), 0);
 
         // 3. Re-entrant waker inside IdleClearGuard::drop acquires without RefCell panic.
         let gate: &'static IdleClearGate = Box::leak(Box::new(IdleClearGate::new()));
-        let gc = gate.try_begin_clear(5).expect("begin clear 5");
-        let mut wf = Box::pin(gate.enter_write(5..6));
+        let gc = gate.try_begin_clear(RegionIdx(5)).expect("begin clear 5");
+        let mut wf = Box::pin(gate.enter_write(rr(5, 6)));
         let ws = slot_waker(0);
         assert!(wf.as_mut().poll(&mut Context::from_waker(&ws)).is_pending());
         let acquired = Arc::new(AtomicUsize::new(0));
@@ -509,15 +518,15 @@ mod tests {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("inline wake must acquire enter_write"),
             };
-            assert_eq!(gate.in_flight_count(5), 1);
-            assert!(gate.try_begin_clear(5).is_none());
+            assert_eq!(gate.in_flight_count(RegionIdx(5)), 1);
+            assert!(gate.try_begin_clear(RegionIdx(5)).is_none());
             acquired_cb.fetch_add(1, Ordering::SeqCst);
             drop(g);
         });
         set_slot_callbacks(vec![Some(cb)]);
         drop(gc);
         assert_eq!(acquired.load(Ordering::SeqCst), 1);
-        assert_eq!(gate.in_flight_count(5), 0);
+        assert_eq!(gate.in_flight_count(RegionIdx(5)), 0);
         assert_eq!(gate.waiter_count(), 0);
     }
 
@@ -528,34 +537,34 @@ mod tests {
         assert_eq!(tracker.tracked_stamps_len(), 0);
         assert!(!tracker.has_any_unsettled());
 
-        tracker.stamp_regions(0..3, 100);
+        tracker.stamp_regions(rr(0, 3), 100);
         assert_eq!(tracker.current_write_gen(), 1);
         assert_eq!(tracker.tracked_stamps_len(), 3);
-        assert!(!tracker.is_idle(0, 105, 10));
-        assert!(tracker.is_idle(0, 110, 10));
-        assert!(tracker.is_candidate_for_clear(0, 110, 10));
+        assert!(!tracker.is_idle(RegionIdx(0), 105, 10));
+        assert!(tracker.is_idle(RegionIdx(0), 110, 10));
+        assert!(tracker.is_candidate_for_clear(RegionIdx(0), 110, 10));
 
         // Simulate a write overlapping a flush (`gen_before == 1` -> stamp -> gen 2).
         let gen_before = tracker.current_write_gen();
-        tracker.stamp_regions(1..2, 110);
-        assert!(!tracker.can_clear_after_flush(1, gen_before, 110, 0));
-        assert!(tracker.can_clear_after_flush(0, gen_before, 110, 10));
+        tracker.stamp_regions(rr(1, 2), 110);
+        assert!(!tracker.can_clear_after_flush(RegionIdx(1), gen_before, 110, 0));
+        assert!(tracker.can_clear_after_flush(RegionIdx(0), gen_before, 110, 10));
 
         // Evicting region 0 removes its stamp entry.
-        tracker.on_region_cleared(0);
+        tracker.on_region_cleared(RegionIdx(0));
         assert_eq!(tracker.tracked_stamps_len(), 2);
 
         // Pinning unsettled blocks clear and survives `on_settled`, even when
         // growing past the initial `region_count`.
-        tracker.pin_unsettled(1);
-        tracker.pin_unsettled_range(6..8);
+        tracker.pin_unsettled(RegionIdx(1));
+        tracker.pin_unsettled_range(rr(6, 8));
         assert!(tracker.has_any_unsettled());
         assert_eq!(tracker.unsettled_count(), 3);
-        assert!(!tracker.is_candidate_for_clear(1, 1000, 0));
-        assert!(!tracker.can_clear_after_flush(1, 999, 1000, 0));
-        assert!(tracker.is_unsettled(6));
-        assert!(tracker.is_unsettled(7));
-        assert!(!tracker.is_unsettled(5));
+        assert!(!tracker.is_candidate_for_clear(RegionIdx(1), 1000, 0));
+        assert!(!tracker.can_clear_after_flush(RegionIdx(1), 999, 1000, 0));
+        assert!(tracker.is_unsettled(RegionIdx(6)));
+        assert!(tracker.is_unsettled(RegionIdx(7)));
+        assert!(!tracker.is_unsettled(RegionIdx(5)));
 
         tracker.on_settled();
         assert_eq!(tracker.tracked_stamps_len(), 0);
@@ -563,10 +572,10 @@ mod tests {
         assert_eq!(tracker.unsettled_count(), 3);
 
         // Clearing unsettled pins (including out-of-range no-op) unblocks.
-        tracker.clear_unsettled(999);
-        tracker.clear_unsettled(1);
-        tracker.clear_unsettled(6);
-        tracker.clear_unsettled(7);
+        tracker.clear_unsettled(RegionIdx(999));
+        tracker.clear_unsettled(RegionIdx(1));
+        tracker.clear_unsettled(RegionIdx(6));
+        tracker.clear_unsettled(RegionIdx(7));
         assert!(!tracker.has_any_unsettled());
         assert_eq!(tracker.unsettled_count(), 0);
     }

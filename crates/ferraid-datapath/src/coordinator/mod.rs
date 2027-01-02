@@ -814,8 +814,15 @@ impl CoordState {
             {
                 let state = Rc::clone(self);
                 self.spawn(async move {
+                    // Re-verify immediately before running `clear_idle` so no
+                    // runtime failure appearing between spawn and first poll
+                    // slips past the failed-data persistence barrier.
+                    let Some(proof) = state.try_prove_failed_data_persisted() else {
+                        state.jobs.release_idle_clear();
+                        return;
+                    };
                     let (cleared, terminal, duration_ms) =
-                        run_idle_clear(&state.core, now_ms, DWELL_MS).await;
+                        run_idle_clear(&state.core, proof, now_ms, DWELL_MS).await;
                     let error = terminal.error_message().map(str::to_string);
                     let has_error = error.is_some();
                     if cleared > 0 || has_error {

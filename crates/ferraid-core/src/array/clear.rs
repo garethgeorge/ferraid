@@ -29,7 +29,7 @@ use crate::sync::join::join_opt_array;
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::sweep::SweepToken;
-use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth, WriteStampGuard};
+use super::{ArrayCore, ArrayError, DATA_IO_BATCH, DiskHealth, VdevIdx};
 
 /// Phase of an online data-disk clearing task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,7 +141,7 @@ enum ClearTargetStatus {
 
 #[derive(Clone, Copy)]
 struct ClearTargetState {
-    data_idx: usize,
+    data_idx: VdevIdx,
     len: u64,
     tail_end: u64,
     phase: ClearPhase,
@@ -242,8 +242,8 @@ impl ClearState {
                     ClearPhase::ParityTail => tail_clamped,
                 };
                 ClearDiskSnapshot {
-                    data_idx: t.data_idx,
-                    dref: DiskRef::Data(t.data_idx as u32),
+                    data_idx: t.data_idx.as_usize(),
+                    dref: DiskRef::Data(t.data_idx.as_usize() as u32),
                     phase: t.phase,
                     cursor_bytes,
                     flushed_tail_cursor: flushed_tail,
@@ -288,14 +288,15 @@ impl<D: BlockDev> ArrayCore<D> {
         let mut min_tail_resume: Option<u64> = None;
 
         for t in targets {
+            let data_idx = VdevIdx(t.data_idx);
             let disk = self
                 .data
-                .get(t.data_idx)
+                .get(data_idx)
                 .ok_or(ArrayError::Geometry("clear data slot index out of range"))?;
-            if seen.contains(&t.data_idx) {
+            if seen.contains(&data_idx) {
                 return Err(ArrayError::Geometry("duplicate clear data slot index"));
             }
-            seen.push(t.data_idx);
+            seen.push(data_idx);
             if disk.health() != DiskHealth::Clearing {
                 return Err(ArrayError::Geometry("clear target is not clearing"));
             }
@@ -332,7 +333,7 @@ impl<D: BlockDev> ArrayCore<D> {
             };
 
             parsed.push(ClearTargetState {
-                data_idx: t.data_idx,
+                data_idx,
                 len,
                 tail_end,
                 phase,
@@ -520,17 +521,15 @@ impl<D: BlockDev> ArrayCore<D> {
             let span = self.clamp_step_span(target_tail_end - off, *remaining);
             let end = off + span as u64;
             bufs.zeros.resize(span);
-            let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+            let regions = self.layout.region_range(off, end);
 
-            let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
-            let _guard = self.locks.lock(self.lock_range(off, end)).await;
+            let write_gate = self.idle_clear_gate.enter_write(regions).await;
+            let guard = self.locks.lock(self.lock_range(off, end)).await;
             tok.ensure_current()?;
-            self.mark_regions_dirty(regions.clone()).await?;
-            self.stamp_regions(regions.clone());
-            let _stamp_guard = WriteStampGuard {
-                core: self,
-                regions,
-            };
+            let dirty_proof = self
+                .mark_regions_dirty(&write_gate, &guard, regions)
+                .await?;
+            let _stamp_guard = self.enter_stamped_write(regions, dirty_proof);
             self.join_writable_parity(|_, p| p.write_zeros(off, &bufs.zeros))
                 .await?;
 
@@ -736,7 +735,7 @@ impl<D: BlockDev> ArrayCore<D> {
     /// flush error self-marks the disk `ClearingFailed` and updates the active
     /// `ClearState`.
     pub async fn flush_clearing_disks(&self) -> Vec<(usize, DevResult<()>)> {
-        let indices: Vec<usize> = self
+        let indices: Vec<VdevIdx> = self
             .clear
             .with_state(|st| {
                 st.targets
@@ -767,7 +766,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 {
                     failed_indices.push(d_idx);
                 }
-                out.push((d_idx, res));
+                out.push((d_idx.as_usize(), res));
             }
         }
 
@@ -918,9 +917,9 @@ mod tests {
 
         // write_clearing does NOT bump write_epoch!
         let zbuf = ZeroedBuf::new(4096);
-        let epoch_before = core.data[1].write_epoch();
-        block_on(core.data[1].write_clearing(0, &zbuf)).unwrap();
-        assert_eq!(core.data[1].write_epoch(), epoch_before);
+        let epoch_before = core.data[VdevIdx(1)].write_epoch();
+        block_on(core.data[VdevIdx(1)].write_clearing(0, &zbuf)).unwrap();
+        assert_eq!(core.data[VdevIdx(1)].write_epoch(), epoch_before);
 
         // Fatal error during write_clearing transitions Clearing -> ClearingFailed
         // and drops the TokenDev handle immediately (Rc::strong_count == 1).
@@ -928,9 +927,9 @@ mod tests {
             errno: 5,
             transient: false,
         }));
-        let err = block_on(core.data[1].write_clearing(4096, &zbuf)).unwrap_err();
+        let err = block_on(core.data[VdevIdx(1)].write_clearing(4096, &zbuf)).unwrap_err();
         assert!(err.is_fatal());
-        assert_eq!(core.data[1].health(), DiskHealth::ClearingFailed);
+        assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::ClearingFailed);
         assert_eq!(
             Rc::strong_count(&tok),
             1,
@@ -1032,7 +1031,7 @@ mod tests {
         }));
         let r1 = block_on(core.clear_step(4096)).unwrap();
         assert!(!r1.progress.done);
-        assert_eq!(core.data[4].health(), DiskHealth::ClearingFailed);
+        assert_eq!(core.data[VdevIdx(4)].health(), DiskHealth::ClearingFailed);
         assert_eq!(r1.failed_disks, 1);
         assert_eq!(
             core.clear.with_bufs(ClearBufs::buf_ptr).unwrap(),
@@ -1044,7 +1043,7 @@ mod tests {
         // an unaligned write to 4Kn peers d1/d2, and promotes d3 early!
         let r2 = block_on(core.clear_step(4096)).unwrap();
         assert!(!r2.progress.done);
-        assert_eq!(core.data[3].health(), DiskHealth::Healthy);
+        assert_eq!(core.data[VdevIdx(3)].health(), DiskHealth::Healthy);
         assert!(d3.data.borrow().iter().all(|&b| b == 0));
 
         // Next step finishes d1 (<= existing_cover -> promotes early) while d2
@@ -1058,8 +1057,8 @@ mod tests {
             }
             assert_eq!(core.clear.with_bufs(ClearBufs::buf_ptr).unwrap(), ptr0);
             final_rep = block_on(core.clear_step(4096)).unwrap();
-            if core.data[1].health() == DiskHealth::Healthy
-                && core.data[2].health() == DiskHealth::Clearing
+            if core.data[VdevIdx(1)].health() == DiskHealth::Healthy
+                && core.data[VdevIdx(2)].health() == DiskHealth::Clearing
             {
                 saw_d1_before_d2 = true;
             }
@@ -1144,7 +1143,7 @@ mod tests {
         let rep = block_on(core.clear_step(0)).unwrap();
         assert!(rep.progress.done);
         assert_eq!(rep.promoted_disks, 1);
-        assert_eq!(core.data[1].health(), DiskHealth::Healthy);
+        assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::Healthy);
         assert!(d1.flushes.get() > d1_flushes_before);
         assert!(!core.clear.is_active());
 
@@ -1159,7 +1158,7 @@ mod tests {
         let p0_writes_before = core.parity[0].metrics().dev_writes;
         let rep = block_on(core.clear_step(0)).unwrap();
         assert!(!rep.progress.done);
-        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Clearing);
         assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
         let snaps = core.clear_disk_snapshots().unwrap();
         assert_eq!(snaps[0].phase, ClearPhase::ParityTail);
@@ -1176,7 +1175,7 @@ mod tests {
         .unwrap();
         let rep = block_on(core.clear_step(large_len)).unwrap();
         assert!(!rep.progress.done);
-        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Clearing);
         assert_eq!(core.parity[0].metrics().dev_writes, p0_writes_before);
         let snaps = core.clear_disk_snapshots().unwrap();
         assert_eq!(snaps[0].phase, ClearPhase::ParityTail);
@@ -1191,14 +1190,14 @@ mod tests {
         p0.set_fail_flush(Some(eagain));
         let err = block_on(core.clear_step(large_len)).unwrap_err();
         assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
-        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Clearing);
         p0.set_fail_flush(None);
 
         let p0_flushes_before = p0.flushes.get();
         let rep = block_on(core.clear_step(0)).unwrap();
         assert!(rep.progress.done);
         assert_eq!(rep.promoted_disks, 1);
-        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Healthy);
         assert!(p0.flushes.get() > p0_flushes_before);
         assert!(!core.clear.is_active());
     }
@@ -1497,8 +1496,8 @@ mod tests {
         let mut rep = core.clear_report().unwrap();
         for _ in 0..16 {
             rep = block_on(core.clear_step(4096)).unwrap();
-            if core.data[1].health() == DiskHealth::Healthy
-                && core.data[2].health() == DiskHealth::Clearing
+            if core.data[VdevIdx(1)].health() == DiskHealth::Healthy
+                && core.data[VdevIdx(2)].health() == DiskHealth::Clearing
             {
                 saw_d1_before_d2 = true;
             }
@@ -1566,7 +1565,7 @@ mod tests {
 
         // Externally promote d1 before stepping; clear_step must reconcile it
         // to Promoted without failing the clear run while d2 finishes clearing.
-        assert!(core.data[1].promote_clearing_to_healthy());
+        assert!(core.data[VdevIdx(1)].promote_clearing_to_healthy());
         let r1 = block_on(core.clear_step(4096)).unwrap();
         assert!(!r1.progress.done);
         assert_eq!(r1.promoted_disks, 1);
@@ -1644,7 +1643,7 @@ mod tests {
         d1.set_fail_write(Some(eagain));
         let err = block_on(core.clear_step(4096)).unwrap_err();
         assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
-        assert_eq!(core.data[1].health(), DiskHealth::Clearing);
+        assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::Clearing);
         assert!(core.clear.is_active());
         let snaps = core.clear_disk_snapshots().unwrap();
         assert_eq!(snaps[0].cursor_bytes, 0);
@@ -1655,7 +1654,7 @@ mod tests {
         d2.set_fail_flush(Some(eagain));
         let err = block_on(core.clear_step(4096)).unwrap_err();
         assert!(matches!(err, ArrayError::Dev(e) if e == eagain));
-        assert_eq!(core.data[2].health(), DiskHealth::Clearing);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Clearing);
         assert!(core.clear.is_active());
         let snaps = core.clear_disk_snapshots().unwrap();
         assert_eq!(snaps[0].cursor_bytes, 4096);
@@ -1666,7 +1665,7 @@ mod tests {
         let r_edge = block_on(core.clear_step(0)).unwrap();
         assert!(!r_edge.progress.done);
         assert_eq!(r_edge.promoted_disks, 1);
-        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Healthy);
         let r_done = block_on(core.clear_step(4096)).unwrap();
         assert!(r_done.progress.done);
         assert_eq!(r_done.promoted_disks, 2);
@@ -1705,7 +1704,10 @@ mod tests {
             .unwrap();
         let err = block_on(core_sole.clear_step(0)).unwrap_err();
         assert!(matches!(err, ArrayError::Dev(e) if e == eio));
-        assert_eq!(core_sole.data[1].health(), DiskHealth::ClearingFailed);
+        assert_eq!(
+            core_sole.data[VdevIdx(1)].health(),
+            DiskHealth::ClearingFailed
+        );
         assert!(!core_sole.clear.is_active());
 
         // 3. Fatal EOF flush error on 1 of 2 targets isolates the failing disk
@@ -1755,8 +1757,11 @@ mod tests {
         assert!(rep.progress.done);
         assert_eq!(rep.promoted_disks, 1);
         assert_eq!(rep.failed_disks, 1);
-        assert_eq!(core_pair.data[1].health(), DiskHealth::ClearingFailed);
-        assert_eq!(core_pair.data[2].health(), DiskHealth::Healthy);
+        assert_eq!(
+            core_pair.data[VdevIdx(1)].health(),
+            DiskHealth::ClearingFailed
+        );
+        assert_eq!(core_pair.data[VdevIdx(2)].health(), DiskHealth::Healthy);
         assert!(!core_pair.clear.is_active());
     }
 
@@ -1826,7 +1831,7 @@ mod tests {
         assert_eq!(Rc::strong_count(&tok1), 2);
         let results = block_on(core.flush_clearing_disks());
         assert_eq!(results, vec![(1, Err(eio)), (2, Ok(()))]);
-        assert_eq!(core.data[1].health(), DiskHealth::ClearingFailed);
+        assert_eq!(core.data[VdevIdx(1)].health(), DiskHealth::ClearingFailed);
         assert_eq!(
             Rc::strong_count(&tok1),
             1,
@@ -1844,6 +1849,6 @@ mod tests {
         assert!(done.progress.done);
         assert_eq!(done.promoted_disks, 1);
         assert_eq!(done.failed_disks, 1);
-        assert_eq!(core.data[2].health(), DiskHealth::Healthy);
+        assert_eq!(core.data[VdevIdx(2)].health(), DiskHealth::Healthy);
     }
 }

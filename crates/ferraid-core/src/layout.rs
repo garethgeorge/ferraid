@@ -16,8 +16,45 @@
 //!
 //! Every method here is pure integer arithmetic with zero allocation.
 
+use std::ops::Range;
+
 use crate::blockdev::BLOCK_ALIGN;
 use crate::meta::MAX_IO_ALIGN;
+
+/// Strongly typed write-intent dirty-region index (distinct from raw byte
+/// offsets, [`crate::sync::range_lock::LockUnit`], and sector indices).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RegionIdx(pub u64);
+
+/// Half-open range of write-intent dirty regions `[start, end)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegionRange {
+    pub start: RegionIdx,
+    pub end: RegionIdx,
+}
+
+impl RegionRange {
+    #[inline]
+    pub const fn new(start: RegionIdx, end: RegionIdx) -> Self {
+        Self { start, end }
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.start.0 >= self.end.0
+    }
+
+    #[inline]
+    pub const fn as_u64_range(self) -> Range<u64> {
+        self.start.0..self.end.0
+    }
+
+    #[inline]
+    pub fn iter(self) -> impl Iterator<Item = RegionIdx> {
+        (self.start.0..self.end.0).map(RegionIdx)
+    }
+}
 
 /// Internal streaming sweep chunk size (256 KiB) used by background sweeps
 /// (recovery, rebuild, scrub, verify) and large degraded reads.
@@ -141,8 +178,17 @@ impl ArrayLayout {
     // ---- offset -> index ------------------------------------------------
 
     /// Index of the region containing byte `offset`.
-    pub(crate) fn region_index(&self, offset: u64) -> u64 {
-        offset / self.region_size
+    pub(crate) fn region_index(&self, offset: u64) -> RegionIdx {
+        RegionIdx(offset / self.region_size)
+    }
+
+    /// Half-open range of regions covering the non-empty byte range `[off, end)`.
+    pub(crate) fn region_range(&self, off: u64, end: u64) -> RegionRange {
+        debug_assert!(off < end, "empty byte range for region_range");
+        RegionRange::new(
+            self.region_index(off),
+            RegionIdx(self.region_index(end - 1).0 + 1),
+        )
     }
 
     // ---- zero-extension rules -------------------------------------------
@@ -216,11 +262,20 @@ mod tests {
     #[test]
     fn region_index_of_offset() {
         let l = layout();
-        assert_eq!(l.region_index(0), 0);
-        assert_eq!(l.region_index(16383), 0);
+        assert_eq!(l.region_index(0), RegionIdx(0));
+        assert_eq!(l.region_index(16383), RegionIdx(0));
         // boundary: first byte of region 1
-        assert_eq!(l.region_index(16384), 1);
-        assert_eq!(l.region_index(32768), 2);
+        assert_eq!(l.region_index(16384), RegionIdx(1));
+        assert_eq!(l.region_index(32768), RegionIdx(2));
+        let span = l.region_range(16383, 16385);
+        assert_eq!(span, RegionRange::new(RegionIdx(0), RegionIdx(2)));
+        assert!(!span.is_empty());
+        assert_eq!(span.as_u64_range(), 0..2);
+        assert_eq!(
+            span.iter().collect::<Vec<_>>(),
+            vec![RegionIdx(0), RegionIdx(1)]
+        );
+        assert!(RegionRange::new(RegionIdx(2), RegionIdx(2)).is_empty());
     }
 
     #[test]

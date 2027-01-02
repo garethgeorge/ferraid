@@ -10,7 +10,7 @@ use crate::parity::{
 };
 use crate::sync::join::{join_opt_array, join2};
 
-use super::{ArrayCore, ArrayError, DATA_IO_BATCH, join_parity_mut};
+use super::{ArrayCore, ArrayError, DATA_IO_BATCH, VdevIdx, join_parity_mut};
 
 /// Policy for handling a fatal read error (or loss of `Healthy` status between
 /// classification and wave submission) on a data disk believed `Healthy` at the
@@ -97,7 +97,7 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         span: usize,
         shards: &[ShardSlot<B>],
-        override_slot: Option<(usize, &[u8])>,
+        override_slot: Option<(VdevIdx, &[u8])>,
         parity_out: &mut [ShardSlot<B>],
     ) -> Result<(), ArrayError>
     where
@@ -126,7 +126,7 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         span: usize,
         shards: &[ShardSlot<B>],
-        override_slot: Option<(usize, &[u8])>,
+        override_slot: Option<(VdevIdx, &[u8])>,
         parity_out: &mut [ShardSlot<B>],
     ) -> Result<(), ArrayError>
     where
@@ -147,7 +147,7 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         span: usize,
         shards: &[ShardSlot<B>],
-        override_slot: Option<(usize, &[u8])>,
+        override_slot: Option<(VdevIdx, &[u8])>,
         parity_out: &mut [ShardSlot<B>],
     ) -> Result<(), ArrayError>
     where
@@ -156,14 +156,13 @@ impl<D: BlockDev> ArrayCore<D> {
         let n = self.data.len();
         let mut data_roles =
             [const { DataShard::new(DataSlot::ZERO, BufRole::<'_, ShardMeta>::Absent) }; CAP];
-        for (i, ((dst, d), s)) in data_roles[..n]
+        for ((dst, (vdev_idx, d)), s) in data_roles[..n]
             .iter_mut()
-            .zip(self.data.iter())
+            .zip(self.data.enumerated())
             .zip(shards.iter())
-            .enumerate()
         {
             let slice = match override_slot {
-                Some((ov_idx, ov_bytes)) if ov_idx == i => ov_bytes,
+                Some((ov_idx, ov_bytes)) if ov_idx == vdev_idx => ov_bytes,
                 _ => s
                     .old_codeword_data_buf(d.slot(), off, span)
                     .expect(
@@ -389,8 +388,8 @@ impl<D: BlockDev> ArrayCore<D> {
         span: usize,
         parity_mask: ParityMask,
         policy: SurvivorDataPolicy,
-        skip_healthy_vdev: Option<usize>,
-        overwrite_vdev: Option<usize>,
+        skip_healthy_vdev: Option<VdevIdx>,
+        overwrite_vdev: Option<VdevIdx>,
         slots: &mut [ShardSlot<B>],
     ) -> Result<ReconstructOutcome, ArrayError>
     where
@@ -414,12 +413,13 @@ impl<D: BlockDev> ArrayCore<D> {
         // healthy parities in `P -> Q -> R` order.
         let mut expected_healthy = [false; MAX_DATA_DISKS];
         let mut initial_missing_data = 0usize;
-        for (i, m) in self.data.iter().enumerate() {
-            if overwrite_vdev == Some(i) {
+        for (vdev_idx, m) in self.data.enumerated() {
+            let i = vdev_idx.as_usize();
+            if overwrite_vdev == Some(vdev_idx) {
                 initial_missing_data += 1;
             } else if m.is_clearing_or_failed() || off >= m.len() {
                 data_slots[i].fill_zero_survivor(off, span);
-            } else if skip_healthy_vdev == Some(i) || !m.healthy() {
+            } else if skip_healthy_vdev == Some(vdev_idx) || !m.healthy() {
                 initial_missing_data += 1;
             } else {
                 expected_healthy[i] = true;
@@ -606,8 +606,8 @@ impl<D: BlockDev> ArrayCore<D> {
         off: u64,
         span: usize,
         parity_mask: ParityMask,
-        skip_healthy_vdev: Option<usize>,
-        overwrite_vdev: Option<usize>,
+        skip_healthy_vdev: Option<VdevIdx>,
+        overwrite_vdev: Option<VdevIdx>,
         slots: &mut [ShardSlot<B>],
     ) -> Result<usize, ArrayError>
     where
@@ -636,10 +636,10 @@ impl<D: BlockDev> ArrayCore<D> {
     /// ragged data disk boundaries) under the caller's held stripe lock.
     pub(super) async fn reconstruct_vdev_range_into<'b>(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         off: u64,
         buf: &'b mut MaybeFilled,
-        skip_healthy_vdev: Option<usize>,
+        skip_healthy_vdev: Option<VdevIdx>,
     ) -> Result<&'b AlignedBuf, ArrayError> {
         let total_len = buf.len();
         let end = off + total_len as u64;
@@ -659,7 +659,7 @@ impl<D: BlockDev> ArrayCore<D> {
                 &mut member_slots,
             )
             .await?;
-            let filled = member_slots[vdev]
+            let filled = member_slots[vdev.as_usize()]
                 .old_codeword_data_buf(self.data[vdev].slot(), cur, span)
                 .expect("reconstructed vdev shard must be filled");
             cursor.write_next(&filled.as_slice()[..span]);

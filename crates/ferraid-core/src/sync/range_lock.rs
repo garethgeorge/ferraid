@@ -22,8 +22,14 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+/// Strongly typed `io_align`-unit stripe-lock coordinate (distinct from raw
+/// byte offsets, [`crate::layout::RegionIdx`], and sector indices).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LockUnit(pub u64);
+
 #[inline]
-fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+fn ranges_overlap(a: &Range<LockUnit>, b: &Range<LockUnit>) -> bool {
     a.start < b.end && b.start < a.end
 }
 
@@ -96,7 +102,7 @@ pub struct RangeLockTable {
 }
 
 struct Waiter {
-    range: Range<u64>,
+    range: Range<LockUnit>,
     /// `Some(waker)` while sleeping; cleared to `None` once woken so the
     /// waiter retains its FIFO queue slot until `poll()` acquires or `Drop`
     /// cancels it (preventing later overlapping requests from barging).
@@ -105,14 +111,14 @@ struct Waiter {
 
 struct RangeLockState {
     /// Locked ranges keyed by start; invariant: non-overlapping.
-    locked: BTreeMap<u64, u64>, // start -> end (exclusive)
+    locked: BTreeMap<LockUnit, LockUnit>, // start -> end (exclusive)
     /// Queued waiters in arrival order (strictly monotonic `id`).
     waiters: BTreeMap<u64, Waiter>,
     next_id: u64,
     /// Reusable scratch buffer for `collect_eligible_wakers` (cleared before
     /// releasing the `RefCell` borrow so re-entrant unlocks never see stale
     /// entries and contended unlocks avoid per-unlock `Vec` allocations).
-    earlier_ranges: Vec<Range<u64>>,
+    earlier_ranges: Vec<Range<LockUnit>>,
     /// Reusable overflow buffer recycled by [`RangeWakeBatch::wake_all`] when
     /// more than [`INLINE_WAKERS`] waiters wake simultaneously.
     wake_overflow: Vec<Waker>,
@@ -122,7 +128,7 @@ impl RangeLockState {
     /// Whether `range` overlaps any locked range. Because locked ranges are
     /// non-overlapping, only the one with the greatest start below
     /// `range.end` can overlap.
-    fn is_locked_free(locked: &BTreeMap<u64, u64>, range: &Range<u64>) -> bool {
+    fn is_locked_free(locked: &BTreeMap<LockUnit, LockUnit>, range: &Range<LockUnit>) -> bool {
         match locked.range(..range.end).next_back() {
             Some((_, &end)) => end <= range.start,
             None => true,
@@ -181,7 +187,7 @@ impl RangeLockTable {
     /// Empty ranges are rejected (a caller bug). The future is cancel-safe:
     /// dropping it before acquisition deregisters the waiter and wakes any
     /// later waiters that become newly eligible.
-    pub fn lock(&self, range: Range<u64>) -> LockFuture<'_> {
+    pub fn lock(&self, range: Range<LockUnit>) -> LockFuture<'_> {
         assert!(range.start < range.end, "empty lock range");
         LockFuture {
             table: self,
@@ -211,7 +217,7 @@ impl Default for RangeLockTable {
 
 pub struct LockFuture<'a> {
     table: &'a RangeLockTable,
-    range: Range<u64>,
+    range: Range<LockUnit>,
     waiter_id: Option<u64>,
 }
 
@@ -301,7 +307,7 @@ impl Drop for LockFuture<'_> {
 /// wakes newly-eligible waiters on drop.
 pub struct RangeGuard<'a> {
     table: &'a RangeLockTable,
-    range: Range<u64>,
+    range: Range<LockUnit>,
 }
 
 impl Drop for RangeGuard<'_> {
@@ -334,11 +340,15 @@ mod tests {
         fut.as_mut().poll(&mut cx)
     }
 
+    fn lr(start: u64, end: u64) -> Range<LockUnit> {
+        LockUnit(start)..LockUnit(end)
+    }
+
     #[test]
     fn disjoint_ranges_both_acquire() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..2));
-        let mut b = Box::pin(table.lock(2..4));
+        let mut a = Box::pin(table.lock(lr(0, 2)));
+        let mut b = Box::pin(table.lock(lr(2, 4)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("disjoint lock must acquire"),
@@ -356,13 +366,13 @@ mod tests {
     #[test]
     fn overlapping_range_waits_until_release() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..4));
+        let mut a = Box::pin(table.lock(lr(0, 4)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("first lock must acquire"),
         };
 
-        let mut b = Box::pin(table.lock(2..6));
+        let mut b = Box::pin(table.lock(lr(2, 6)));
         assert!(poll_once(&mut b).is_pending());
 
         drop(ga);
@@ -372,19 +382,19 @@ mod tests {
     #[test]
     fn overlap_detection_covers_containment_and_edges() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(10..20));
+        let mut a = Box::pin(table.lock(lr(10, 20)));
         let _ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!(),
         };
 
         // Contained, containing, left-edge, right-edge overlaps all wait.
-        for r in [12..15, 5..25, 5..11, 19..30] {
+        for r in [lr(12, 15), lr(5, 25), lr(5, 11), lr(19, 30)] {
             let mut f = Box::pin(table.lock(r));
             assert!(poll_once(&mut f).is_pending());
         }
         // Adjacent (touching) ranges do not conflict.
-        for r in [0..10, 20..30] {
+        for r in [lr(0, 10), lr(20, 30)] {
             let mut f = Box::pin(table.lock(r));
             assert!(poll_once(&mut f).is_ready());
         }
@@ -393,13 +403,13 @@ mod tests {
     #[test]
     fn cancelled_waiter_is_deregistered() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..4));
+        let mut a = Box::pin(table.lock(lr(0, 4)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!(),
         };
 
-        let mut b = Box::pin(table.lock(0..4));
+        let mut b = Box::pin(table.lock(lr(0, 4)));
         assert!(poll_once(&mut b).is_pending());
         assert_eq!(table.waiter_count(), 1);
         drop(b);
@@ -412,7 +422,7 @@ mod tests {
     #[test]
     fn fifo_prevents_narrow_barging_past_wide_waiter_while_disjoint_proceeds() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..2));
+        let mut a = Box::pin(table.lock(lr(0, 2)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("initial lock must acquire"),
@@ -421,7 +431,7 @@ mod tests {
         // Wide waiter parks behind `ga`.
         let wide_wakes = Arc::new(AtomicUsize::new(0));
         let w_wide = counting_waker(Arc::clone(&wide_wakes));
-        let mut wide = Box::pin(table.lock(0..8));
+        let mut wide = Box::pin(table.lock(lr(0, 8)));
         assert!(
             wide.as_mut()
                 .poll(&mut Context::from_waker(&w_wide))
@@ -432,7 +442,7 @@ mod tests {
         // earlier waiter `wide` (`0..8`) -> MUST park (no barging!).
         let narrow_wakes = Arc::new(AtomicUsize::new(0));
         let w_narrow = counting_waker(Arc::clone(&narrow_wakes));
-        let mut narrow = Box::pin(table.lock(4..6));
+        let mut narrow = Box::pin(table.lock(lr(4, 6)));
         assert!(
             narrow
                 .as_mut()
@@ -442,7 +452,7 @@ mod tests {
 
         // Disjoint op on `8..10` overlaps neither `ga` nor any earlier waiter ->
         // acquires immediately.
-        let mut disjoint = Box::pin(table.lock(8..10));
+        let mut disjoint = Box::pin(table.lock(lr(8, 10)));
         let g_disjoint = match poll_once(&mut disjoint) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("disjoint range must acquire concurrently"),
@@ -458,7 +468,7 @@ mod tests {
 
         let barge_wakes = Arc::new(AtomicUsize::new(0));
         let w_barge = counting_waker(Arc::clone(&barge_wakes));
-        let mut barge = Box::pin(table.lock(0..2));
+        let mut barge = Box::pin(table.lock(lr(0, 2)));
         assert!(
             barge
                 .as_mut()
@@ -497,14 +507,14 @@ mod tests {
     #[test]
     fn mid_queue_waiter_cancel_wakes_newly_eligible_waiters() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..2));
+        let mut a = Box::pin(table.lock(lr(0, 2)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("initial lock must acquire"),
         };
 
         // Mid-queue wide waiter `0..8` is blocked on `ga` (`0..2`).
-        let mut mid = Box::pin(table.lock(0..8));
+        let mut mid = Box::pin(table.lock(lr(0, 8)));
         assert!(poll_once(&mut mid).is_pending());
 
         // Two disjoint successors `2..5` and `5..8` are blocked ONLY by `mid`.
@@ -515,9 +525,9 @@ mod tests {
         let w_right = counting_waker(Arc::clone(&w_right_cnt));
         let w_tail = counting_waker(Arc::clone(&w_tail_cnt));
 
-        let mut left = Box::pin(table.lock(2..5));
-        let mut right = Box::pin(table.lock(5..8));
-        let mut tail = Box::pin(table.lock(2..8));
+        let mut left = Box::pin(table.lock(lr(2, 5)));
+        let mut right = Box::pin(table.lock(lr(5, 8)));
+        let mut tail = Box::pin(table.lock(lr(2, 8)));
         assert!(
             left.as_mut()
                 .poll(&mut Context::from_waker(&w_left))
@@ -561,7 +571,7 @@ mod tests {
         // (with another waiter behind it) to verify post-wake cancel handoff.
         let w_after_tail_cnt = Arc::new(AtomicUsize::new(0));
         let w_after_tail = counting_waker(Arc::clone(&w_after_tail_cnt));
-        let mut after_tail = Box::pin(table.lock(4..6));
+        let mut after_tail = Box::pin(table.lock(lr(4, 6)));
         assert!(
             after_tail
                 .as_mut()
@@ -594,7 +604,7 @@ mod tests {
     fn empty_range_rejected() {
         let table = RangeLockTable::new();
         // `lock` panics on the empty range before any future exists.
-        drop(table.lock(3..3));
+        drop(table.lock(lr(3, 3)));
     }
 
     #[test]
@@ -606,15 +616,15 @@ mod tests {
         }
 
         let table: &'static RangeLockTable = Box::leak(Box::new(RangeLockTable::new()));
-        let mut a = Box::pin(table.lock(0..4));
+        let mut a = Box::pin(table.lock(lr(0, 4)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("initial lock must acquire"),
         };
 
-        let mut b = Box::pin(table.lock(0..4));
-        let mut c = Box::pin(table.lock(0..4));
-        let mut d = Box::pin(table.lock(0..4));
+        let mut b = Box::pin(table.lock(lr(0, 4)));
+        let mut c = Box::pin(table.lock(lr(0, 4)));
+        let mut d = Box::pin(table.lock(lr(0, 4)));
 
         let wb = slot_waker(0);
         let wc = slot_waker(1);
@@ -637,7 +647,7 @@ mod tests {
             };
             // Park waiter e behind c & d while gb is held, then drop gb to
             // trigger the strict-FIFO nested wake of c -> drop(c) -> d.
-            let mut e = Box::pin(table.lock(0..4));
+            let mut e = Box::pin(table.lock(lr(0, 4)));
             let we = counting_waker(Arc::clone(&nested_wakes_cb));
             assert!(e.as_mut().poll(&mut Context::from_waker(&we)).is_pending());
             PARKED_E.with(|slot| *slot.borrow_mut() = Some(e));
@@ -686,7 +696,7 @@ mod tests {
     #[test]
     fn repolling_queued_waiter_replaces_stale_waker() {
         let table = RangeLockTable::new();
-        let mut a = Box::pin(table.lock(0..4));
+        let mut a = Box::pin(table.lock(lr(0, 4)));
         let ga = match poll_once(&mut a) {
             Poll::Ready(g) => g,
             Poll::Pending => panic!("initial lock must acquire"),
@@ -697,7 +707,7 @@ mod tests {
         let w_stale = counting_waker(Arc::clone(&stale_wakes));
         let w_fresh = counting_waker(Arc::clone(&fresh_wakes));
 
-        let mut b = Box::pin(table.lock(0..4));
+        let mut b = Box::pin(table.lock(lr(0, 4)));
         assert!(
             b.as_mut()
                 .poll(&mut Context::from_waker(&w_stale))
@@ -739,7 +749,7 @@ mod tests {
         //    unlocks and never allocates `wake_overflow`.
         let mut earlier_ptr_first = std::ptr::null();
         for round in 0..3 {
-            let mut wide = Box::pin(table.lock(0..6));
+            let mut wide = Box::pin(table.lock(lr(0, 6)));
             let g_wide = match poll_once(&mut wide) {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("wide must acquire"),
@@ -750,7 +760,7 @@ mod tests {
                 .map(|c| counting_waker(Arc::clone(c)))
                 .collect();
             let mut futs: Vec<_> = (0..3)
-                .map(|i| Box::pin(table.lock((i * 2)..(i * 2 + 2))))
+                .map(|i| Box::pin(table.lock(lr(i * 2, i * 2 + 2))))
                 .collect();
             for (f, w) in futs.iter_mut().zip(&wakers) {
                 assert!(f.as_mut().poll(&mut Context::from_waker(w)).is_pending());
@@ -791,7 +801,7 @@ mod tests {
         //    `wake_overflow` across rounds and wakes every waiter in FIFO order.
         let mut overflow_ptr_first = std::ptr::null();
         for round in 0..3 {
-            let mut wide = Box::pin(table.lock(0..16));
+            let mut wide = Box::pin(table.lock(lr(0, 16)));
             let g_wide = match poll_once(&mut wide) {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("wide must acquire"),
@@ -802,7 +812,7 @@ mod tests {
                 .map(|c| counting_waker(Arc::clone(c)))
                 .collect();
             let mut futs: Vec<_> = (0..8)
-                .map(|i| Box::pin(table.lock((i * 2)..(i * 2 + 2))))
+                .map(|i| Box::pin(table.lock(lr(i * 2, i * 2 + 2))))
                 .collect();
             for (f, w) in futs.iter_mut().zip(&wakers) {
                 assert!(f.as_mut().poll(&mut Context::from_waker(w)).is_pending());
@@ -842,13 +852,13 @@ mod tests {
         //    back to zero so memory is never pinned indefinitely.
         {
             let burst = MAX_RETAINED_SCRATCH + 16;
-            let mut wide = Box::pin(table.lock(0..(burst as u64)));
+            let mut wide = Box::pin(table.lock(lr(0, burst as u64)));
             let g_wide = match poll_once(&mut wide) {
                 Poll::Ready(g) => g,
                 Poll::Pending => panic!("wide must acquire"),
             };
             let mut futs: Vec<_> = (0..burst)
-                .map(|i| Box::pin(table.lock((i as u64)..(i as u64 + 1))))
+                .map(|i| Box::pin(table.lock(lr(i as u64, i as u64 + 1))))
                 .collect();
             for f in &mut futs {
                 assert!(poll_once(f).is_pending());

@@ -10,30 +10,54 @@
 //! which requires `wrote_healthy >= missing_data_count()` so the write lands
 //! durably on covering parity).
 
-use std::ops::Range;
-
 use crate::blockdev::{
     AlignedBuf, BlockDev, DevError, MaybeFilled, PooledBuf, parity_update_in_place,
 };
 use crate::disk::WritableParity;
 use crate::disk::data::HealthyData;
 use crate::disk::shard::{ShardKind, ShardMeta, ShardSlot, SlotId};
+use crate::layout::RegionRange;
 use crate::parity::{MAX_PARITY, Parities};
 use crate::sync::join::{join2, opt_future};
 
+use super::flush_proof::DirtyRegionsProof;
 use super::reconstruct::ParityMask;
-use super::{ArrayCore, ArrayError, join_parity_mut, join_parity_opt};
+use super::{ArrayCore, ArrayError, VdevIdx, join_parity_mut, join_parity_opt};
 
 /// RAII guard stamping `regions` on every exit path from a write (dropped
 /// strictly BEFORE the stripe lock and `IdleClearGate` write guard).
-pub(super) struct WriteStampGuard<'a, D: BlockDev> {
-    pub(super) core: &'a ArrayCore<D>,
-    pub(super) regions: Range<u64>,
+///
+/// Stores the zero-sized [`DirtyRegionsProof<'lock>`] directly so dropck
+/// statically enforces `_stamp_guard` drops before `guard` and `write_gate`,
+/// and even code inside `write.rs` cannot construct it without durable dirty
+/// marks.
+pub(super) struct WriteStampGuard<'a, 'lock, D: BlockDev> {
+    core: &'a ArrayCore<D>,
+    regions: RegionRange,
+    _proof: DirtyRegionsProof<'lock>,
 }
 
-impl<D: BlockDev> Drop for WriteStampGuard<'_, D> {
+impl<D: BlockDev> Drop for WriteStampGuard<'_, '_, D> {
     fn drop(&mut self) {
-        self.core.stamp_regions(self.regions.clone());
+        self.core.stamp_regions(self.regions);
+    }
+}
+
+impl<D: BlockDev> ArrayCore<D> {
+    /// Stamp `regions` immediately on entry and again on drop (strictly
+    /// before `guard` releases the stripe lock and `write_gate` releases the
+    /// clear gate), requiring proof that `regions` are durably marked dirty.
+    pub(super) fn enter_stamped_write<'a, 'lock>(
+        &'a self,
+        regions: RegionRange,
+        proof: DirtyRegionsProof<'lock>,
+    ) -> WriteStampGuard<'a, 'lock, D> {
+        self.stamp_regions(regions);
+        WriteStampGuard {
+            core: self,
+            regions,
+            _proof: proof,
+        }
     }
 }
 
@@ -90,7 +114,7 @@ impl<D: BlockDev> ArrayCore<D> {
     ///
     /// Returns when writes have completed (accepted, not durable — see `flush`).
     pub async fn write(&self, vdev: usize, off: u64, data: &AlignedBuf) -> Result<(), ArrayError> {
-        self.check_request(vdev, off, data.len())?;
+        let vdev = self.check_request(vdev, off, data.len())?;
         let disk = &self.data[vdev];
         let len = data.len();
         if !disk.healthy() && !self.can_cover_missing_data() {
@@ -99,16 +123,16 @@ impl<D: BlockDev> ArrayCore<D> {
         disk.note_guest_write(len as u64);
         let end = off + len as u64;
 
-        let regions = self.layout.region_index(off)..self.layout.region_index(end - 1) + 1;
+        let regions = self.layout.region_range(off, end);
         // Wait until no `clear_idle` is actively clearing any covered region
         // and atomically register `in_flight_writes[r]` via RAII guard BEFORE
         // `mark_regions_dirty`. Acquired before `self.locks` so a writer
         // waiting on an intent-log clear does not hold stripe locks, and
         // dropped AFTER `WriteStampGuard` so `write_gen += 1` always precedes
         // decrementing `in_flight_writes[r]`.
-        let _write_gate = self.idle_clear_gate.enter_write(regions.clone()).await;
+        let write_gate = self.idle_clear_gate.enter_write(regions).await;
 
-        let _guard = self.locks.lock(self.lock_range(off, end)).await;
+        let guard = self.locks.lock(self.lock_range(off, end)).await;
 
         // Re-check after waiting on clear gate / stripe lock: if non-healthy
         // and parity cannot cover missing data, reject before dirtying regions.
@@ -122,7 +146,11 @@ impl<D: BlockDev> ArrayCore<D> {
         // CANARY: the feature deliberately opens the write hole so the fuzz
         // harness can prove it detects one. Never ships enabled.
         #[cfg(not(feature = "canary-skip-intent"))]
-        self.mark_regions_dirty(regions.clone()).await?;
+        let dirty_proof = self
+            .mark_regions_dirty(&write_gate, &guard, regions)
+            .await?;
+        #[cfg(feature = "canary-skip-intent")]
+        let dirty_proof = self.canary_skip_mark_regions_dirty(&write_gate, &guard);
 
         // Acquire a generation-stamped `Healthy` capability lease; if `vdev`
         // is `Failed`, `Absent`, or `Rebuilding` (or fails fatally mid-RMW
@@ -130,7 +158,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // reconstruct-write after releasing all healthy-path buffers/guards.
         let healthy_outcome = match disk.as_healthy() {
             Some(data_lease) => {
-                self.write_healthy_locked(vdev, data_lease, off, data, regions.clone())
+                self.write_healthy_locked(vdev, data_lease, off, data, regions, dirty_proof)
                     .await?
             }
             None => HealthyWriteOutcome::FailoverToDegraded,
@@ -138,7 +166,7 @@ impl<D: BlockDev> ArrayCore<D> {
         match healthy_outcome {
             HealthyWriteOutcome::Committed => Ok(()),
             HealthyWriteOutcome::FailoverToDegraded => {
-                Box::pin(self.degraded_write_locked(vdev, off, data, regions)).await
+                Box::pin(self.degraded_write_locked(vdev, off, data, regions, dirty_proof)).await
             }
         }
     }
@@ -187,8 +215,8 @@ impl<D: BlockDev> ArrayCore<D> {
         }
     }
 
-    /// Healthy RMW write path under held `_write_gate`, stripe lock `_guard`,
-    /// and durable dirty intent marks.
+    /// Healthy RMW write path under held `write_gate`, stripe lock `guard`,
+    /// and durable dirty intent marks (`dirty_proof`).
     ///
     /// Writes new data strictly first, then concurrent new parity writes. A
     /// fatal parity error degrades that parity disk and returns
@@ -198,11 +226,12 @@ impl<D: BlockDev> ArrayCore<D> {
     /// still covers all missing data disks.
     async fn write_healthy_locked(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         data_lease: HealthyData<'_, D>,
         off: u64,
         data: &AlignedBuf,
-        regions: Range<u64>,
+        regions: RegionRange,
+        dirty_proof: DirtyRegionsProof<'_>,
     ) -> Result<HealthyWriteOutcome, ArrayError> {
         let disk = &self.data[vdev];
         let len = data.len();
@@ -291,15 +320,12 @@ impl<D: BlockDev> ArrayCore<D> {
             parity_targets,
         )?;
         // Stamp regions BEFORE issuing `data_lease.write` and again on every
-        // exit path (via `_stamp_guard`, which drops BEFORE `_guard` releases
-        // the stripe lock and strictly before `_write_gate`): guarantees
-        // `clear_idle` never clears a region whose write overlapped or followed
-        // its flush, even on transient errors or when `dwell_ticks == 0`.
-        self.stamp_regions(regions.clone());
-        let _stamp_guard = WriteStampGuard {
-            core: self,
-            regions: regions.clone(),
-        };
+        // exit path (via `_stamp_guard`, whose `DirtyRegionsProof` enforces
+        // drop before `guard` releases the stripe lock and strictly before
+        // `write_gate`): guarantees `clear_idle` never clears a region whose
+        // write overlapped or followed its flush, even on transient errors or
+        // when `dwell_ticks == 0`.
+        let _stamp_guard = self.enter_stamped_write(regions, dirty_proof);
 
         // Write new data STRICTLY FIRST, then concurrent new parity writes
         // (exact range). On a FATAL data write failure the disk self-marks
@@ -356,11 +382,11 @@ impl<D: BlockDev> ArrayCore<D> {
     #[allow(clippy::too_many_arguments)]
     async fn rollback_healthy_write<'a>(
         &'a self,
-        vdev: usize,
+        vdev: VdevIdx,
         data_lease: HealthyData<'a, D>,
         off: u64,
         data: &AlignedBuf,
-        regions: Range<u64>,
+        regions: RegionRange,
         orig_data: PooledShardSlot<'a>,
         mut active_parity: ActiveParity<'a, D>,
         wrote: [bool; MAX_PARITY],
@@ -488,8 +514,8 @@ impl<D: BlockDev> ArrayCore<D> {
     }
 
     /// Unified reconstruct-write for a non-`Healthy` (`Failed`, `Absent`, or
-    /// `Rebuilding`) target `vdev`. Caller holds `_write_gate`, stripe lock
-    /// `_guard`, and has already durably marked `regions` dirty.
+    /// `Rebuilding`) target `vdev`. Caller holds `write_gate`, stripe lock
+    /// `guard`, and has already durably marked `regions` dirty (`dirty_proof`).
     ///
     /// - `missing == 1`: reads `N - 1` healthy data disks (`read_zero_extended`)
     ///   over `[off, off + len)` (zero parity reads), plugs `data` at `vdev`,
@@ -505,10 +531,11 @@ impl<D: BlockDev> ArrayCore<D> {
     ///   post-parity spare write fails even transiently).
     async fn degraded_write_locked(
         &self,
-        vdev: usize,
+        vdev: VdevIdx,
         off: u64,
         data: &AlignedBuf,
-        regions: Range<u64>,
+        regions: RegionRange,
+        dirty_proof: DirtyRegionsProof<'_>,
     ) -> Result<(), ArrayError> {
         if !self.can_cover_missing_data() {
             return Err(ArrayError::Dev(DevError::Dead));
@@ -550,12 +577,8 @@ impl<D: BlockDev> ArrayCore<D> {
         }
 
         // Stamp regions BEFORE issuing parity writes and again on every exit
-        // path (before `_guard` and `_write_gate` drop).
-        self.stamp_regions(regions.clone());
-        let _stamp_guard = WriteStampGuard {
-            core: self,
-            regions: regions.clone(),
-        };
+        // path (before `guard` and `write_gate` drop).
+        let _stamp_guard = self.enter_stamped_write(regions, dirty_proof);
 
         let mut writable_leases: [Option<WritableParity<'_, D>>; MAX_PARITY] =
             [const { None }; MAX_PARITY];

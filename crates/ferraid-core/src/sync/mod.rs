@@ -9,6 +9,6 @@ pub use join::{
     Join2, JoinArray, JoinOptArray, OptFuture, join_array, join_opt_array, join2, opt_future,
 };
 #[doc(hidden)]
-pub use range_lock::{RangeGuard, RangeLockTable};
+pub use range_lock::{LockUnit, RangeGuard, RangeLockTable};
 #[cfg(test)]
 pub(crate) use waiters::test_helpers;

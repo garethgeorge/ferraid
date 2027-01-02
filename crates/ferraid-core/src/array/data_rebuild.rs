@@ -13,7 +13,7 @@ use crate::layout::{SWEEP_CHUNK_BYTES, align_up};
 
 use super::status::{OpKind, OpUnit, Progress};
 use super::sweep::{MemberCodewordBufs, SweepStepGuard, SweepToken};
-use super::{ArrayCore, ArrayError, DiskHealth, ParityMask};
+use super::{ArrayCore, ArrayError, DiskHealth, ParityMask, VdevIdx};
 
 /// Progress + counters of an in-flight or completed data-disk rebuild,
 /// returned by every [`ArrayCore::data_rebuild_step`] and snapshottable in
@@ -33,7 +33,7 @@ pub struct DataRebuildReport {
 #[derive(Clone, Copy)]
 pub(super) struct DataRebuildState {
     report: DataRebuildReport,
-    data_idx: usize,
+    data_idx: VdevIdx,
     /// `stats().read_errors` when the rebuild began, so the report carries
     /// the errors attributable to this rebuild's lifetime as a delta.
     read_errors_base: u64,
@@ -68,6 +68,7 @@ impl<D: BlockDev> ArrayCore<D> {
         new_dev: D,
         start_bytes: u64,
     ) -> Result<(), ArrayError> {
+        let data_idx = VdevIdx(data_idx);
         let target = self.data.get(data_idx).ok_or(ArrayError::NoSuchDevice)?;
         match target.health() {
             DiskHealth::Failed | DiskHealth::Absent => {}
@@ -108,7 +109,7 @@ impl<D: BlockDev> ArrayCore<D> {
         self.data_rebuild.install(
             DataRebuildState {
                 report: DataRebuildReport {
-                    target: DiskRef::Data(data_idx as u32),
+                    target: DiskRef::Data(data_idx.as_usize() as u32),
                     progress: Progress {
                         kind: OpKind::Rebuild,
                         unit: OpUnit::Bytes,
@@ -174,7 +175,7 @@ impl<D: BlockDev> ArrayCore<D> {
     async fn data_rebuild_one_chunk(
         &self,
         tok: SweepToken<'_, DataRebuildState, MemberCodewordBufs>,
-        data_idx: usize,
+        data_idx: VdevIdx,
         off: u64,
         rec_span: usize,
         write_len: usize,
@@ -197,7 +198,7 @@ impl<D: BlockDev> ArrayCore<D> {
         if target.health() != DiskHealth::Rebuilding {
             return Err(ArrayError::Dev(DevError::Dead));
         }
-        if bufs.slots[data_idx]
+        if bufs.slots[data_idx.as_usize()]
             .reconstructed_buf(SlotId::Data(target.slot()), off, rec_span)
             .is_none()
         {
@@ -207,7 +208,7 @@ impl<D: BlockDev> ArrayCore<D> {
         // Write the reconstructed chunk directly (no staging copy), clamped to
         // the device end for a ragged data disk's tail.
         let write_res = target
-            .write_rebuilding(off, write_len, &mut bufs.slots[data_idx])
+            .write_rebuilding(off, write_len, &mut bufs.slots[data_idx.as_usize()])
             .await;
         tok.ensure_current()?;
         write_res?;
@@ -324,7 +325,7 @@ impl<D: BlockDev> ArrayCore<D> {
     async fn data_rebuild_regions_inner(
         &self,
         step: &mut SweepStepGuard<'_, DataRebuildState, MemberCodewordBufs>,
-        data_idx: usize,
+        data_idx: VdevIdx,
         cursor: u64,
         regions: &[u64],
     ) -> Result<(), ArrayError> {
@@ -385,6 +386,7 @@ mod tests {
     use crate::layout::ArrayLayout;
     use crate::meta::DEFAULT_IO_ALIGN;
     use crate::parity::{DataSlot, ParityKind};
+    use crate::sync::range_lock::LockUnit;
     use crate::test_support::{MemDev, block_on, poll_once};
 
     #[derive(Clone)]
@@ -494,7 +496,7 @@ mod tests {
         // 1. Fail rebuilding spare while suspended waiting on stripe RangeLock.
         let sp1 = RebuildGatedDev::new(disk_len as usize);
         core.replace_data_disk_at_cursor(0, sp1, 0).unwrap();
-        let lock_guard = block_on(core.locks.lock(0..1));
+        let lock_guard = block_on(core.locks.lock(LockUnit(0)..LockUnit(1)));
         let mut step_fut = Box::pin(core.data_rebuild_step(4096));
         assert!(poll_once(step_fut.as_mut()).is_pending());
 
@@ -505,7 +507,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead after lock-wait fail, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert!(!core.data_rebuild.is_active());
 
         // 2. Fail rebuilding spare while suspended inside chunk reconstruction.
@@ -522,7 +524,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead after mid-reconstruct fail, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert!(!core.data_rebuild.is_active());
 
         // 3. Fail rebuilding spare while suspended inside the final chunk write
@@ -542,7 +544,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead before final flush after mid-write fail, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert_eq!(sp3.inner.flushes.get(), sp3_flushes_before);
         assert!(!core.data_rebuild.is_active());
 
@@ -562,7 +564,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead after mid-flush fail, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert!(!core.data_rebuild.is_active());
     }
 
@@ -578,7 +580,7 @@ mod tests {
         let flushes_before = sp1.inner.flushes.get();
         block_on(core.data_rebuild_regions(&[])).unwrap();
         assert_eq!(sp1.inner.flushes.get(), flushes_before);
-        assert_eq!(core.data[0].health(), DiskHealth::Rebuilding);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Rebuilding);
         assert!(core.data_rebuild.is_active());
 
         // 2. Target already dead at data_rebuild_regions entry returns Dead
@@ -589,7 +591,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead for already-failed target, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert!(!core.data_rebuild.is_active());
 
         // 3. Target fails while suspended inside data_rebuild_regions' final
@@ -608,7 +610,7 @@ mod tests {
             matches!(err, ArrayError::Dev(DevError::Dead)),
             "expected Dead after mid-flush fail in data_rebuild_regions, got {err:?}"
         );
-        assert_eq!(core.data[0].health(), DiskHealth::Failed);
+        assert_eq!(core.data[VdevIdx(0)].health(), DiskHealth::Failed);
         assert!(!core.data_rebuild.is_active());
     }
 }

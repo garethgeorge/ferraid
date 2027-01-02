@@ -12,6 +12,24 @@ use ferraid_proto::status::{EventKind, FailureReason, Severity};
 
 use super::{CoordState, Core};
 
+/// Zero-sized unforgeable proof that every runtime-failed data member is
+/// durably persisted as `MemberState::Failed` in `ConfigMirror` (or that zero
+/// config replicas remain).
+#[must_use]
+pub(super) struct FailedDataPersistedProof(());
+
+/// Zero-sized unforgeable proof that every runtime-failed `Ok | Syncing`
+/// parity member is durably persisted as `MemberState::Failed` with
+/// `parity_epoch += 1` in `ConfigMirror` (or that zero config replicas remain).
+#[must_use]
+#[derive(Clone, Copy)]
+pub(super) struct FailedParityFencedProof(());
+
+const _: () = assert!(
+    std::mem::size_of::<FailedDataPersistedProof>() == 0
+        && std::mem::size_of::<FailedParityFencedProof>() == 0
+);
+
 impl CoordState {
     /// Persist `MemberState::Failed` for `guids`, publish a fresh snapshot,
     /// and emit `EventKind::FailurePersisted` for every persisted member.
@@ -208,13 +226,24 @@ impl CoordState {
         }
     }
 
+    /// Non-committing check returning [`FailedDataPersistedProof`] iff every
+    /// runtime-failed data member is already persisted in `ConfigMirror`
+    /// (zero allocations and zero locks in steady state).
+    pub(super) fn try_prove_failed_data_persisted(&self) -> Option<FailedDataPersistedProof> {
+        self.unpersisted_failed_data_guids()
+            .is_empty()
+            .then_some(FailedDataPersistedProof(()))
+    }
+
     /// Failed-parity persistence barrier for `ClearJob`'s `ParityTail`
     /// checkpoints: if any `Ok | Syncing` parity member is `Failed` or `Absent`
     /// in `ArrayCore` while `self.config` still records `Ok | Syncing`, persist
     /// `MemberState::Failed` + `parity_epoch += 1` to `ConfigMirror` BEFORE
     /// advancing a `ParityTail` checkpoint past `existing_cover`, so a power
     /// cut cannot let a stale unzeroed parity return `Ok` with a clean tail.
-    pub(super) async fn ensure_failed_parity_persisted(&self) -> Result<(), String> {
+    pub(super) async fn ensure_failed_parity_persisted(
+        &self,
+    ) -> Result<FailedParityFencedProof, String> {
         let stale_guids: Vec<Guid> = {
             let (doc, _) = self.config.current();
             unpersisted_failed_parity_pus(&doc, &self.core)
@@ -223,7 +252,8 @@ impl CoordState {
                 .collect()
         };
         self.ensure_members_failed_persisted(stale_guids, true, "parity")
-            .await
+            .await?;
+        Ok(FailedParityFencedProof(()))
     }
 
     /// Failed-data persistence barrier for `VdevOp::Flush` and clean-shutdown
@@ -236,9 +266,12 @@ impl CoordState {
     /// Zero allocations and zero locks once persisted (or while all data disks
     /// are healthy). Returns `Err` iff persistence fails while at least one
     /// config replica remains (`total_replica_count() > 0`).
-    pub(super) async fn ensure_failed_data_persisted(&self) -> Result<(), String> {
+    pub(super) async fn ensure_failed_data_persisted(
+        &self,
+    ) -> Result<FailedDataPersistedProof, String> {
         self.ensure_members_failed_persisted(self.unpersisted_failed_data_guids(), true, "data")
-            .await
+            .await?;
+        Ok(FailedDataPersistedProof(()))
     }
 
     /// Ensure `guid` is durably marked `MemberState::Failed` before dropping
